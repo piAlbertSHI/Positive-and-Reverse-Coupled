@@ -77,6 +77,8 @@ class ControlVolumePacketContractTests(unittest.TestCase):
             "Tracked source is dirty outside the protected Simulink model.",
             source,
         )
+        self.assertIn("regexp(dirty,'\\r?\\n','split')", source)
+        self.assertNotIn("regexp(strtrim(dirty),'\\r?\\n','split')", source)
         self.assertIn("protected_model_dirty", source)
 
 

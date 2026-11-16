@@ -310,7 +310,8 @@ function record = Run_HeatDriveECC_ColdChamberDiagnostic(repo, output_root, dura
     assert(code==0,'Cannot inspect tracked source state.');
     dirty_lines={};
     if ~isempty(strtrim(dirty))
-        dirty_lines=regexp(strtrim(dirty),'\r?\n','split');
+        dirty_lines=regexp(dirty,'\r?\n','split');
+        dirty_lines=dirty_lines(~cellfun(@(row) isempty(strtrim(row)),dirty_lines));
     end
     unapproved_dirty={};protected_model_dirty=false;
     for dirty_idx=1:numel(dirty_lines)
