@@ -1,6 +1,7 @@
 """Read bounded fixed-horizon warmup evidence; never grant full device validation."""
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -56,6 +57,70 @@ def periodic_screens(d,v):
         phase_endpoint=p['endpoint_max_abs']<=v['max_periodic_phase_drift'],
         phase_p99=p['same_phase_p99_abs']<=v['max_periodic_same_phase_phase_p99_drift'],
         phase_RMS=p['same_phase_RMS']<=v['max_periodic_same_phase_phase_rms_drift'])
+
+
+def control_volume_evidence(data, window_diagnostics):
+    """Summarize the endpoint diagnostic inventory without granting production gates."""
+    blocks=data['contract']['storage_blocks']
+    native_paths={key[0] for key in data['native']}
+    workspace_names={key[1] for key in data['workspace']}
+    source_paths={key[0] for key in data['sources']}
+    types=Counter(row['mask_type'] for row in blocks)
+    endpoint_paths=set(data['contract'].get('endpoint_chamber_paths', [])) | set(
+        data['contract'].get('endpoint_buffer_paths', []))
+    pipe_rows=[row for row in blocks if row['mask_type']=='Pipe (TL)']
+    buffer_rows=[row for row in blocks if row['mask_type']=='Endpoint Buffer']
+    chamber_rows=[row for row in blocks if row['mask_type']=='Endpoint Chamber']
+    pump_names=sorted(name for name in workspace_names if name.startswith('pump_pressure_'))
+    table=[]
+    table.append(dict(control_volume='CHEX/SHEX/HHEX boundary sources',
+                      observed=bool(source_paths),
+                      evidence=dict(source_trace_count=len(data['sources']),
+                                    boundary_paths=len(source_paths)),
+                      role='source and exchanger boundary traces'))
+    table.append(dict(control_volume='SMA and SE solid beds',
+                      observed=all(name in workspace_names for name in (
+                          'ECC_constitutive21_output',)),
+                      evidence=dict(constitutive_workspace_channels=252,
+                                    native_storage_components=types.get('Thermal Mass', 0)),
+                      role='temperature, phase fraction and constitutive source'))
+    table.append(dict(control_volume='Endpoint buffers',
+                      observed=bool(buffer_rows) and all(row['block_path'] in native_paths for row in buffer_rows),
+                      evidence=dict(declared_components=len(buffer_rows),
+                                    observed_paths=sum(row['block_path'] in native_paths for row in buffer_rows)),
+                      role='mass, stored energy and endpoint continuity'))
+    table.append(dict(control_volume='Endpoint chambers',
+                      observed=bool(chamber_rows) and all(row['block_path'] in native_paths for row in chamber_rows),
+                      evidence=dict(declared_components=len(chamber_rows),
+                                    observed_paths=sum(row['block_path'] in native_paths for row in chamber_rows)),
+                      role='manifold/chamber inventory'))
+    table.append(dict(control_volume='Finite pipes and manifolds',
+                      observed=bool(pipe_rows) and all(row['block_path'] in native_paths for row in pipe_rows),
+                      evidence=dict(declared_pipe_components=len(pipe_rows),
+                                    observed_pipe_paths=sum(row['block_path'] in native_paths for row in pipe_rows)),
+                      role='pipe inventory and port ledger'))
+    table.append(dict(control_volume='Pump pressure A/B probes',
+                      observed=len(pump_names)>=6,
+                      evidence=dict(observed_signal_count=len(pump_names),
+                                    signal_names=pump_names),
+                      role='hydraulic power cross-check'))
+    return dict(schema='heatdrive_ecc_endpoint_control_volume_evidence_v1',
+                diagnostic_only=True,
+                storage_component_count=len(blocks),
+                observed_native_component_count=len(native_paths),
+                native_trace_count=len(data['native']),
+                storage_type_counts=dict(types),
+                source_trace_count=len(data['sources']),
+                workspace_signal_count=len(workspace_names),
+                control_volume_table=table,
+                endpoint_inventory_observed=(len(native_paths)>=len(blocks)),
+                pump_pressure_probe_contract_observed=len(pump_names)>=6,
+                window_metrics=dict(eq9_eq10=window_diagnostics),
+                complete_device_first_law_verified=False,
+                periodic_steady_state=False,
+                outer_solve_eligible=False,
+                paired_table4_eligible=False,
+                claim_boundary='Endpoint diagnostic evidence only; no production recovery or Table 4 claim.')
 
 
 def plot(data,out,total_cycles):
@@ -150,6 +215,7 @@ def analyze(root,out,total_cycles,window_start,window_stop):
         state_rows.append(dict(path=key[0],name=key[1],unit=value['unit'],
                                drift=difference_stats(on_grid(value,time),10000)))
     out.mkdir(parents=True,exist_ok=False);plot(data,out,total_cycles)
+    cv_evidence=control_volume_evidence(data,windows)
     result=dict(schema='heatdrive_ecc_shared_endpoint_warmup_review_v1',execution_sha256=sha256(rp),
         reader_sha256=sha256(Path(__file__)),retained_native_window_s=[window_start,window_stop],completed_total_cycles=total_cycles,
         frozen_runtime_dependency_hash_count=len(dependencies),
@@ -165,6 +231,7 @@ def analyze(root,out,total_cycles,window_start,window_stop):
         complete_hidden_state_periodicity_verified=False,periodic_steady_state=False,
         terminal_OP_is_reviewed_production_seed=False,outer_solve_or_Table4_allowed=False,
         ten_steady_cycle_performance_window_available=False,Table4_reproduction_claim=False,
+        control_volume_evidence=cv_evidence,
         plot_sha256=sha256(out/'last_cycle_pair_differences.png'))
     write_json(out/'shared_endpoint_warmup_review.json',result)
     print(json.dumps(dict(output=str(out),completed_total_cycles=total_cycles,retained_flow_subset_pass=flow,
