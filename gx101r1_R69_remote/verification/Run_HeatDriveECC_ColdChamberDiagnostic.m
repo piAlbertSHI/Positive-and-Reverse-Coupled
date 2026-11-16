@@ -302,8 +302,33 @@ function record = Run_HeatDriveECC_ColdChamberDiagnostic(repo, output_root, dura
     end
     assert(~isfolder(output_root), 'Do not overwrite diagnostic evidence.');
     [code,commit]=system('git rev-parse HEAD'); assert(code==0,'Cannot record source.');
-    % Ignore unrelated untracked user directories; tracked source must remain committed.
-    [code,dirty]=system('git status --porcelain --untracked-files=no'); assert(code==0 && isempty(strtrim(dirty)),'Commit tracked source first.');
+    % The Simulink model is a protected external input in this worktree.  It
+    % may remain dirty, but every other tracked edit must be committed so a
+    % diagnostic cannot silently mix with unreviewed source changes.
+    protected_model_relative='gx101r1_R69_remote/heatdrive_ecc_coupled_se21.slx';
+    [code,dirty]=system('git status --porcelain --untracked-files=no');
+    assert(code==0,'Cannot inspect tracked source state.');
+    dirty_lines={};
+    if ~isempty(strtrim(dirty))
+        dirty_lines=regexp(strtrim(dirty),'\r?\n','split');
+    end
+    unapproved_dirty={};protected_model_dirty=false;
+    for dirty_idx=1:numel(dirty_lines)
+        line=dirty_lines{dirty_idx};
+        if numel(line)<4,continue;end
+        relative=strtrim(line(4:end));
+        relative=strrep(relative,'\\','/');
+        if strcmp(relative,protected_model_relative)
+            protected_model_dirty=true;
+        else
+            unapproved_dirty{end+1}=line; %#ok<AGROW>
+        end
+    end
+    assert(isempty(unapproved_dirty), ...
+        'Tracked source is dirty outside the protected Simulink model.');
+    protected_model_path=fullfile(repo,protected_model_relative);
+    assert(isfile(protected_model_path),'Protected Simulink model is missing.');
+    protected_model_sha256=file_hash(protected_model_path);
     mkdir(output_root); diary(fullfile(output_root,'matlab_diary.log'));
     diary_cleanup=onCleanup(@() diary('off'));
     old=pwd; oldpath=path; path_cleanup=onCleanup(@() restore_path(old,oldpath));
@@ -315,6 +340,9 @@ function record = Run_HeatDriveECC_ColdChamberDiagnostic(repo, output_root, dura
         'CodeGenFolder',fullfile(output_root,'codegen'),'createDir',true);
     record=struct('schema','heatdrive_ecc_independent_cold_chamber_v2', ...
         'execution_commit',strtrim(commit),'user_authorized_independent_cold_start',true, ...
+        'protected_model_relative_path',protected_model_relative, ...
+        'protected_model_sha256',protected_model_sha256, ...
+        'protected_model_dirty',protected_model_dirty, ...
         'c200_state_imported',false,'production_recovery_allowed',false, ...
         'diagnostic_simulation_mode',simulation_mode, ...
         'table4_reproduction_claim',false,'periodic_steady_state',false, ...

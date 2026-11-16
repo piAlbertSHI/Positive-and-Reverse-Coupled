@@ -65,6 +65,20 @@ class ControlVolumePacketContractTests(unittest.TestCase):
             source,
         )
 
+    def test_cold_runner_hash_binds_only_the_protected_model_delta(self):
+        source = (VERIFY / "Run_HeatDriveECC_ColdChamberDiagnostic.m").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "gx101r1_R69_remote/heatdrive_ecc_coupled_se21.slx", source
+        )
+        self.assertIn("protected_model_sha256=file_hash", source)
+        self.assertIn(
+            "Tracked source is dirty outside the protected Simulink model.",
+            source,
+        )
+        self.assertIn("protected_model_dirty", source)
+
 
 if __name__ == "__main__":
     unittest.main()
