@@ -346,8 +346,15 @@ function physical = collect_fluid_inventory_energy( ...
     for idx = 1:numel(buffer_blocks)
         path = buffer_blocks{idx};
         relative = relative_block_path(model_name, path);
-        conservative_buffer = strcmp(get_param(path,'MaskType'), ...
-            'Conservative Buffer (TL)');
+        mask_type=get_param(path,'MaskType');
+        source_file='';
+        try
+            source_file=get_param(path,'SourceFile');
+        catch
+        end
+        conservative_buffer = strcmp(mask_type,'Conservative Buffer (TL)') || ...
+            contains(lower(char(source_file)),'conservative_buffer') || ...
+            contains(path,'FluidBuffer');
         if conservative_buffer
             mass_kg = read_simscape_on_grid( ...
                 sim_out, model_name, relative, 'stored_mass', time_s, 'kg');

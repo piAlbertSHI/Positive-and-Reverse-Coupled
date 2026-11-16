@@ -44,6 +44,8 @@ class ControlVolumePacketContractTests(unittest.TestCase):
         for token in (
             "inventory_metadata",
             "Conservative Buffer (TL)",
+            "conservative_buffer",
+            "SourceFile",
             "stored_mass",
             "stored_energy",
             "storage_blocks_for_mask",
