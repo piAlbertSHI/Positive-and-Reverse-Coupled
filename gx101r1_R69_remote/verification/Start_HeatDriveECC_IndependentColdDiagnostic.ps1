@@ -31,6 +31,14 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+function Write-Utf8JsonNoBom([string]$Path, [object]$Value) {
+    # Windows PowerShell's -Encoding utf8 emits a BOM that MATLAB jsondecode
+    # rejects when it reads the file as a character vector.
+    $json = $Value | ConvertTo-Json -Depth 8
+    $encoding = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText($Path, $json, $encoding)
+}
+
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $outputsRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'outputs'))
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
@@ -200,7 +208,7 @@ $config = [ordered]@{
 }
 $config.distributed_pressure_feedforward_diagnostic = $DistributedPressureFeedforwardDiagnostic
 $config.diagnostic_arm = $DiagnosticArm
-$config | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $configPath -Encoding utf8
+Write-Utf8JsonNoBom -Path $configPath -Value $config
 $preparedConfig = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
 if ($preparedConfig.distributed_pressure_feedforward_diagnostic -isnot [bool] -or
     $preparedConfig.distributed_pressure_feedforward_diagnostic -ne $DistributedPressureFeedforwardDiagnostic) {
@@ -218,7 +226,7 @@ if ($PrepareOnly) {
 }
 $contract.config_path = $configPath
 $earlyContractPath = "$OutputRoot.launcher_contract.running.json"
-$contract | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $earlyContractPath -Encoding utf8
+Write-Utf8JsonNoBom -Path $earlyContractPath -Value $contract
 function MatlabQuote([string]$Value) { return $Value.Replace("'", "''") }
 $repoM = MatlabQuote $repoRoot
 $configM = MatlabQuote $configPath
@@ -280,7 +288,7 @@ finally {
     $contract.requested_arm_collection_pass = $requestedArmCollectionPass
     $contract.requested_controller_executed = $requestedControllerExecuted
     $contract.completion_evidence_error = $completionEvidenceError
-    $contract | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $OutputRoot 'launcher_contract.json') -Encoding utf8
+    Write-Utf8JsonNoBom -Path (Join-Path $OutputRoot 'launcher_contract.json') -Value $contract
     Remove-Item -LiteralPath $earlyContractPath -Force -ErrorAction SilentlyContinue
     if ($exitCode -ne 0 -and -not (Test-Path -LiteralPath (Join-Path $OutputRoot 'REJECTED_DO_NOT_RESUME.txt'))) {
         @(

@@ -54,6 +54,17 @@ class ControlVolumePacketContractTests(unittest.TestCase):
             source,
         )
 
+    def test_independent_launcher_writes_matlab_compatible_json(self):
+        source = (VERIFY / "Start_HeatDriveECC_IndependentColdDiagnostic.ps1").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Write-Utf8JsonNoBom", source)
+        self.assertIn("UTF8Encoding]::new($false)", source)
+        self.assertNotIn(
+            "$config | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $configPath -Encoding utf8",
+            source,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
