@@ -70,7 +70,8 @@ class ControlVolumePacketContractTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn(
-            "gx101r1_R69_remote/heatdrive_ecc_coupled_se21.slx", source
+            "protected_model_git_relative='gx101r1_R69_remote/heatdrive_ecc_coupled_se21.slx'",
+            source,
         )
         self.assertIn("protected_model_sha256=file_hash", source)
         self.assertIn(

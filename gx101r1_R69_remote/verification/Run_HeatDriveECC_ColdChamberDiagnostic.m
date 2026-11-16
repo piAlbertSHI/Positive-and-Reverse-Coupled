@@ -305,7 +305,8 @@ function record = Run_HeatDriveECC_ColdChamberDiagnostic(repo, output_root, dura
     % The Simulink model is a protected external input in this worktree.  It
     % may remain dirty, but every other tracked edit must be committed so a
     % diagnostic cannot silently mix with unreviewed source changes.
-    protected_model_relative='gx101r1_R69_remote/heatdrive_ecc_coupled_se21.slx';
+    protected_model_git_relative='gx101r1_R69_remote/heatdrive_ecc_coupled_se21.slx';
+    protected_model_relative='heatdrive_ecc_coupled_se21.slx';
     [code,dirty]=system('git status --porcelain --untracked-files=no');
     assert(code==0,'Cannot inspect tracked source state.');
     dirty_lines={};
@@ -319,7 +320,7 @@ function record = Run_HeatDriveECC_ColdChamberDiagnostic(repo, output_root, dura
         if numel(line)<4,continue;end
         relative=strtrim(line(4:end));
         relative=strrep(relative,'\\','/');
-        if strcmp(relative,protected_model_relative)
+        if strcmp(relative,protected_model_git_relative)
             protected_model_dirty=true;
         else
             unapproved_dirty{end+1}=line; %#ok<AGROW>
