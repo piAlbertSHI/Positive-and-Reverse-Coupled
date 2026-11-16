@@ -32,10 +32,24 @@ class ControlVolumePacketContractTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn(
-            "Extract_HeatDriveECC_PhysicalLogs( ...\n            sim_out, options, model_name, true)",
+            "Extract_HeatDriveECC_PhysicalLogs( ...\n            sim_out, options, model_name, true, inventory_metadata)",
             source,
         )
         self.assertIn("Control-volume capture failed", source)
+
+    def test_physical_extractor_uses_diagnostic_inventory_and_conservative_state(self):
+        source = (ROOT / "Extract_HeatDriveECC_PhysicalLogs.m").read_text(
+            encoding="utf-8"
+        )
+        for token in (
+            "inventory_metadata",
+            "Conservative Buffer (TL)",
+            "stored_mass",
+            "stored_energy",
+            "storage_blocks_for_mask",
+            "finite_volume_internal_energy_or_state",
+        ):
+            self.assertIn(token, source)
 
     def test_cold_runner_persists_sidecar_and_failure_contract(self):
         source = (VERIFY / "Run_HeatDriveECC_ColdChamberDiagnostic.m").read_text(

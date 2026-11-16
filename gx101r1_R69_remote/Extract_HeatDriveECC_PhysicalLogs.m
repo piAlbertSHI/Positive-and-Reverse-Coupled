@@ -1,6 +1,7 @@
-function physical = Extract_HeatDriveECC_PhysicalLogs(sim_out, options, model_name, include_legacy_inventory)
+function physical = Extract_HeatDriveECC_PhysicalLogs(sim_out, options, model_name, include_legacy_inventory, inventory_metadata)
 % Shared physical extraction; new native diagnostics never import legacy inventory.
     if nargin < 4, include_legacy_inventory = true; end
+    if nargin < 5, inventory_metadata = []; end
     required = { ...
         'SMA_Tx21_internal', 'SE_Tx21_internal', ...
         'ECC_constitutive21_output', ...
@@ -124,7 +125,7 @@ function physical = Extract_HeatDriveECC_PhysicalLogs(sim_out, options, model_na
             physical, sim_out, model_name, time_s);
         if include_legacy_inventory
             physical = collect_fluid_inventory_energy( ...
-                physical, sim_out, model_name, time_s);
+                physical, sim_out, model_name, time_s, inventory_metadata);
         end
         [physical.P_pressure_source_native_W, ...
             physical.pump_pressure_port_A_MPa, ...
@@ -278,7 +279,7 @@ function physical = collect_exchanger_energy_boundaries( ...
 end
 
 function physical = collect_fluid_inventory_energy( ...
-        physical, sim_out, model_name, time_s)
+        physical, sim_out, model_name, time_s, inventory_metadata)
 % Sum every finite-volume TL storage block on the runtime model.
 
     U_pipe_J = zeros(numel(time_s), 1);
@@ -288,8 +289,8 @@ function physical = collect_fluid_inventory_energy( ...
     M_buffer_kg = zeros(numel(time_s), 1);
     M_manifold_kg = zeros(numel(time_s), 1);
 
-    pipe_blocks = find_system(model_name, 'LookUnderMasks', 'all', ...
-        'FollowLinks', 'on', 'Type', 'Block', 'MaskType', 'Pipe (TL)');
+    pipe_blocks = storage_blocks_for_mask(model_name,inventory_metadata, ...
+        {'Pipe (TL)'});
     pipe_names = cell(numel(pipe_blocks), 1);
     pipe_mass_kg = zeros(numel(time_s), numel(pipe_blocks));
     pipe_internal_energy_J = zeros(numel(time_s), numel(pipe_blocks));
@@ -333,8 +334,8 @@ function physical = collect_fluid_inventory_energy( ...
         end
     end
 
-    buffer_blocks = find_system(model_name, 'LookUnderMasks', 'all', ...
-        'FollowLinks', 'on', 'Type', 'Block', 'MaskType', 'Tank (TL)');
+    buffer_blocks = storage_blocks_for_mask(model_name,inventory_metadata, ...
+        {'Tank (TL)','Conservative Buffer (TL)'});
     buffer_names = cell(numel(buffer_blocks), 1);
     buffer_mass_kg = zeros(numel(time_s), numel(buffer_blocks));
     buffer_internal_energy_J = zeros(numel(time_s), numel(buffer_blocks));
@@ -345,11 +346,22 @@ function physical = collect_fluid_inventory_energy( ...
     for idx = 1:numel(buffer_blocks)
         path = buffer_blocks{idx};
         relative = relative_block_path(model_name, path);
-        mass_kg = read_simscape_on_grid( ...
-            sim_out, model_name, relative, 'mass', time_s, 'kg');
-        u_J_per_kg = read_simscape_on_grid( ...
-            sim_out, model_name, relative, 'u_I', time_s, 'J/kg');
-        U_buffer_J = U_buffer_J + mass_kg .* u_J_per_kg;
+        conservative_buffer = strcmp(get_param(path,'MaskType'), ...
+            'Conservative Buffer (TL)');
+        if conservative_buffer
+            mass_kg = read_simscape_on_grid( ...
+                sim_out, model_name, relative, 'stored_mass', time_s, 'kg');
+            stored_energy_J = read_simscape_on_grid( ...
+                sim_out, model_name, relative, 'stored_energy', time_s, 'J');
+            u_J_per_kg = stored_energy_J ./ mass_kg;
+            U_buffer_J = U_buffer_J + stored_energy_J;
+        else
+            mass_kg = read_simscape_on_grid( ...
+                sim_out, model_name, relative, 'mass', time_s, 'kg');
+            u_J_per_kg = read_simscape_on_grid( ...
+                sim_out, model_name, relative, 'u_I', time_s, 'J/kg');
+            U_buffer_J = U_buffer_J + mass_kg .* u_J_per_kg;
+        end
         M_buffer_kg = M_buffer_kg + mass_kg;
         buffer_names{idx} = relative;
         buffer_mass_kg(:, idx) = mass_kg;
@@ -363,9 +375,8 @@ function physical = collect_fluid_inventory_energy( ...
             relative, {'mdot_B', 'm_dot_B'}, time_s, 'kg/s');
     end
 
-    manifold_blocks = find_system(model_name, 'LookUnderMasks', 'all', ...
-        'FollowLinks', 'on', 'Type', 'Block', ...
-        'MaskType', 'Constant Volume Chamber (TL)');
+    manifold_blocks = storage_blocks_for_mask(model_name,inventory_metadata, ...
+        {'Constant Volume Chamber (TL)'});
     manifold_names = cell(numel(manifold_blocks), 1);
     manifold_mass_kg = zeros(numel(time_s), numel(manifold_blocks));
     manifold_internal_energy_J = zeros(numel(time_s), numel(manifold_blocks));
@@ -374,7 +385,7 @@ function physical = collect_fluid_inventory_energy( ...
     for idx = 1:numel(manifold_blocks)
         path = manifold_blocks{idx};
         volume_m3 = evaluate_mask_parameter(path, 'volume');
-        [U_J, M_kg, ~, u_J_per_kg] = finite_volume_internal_energy( ...
+        [U_J, M_kg, ~, u_J_per_kg] = finite_volume_internal_energy_or_state( ...
             sim_out, model_name, path, volume_m3, time_s);
         U_manifold_J = U_manifold_J + U_J;
         M_manifold_kg = M_manifold_kg + M_kg;
@@ -422,6 +433,55 @@ function physical = collect_fluid_inventory_energy( ...
     [physical.pipe_inlet_energy_flow_W, ...
         physical.pipe_outlet_energy_flow_W] = signed_port_in_out( ...
         pipe_port_energy_A_W, pipe_port_energy_B_W);
+end
+
+function blocks = storage_blocks_for_mask(model_name, inventory_metadata, mask_types)
+% Prefer the exact post-build inventory, because diagnostic replacements may
+% not retain the vendor block MaskType exposed by find_system.
+    blocks={};
+    if ~isempty(inventory_metadata) && isfield(inventory_metadata,'storage_blocks')
+        rows=inventory_metadata.storage_blocks;
+        if ~iscell(rows), rows=num2cell(rows); end
+        for idx=1:numel(rows)
+            row=rows{idx};
+            if isfield(row,'mask_type') && ismember(row.mask_type,mask_types) && ...
+                    isfield(row,'block_path')
+                path=char(row.block_path);
+                if startsWith(path,[model_name '/'])
+                    blocks{end+1}=path; %#ok<AGROW>
+                end
+            end
+        end
+    end
+    if isempty(blocks)
+        for idx=1:numel(mask_types)
+            found=find_system(model_name,'LookUnderMasks','all', ...
+                'FollowLinks','on','Type','Block','MaskType',mask_types{idx});
+            blocks=[blocks;found(:)]; %#ok<AGROW>
+        end
+    end
+    blocks=unique(blocks,'stable');
+end
+
+function [U_J, M_kg, rho_kg_per_m3, u_J_per_kg] = ...
+        finite_volume_internal_energy_or_state(sim_out, model_name, ...
+        full_path, volume_m3, time_s)
+    try
+        [U_J, M_kg, rho_kg_per_m3, u_J_per_kg] = ...
+            finite_volume_internal_energy(sim_out,model_name,full_path, ...
+            volume_m3,time_s);
+    catch exception
+        if ~strcmp(exception.identifier,'Run:EighthRound:MissingSimscapeLogNode')
+            rethrow(exception);
+        end
+        relative=relative_block_path(model_name,full_path);
+        M_kg=read_simscape_on_grid(sim_out,model_name,relative, ...
+            'stored_mass',time_s,'kg');
+        U_J=read_simscape_on_grid(sim_out,model_name,relative, ...
+            'stored_energy',time_s,'J');
+        u_J_per_kg=U_J./M_kg;
+        rho_kg_per_m3=M_kg./volume_m3;
+    end
 end
 
 function [U_J, M_kg, rho_kg_per_m3, u_J_per_kg] = finite_volume_internal_energy( ...

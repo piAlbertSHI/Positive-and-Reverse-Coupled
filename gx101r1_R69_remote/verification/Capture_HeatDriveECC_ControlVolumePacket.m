@@ -1,7 +1,10 @@
-function [packet, audit] = Capture_HeatDriveECC_ControlVolumePacket(sim_out, options, model_name, provenance)
+function [packet, audit] = Capture_HeatDriveECC_ControlVolumePacket(sim_out, options, model_name, provenance, inventory_metadata)
 % Extract the full physical control-volume contract without changing the model.
 % A failed capture is recorded as evidence failure and never blocks raw
 % diagnostic preservation or grants a recovery/production claim.
+    if nargin < 5
+        inventory_metadata=[];
+    end
     packet = struct('schema','heatdrive_ecc_control_volume_packet_v1', ...
         'capture_pass',false,'diagnostic_only',true, ...
         'production_recovery_allowed',false);
@@ -15,7 +18,7 @@ function [packet, audit] = Capture_HeatDriveECC_ControlVolumePacket(sim_out, opt
         'claim_boundary','Control-volume capture failed; diagnostic evidence is incomplete.');
     try
         physical = Extract_HeatDriveECC_PhysicalLogs( ...
-            sim_out, options, model_name, true);
+            sim_out, options, model_name, true, inventory_metadata);
         [packet, audit] = Build_HeatDriveECC_ControlVolumePacket( ...
             physical, provenance);
     catch ME
