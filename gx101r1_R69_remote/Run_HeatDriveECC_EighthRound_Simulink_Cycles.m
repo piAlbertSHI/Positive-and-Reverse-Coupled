@@ -89,7 +89,7 @@ function result = Run_HeatDriveECC_EighthRound_Simulink_Cycles(overrides)
     end
 
     segment_physical = Extract_HeatDriveECC_PhysicalLogs( ...
-        sim_out, options, model_name);
+        sim_out, options, model_name, true);
     segment_observation_path = '';
     if logical(get_struct_option(overrides, ...
             'save_segment_observation', false))

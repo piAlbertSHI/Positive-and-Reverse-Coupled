@@ -1,0 +1,59 @@
+"""Static regression checks for the compact control-volume evidence path."""
+
+from pathlib import Path
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+VERIFY = ROOT / "verification"
+
+
+class ControlVolumePacketContractTests(unittest.TestCase):
+    def test_builder_is_diagnostic_and_covers_all_gate_groups(self):
+        source = (VERIFY / "Build_HeatDriveECC_ControlVolumePacket.m").read_text(
+            encoding="utf-8"
+        )
+        for token in (
+            "exchanger_boundaries",
+            "solid_mechanism",
+            "buffers",
+            "pipes_and_manifolds",
+            "pumps",
+            "buffer_inventory_mass_kg",
+            "pipe_port_energy_A_W",
+            "pump_pressure_port_A_MPa",
+            "production_recovery_allowed',false",
+            "outer_solve_eligible',false",
+        ):
+            self.assertIn(token, source)
+
+    def test_capture_uses_full_inventory_extraction(self):
+        source = (VERIFY / "Capture_HeatDriveECC_ControlVolumePacket.m").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "Extract_HeatDriveECC_PhysicalLogs( ...\n            sim_out, options, model_name, true)",
+            source,
+        )
+        self.assertIn("Control-volume capture failed", source)
+
+    def test_cold_runner_persists_sidecar_and_failure_contract(self):
+        source = (VERIFY / "Run_HeatDriveECC_ColdChamberDiagnostic.m").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Capture_HeatDriveECC_ControlVolumePacket", source)
+        self.assertIn("control_volume_observations.mat", source)
+        self.assertIn("control_volume_observation_contract.json", source)
+
+    def test_production_runner_explicitly_requests_inventory_extraction(self):
+        source = (ROOT / "Run_HeatDriveECC_EighthRound_Simulink_Cycles.m").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "Extract_HeatDriveECC_PhysicalLogs( ...\n        sim_out, options, model_name, true)",
+            source,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
