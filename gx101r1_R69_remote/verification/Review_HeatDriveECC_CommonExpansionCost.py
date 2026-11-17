@@ -48,13 +48,13 @@ def physical_xml_signature(model_path):
     return result
 
 
-def check_numerics(case, model_path):
+def check_numerics(case, model_path, execution_mode="normal"):
     before, after = case["actual_numerics_before"], case["actual_numerics_after"]
     if before != after:
         raise ValueError("Numerical settings changed during execution")
     solver, consistency = PROFILES[case["profile"]["name"]]
     if (case["profile"]["solver"] != solver or case["profile"]["consistency"] != consistency
-            or before["global_Solver"] != solver or before["global_SimulationMode"] != "normal"
+            or before["global_Solver"] != solver or before["global_SimulationMode"] != execution_mode
             or before["global_SolverType"] != ("Fixed-step" if solver=="ode3" else "Variable-step")
             or before["UseLocalSolver"] != "on" or before["LocalSolverChoice"] != "NE_BACKWARD_EULER_ADVANCER"
             or float(before["LocalSolverSampleTime"]) != .001 or before["DoFixedCost"] != "off"):
@@ -71,16 +71,37 @@ def check_numerics(case, model_path):
         raise ValueError("Persisted global solver is not the reported solver")
 
 
-def compare_options(a, b, solver):
+def compare_options(a, b, solver, execution_mode="normal", duration=.2):
     a,b = copy.deepcopy(a),copy.deepcopy(b)
     for row in (a,b):
         for name in ("model_path","outputs_dir","report_path"):
             row.pop(name)
-    if b["simulation"]["solver"] != solver or b["simulation"]["mode"] != "normal":
+    if b["simulation"]["solver"] != solver or b["simulation"]["mode"] != execution_mode:
         raise ValueError("Options do not describe the registered executable mode")
-    a["simulation"]["solver"] = solver;a["simulation"]["mode"] = "normal"
+    a["simulation"]["solver"] = solver;a["simulation"]["mode"] = execution_mode
+    if "stop_time_s" in a["simulation"]:
+        a["simulation"]["stop_time_s"] = duration
     if not metadata_equal(a,b):
         raise ValueError("A non-factor physical/control option changed")
+
+
+def short_equation_checks(data, duration):
+    components,boundary=storage(data),sources(data)
+    balance=balance_window(data,components,boundary,0,duration);bridge=mechanical_bridge(data,boundary,0,duration)
+    corrected=balance["source_net_input_J"]-bridge["native_constitutive_heat_BE_J"]-balance["endpoint_energy_change_J"]+bridge["solid_mL_delta_phase_J"]
+    local=[]
+    for component in components:
+        if component["kind"] in ("Endpoint Buffer","Endpoint Chamber"):
+            local.append(dict(path=component["path"],**ledger(data["time"],component["M"],component["U"],component["mdot"],component["power"])))
+    pressures=pressure_faces(data);phase=signal(data,"ECC_constitutive21_output")[:,42:84]
+    checks=dict(local_mass_energy=all(r["mass_closure_pass"] and r["energy_closure_pass"] for r in local),
+        corrected_expanded_thermal_endpoint=abs(corrected)<=1e-8,
+        closed_mass_ports=balance["closed_fluid_port_mass_sum_max_abs_kg_s"]<=1e-15,
+        source_port_identity=balance["source_component_identity_max_abs_W"]<=1e-8,
+        force_and_displacement=bridge["force_and_displacement_checks_pass"],
+        all_six_pressure_faces=all(r["pass_"] for r in pressures),phase_bounds=bool(np.all((phase>=-1e-9)&(phase<=1+1e-9))))
+    return dict(checks=checks,selected_short_equations_pass=all(checks.values()),local_mass_energy=local,
+        corrected_energy_residual_J=float(corrected),measured_pressure_faces=pressures)
 
 
 def analyze(root, output):
@@ -138,24 +159,9 @@ def analyze(root, output):
         for row in data["contract"]["storage_blocks"]:
             if not CORE_FIELDS[row["mask_type"]] <= {n for p,n in data["native"] if p==row["block_path"]}:
                 raise ValueError("A required native coordinate is absent")
-        components,boundary=storage(data),sources(data)
-        balance=balance_window(data,components,boundary,0,.2);bridge=mechanical_bridge(data,boundary,0,.2)
-        corrected=balance["source_net_input_J"]-bridge["native_constitutive_heat_BE_J"]-balance["endpoint_energy_change_J"]+bridge["solid_mL_delta_phase_J"]
-        local=[]
-        for component in components:
-            if component["kind"] in ("Endpoint Buffer","Endpoint Chamber"):
-                local.append(dict(path=component["path"],**ledger(time,component["M"],component["U"],component["mdot"],component["power"])))
-        pressures=pressure_faces(data);phase=signal(data,"ECC_constitutive21_output")[:,42:84]
-        checks=dict(local_mass_energy=all(r["mass_closure_pass"] and r["energy_closure_pass"] for r in local),
-            corrected_expanded_thermal_endpoint=abs(corrected)<=1e-8,
-            closed_mass_ports=balance["closed_fluid_port_mass_sum_max_abs_kg_s"]<=1e-15,
-            source_port_identity=balance["source_component_identity_max_abs_W"]<=1e-8,
-            force_and_displacement=bridge["force_and_displacement_checks_pass"],
-            all_six_pressure_faces=all(r["pass_"] for r in pressures),phase_bounds=bool(np.all((phase>=-1e-9)&(phase<=1+1e-9))))
         summary=dict(name=name,actual_numerics=case["actual_numerics_after"],timing=case["timing"],
-            unchanged_physical_system_XML=True,public_cold_targets_unchanged=True,checks=checks,
-            selected_short_equations_pass=all(checks.values()),local_mass_energy=local,corrected_energy_residual_J=float(corrected),
-            measured_pressure_faces=pressures,not_a_settled_flow_or_complete_cycle_gate=True)
+            unchanged_physical_system_XML=True,public_cold_targets_unchanged=True,**short_equation_checks(data,.2),
+            not_a_settled_flow_or_complete_cycle_gate=True)
         summaries.append(summary);data_sets[name]=data
     reference=data_sets["ode3_tight"];comparisons=[]
     for name,data in data_sets.items():

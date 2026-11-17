@@ -1,8 +1,9 @@
 function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review_file,folder,mode)
 % Factorial numerical cost probe of one cold physical model; never resume OP.
     if nargin<5,mode='factorial';end
-    assert(ismember(mode,{'factorial','block_profile'}));
-    duration=.2;if strcmp(mode,'block_profile'),duration=.35;end
+    assert(ismember(mode,{'factorial','block_profile','accelerator_check'}));
+    duration=.2;if ~strcmp(mode,'factorial'),duration=.35;end
+    execution_mode='normal';if strcmp(mode,'accelerator_check'),execution_mode='accelerator';end
     assert(~isfolder(folder));mkdir(folder);
     old=pwd;old_path=path;restore=onCleanup(@() restore_environment(old,old_path));
     addpath(repo,fullfile(repo,'verification'));
@@ -45,7 +46,7 @@ function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review
     config=load(fullfile(source_root,'CV_options.mat'),'options');
     settings=struct('name',{'ode3_tight','ode3_inherited','ode23t_inherited','ode23t_tight'}, ...
         'solver',{'ode3','ode3','ode23t','ode23t'},'consistency',{'local_tight','inherited','inherited','local_tight'});
-    if strcmp(mode,'block_profile'),settings=settings(2);end
+    if ~strcmp(mode,'factorial'),settings=settings(2);end
     generation=Simulink.fileGenControl('getConfig');
     cleanup_generation=onCleanup(@() Simulink.fileGenControl('setConfig','config',generation));
     [status,commit]=system(sprintf('git -C "%s" rev-parse HEAD',repo));assert(status==0);
@@ -79,7 +80,7 @@ function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review
                 char(java.io.File(isolated).getCanonicalPath())));
             set_param(model,'LoadInitialState','off','SaveState','off','SaveFinalState','off','SaveOperatingPoint','off', ...
                 'StartTime','0','StopTime',num2str(duration,17),'Solver',study.solver,'FixedStep','0.001', ...
-                'SimulationMode','normal','FastRestart','off','ReturnWorkspaceOutputs','on');
+                'SimulationMode',execution_mode,'FastRestart','off','ReturnWorkspaceOutputs','on');
             if strcmp(mode,'block_profile'),set_param(model,'Profile','on');end
             solver=find_system(model,'LookUnderMasks','all','FollowLinks','on','MaskType','Solver Configuration');
             assert(isscalar(solver));solver=solver{1};
@@ -97,8 +98,8 @@ function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review
             assert(strcmp(before.UseLocalSolver,'on') && ...
                 strcmp(before.LocalSolverChoice,'NE_BACKWARD_EULER_ADVANCER') && ...
                 str2double(before.LocalSolverSampleTime)==.001 && strcmp(before.DoFixedCost,'off'));
-            assert(strcmp(before.global_Solver,study.solver) && strcmp(before.global_SimulationMode,'normal'));
-            options.simulation.solver=study.solver;options.simulation.mode='normal';
+            assert(strcmp(before.global_Solver,study.solver) && strcmp(before.global_SimulationMode,execution_mode));
+            options.simulation.solver=study.solver;options.simulation.mode=execution_mode;
             options.simulation.stop_time_s=duration;
             options.model_path=isolated;options.outputs_dir=arm;options.report_path=fullfile(arm,'diagnostic_report.txt');
             assignin('base','EIGHTH_ROUND_OPTIONS',options);

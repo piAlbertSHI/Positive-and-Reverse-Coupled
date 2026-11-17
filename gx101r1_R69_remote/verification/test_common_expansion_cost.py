@@ -4,8 +4,11 @@ from pathlib import Path
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
+import numpy as np
 
 from Review_HeatDriveECC_CommonExpansionCost import physical_xml_signature, compare_options, check_numerics
+from Review_HeatDriveECC_CommonBlockProfile import compare_traces
 
 
 class CommonExpansionCostTests(unittest.TestCase):
@@ -78,8 +81,22 @@ class CommonExpansionCostTests(unittest.TestCase):
         self.assertIn("self_time_s",text)
         self.assertNotIn("simscape.internal",text)
         producer=(folder/"Profile_HeatDriveECC_CommonExpansionCost.m").read_text(encoding="utf-8")
-        self.assertIn("if strcmp(mode,'block_profile'),settings=settings(2);end",producer)
+        self.assertIn("if ~strcmp(mode,'factorial'),settings=settings(2);end",producer)
         self.assertIn("duration=.35",producer)
+        self.assertIn("if strcmp(mode,'accelerator_check'),execution_mode='accelerator'",producer)
+
+    def test_profile_passivity_compares_real_shared_samples_without_interpolation(self):
+        key=("m/pipe","T_I")
+        short={key:dict(unit="K",time_s=np.arange(201)*.001,values=np.arange(201)[:,None].astype(float))}
+        long={key:dict(unit="K",time_s=np.arange(351)*.001,values=np.arange(351)[:,None].astype(float))}
+        with patch("Review_HeatDriveECC_CommonBlockProfile.load",side_effect=[long,short]*3):
+            result=compare_traces(Path("new"),Path("old"),.2)
+        self.assertTrue(result["all_observed_values_bit_identical"])
+        changed=copy.deepcopy(short);changed[key]["values"][100,0]+=.01
+        with patch("Review_HeatDriveECC_CommonBlockProfile.load",side_effect=[long,changed]*3):
+            result=compare_traces(Path("new"),Path("old"),.2)
+        self.assertFalse(result["all_observed_values_bit_identical"])
+        self.assertFalse(result["interpolation_or_state_reconstruction_used"])
 
 
 if __name__=="__main__":
