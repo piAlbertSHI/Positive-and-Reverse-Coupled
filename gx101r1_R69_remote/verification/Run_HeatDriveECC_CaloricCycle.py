@@ -1,4 +1,4 @@
-"""Cold coupled thermal network with compact observations, no OP or continuation.
+"""Cold coupled thermal reference with an optional explicit-boundary restart.
 
 Imports sealed parameters, NEVER a saved trajectory. Mechanism observations are
 not production gates; prescribed flow cannot qualify pressure or pump work.
@@ -112,7 +112,8 @@ def load_network(control_root, fluid_execution, metadata, aux_nodes=7, phase_ope
     return CaloricCycle(c, fluids), c
 
 
-def simulate(model, cycles, max_step, rtol=1e-8, stage_sink=None, step_sink=None):
+def simulate(model, cycles, max_step, rtol=1e-8, stage_sink=None, step_sink=None,
+             *, resume=None, cycle_sink=None, rolling_samples=False):
     largest_rate = max(v for k, v in model.c["kinetics"].items() if k.startswith("rate_"))
     if model.c.get("phase_operator") == "stage_free_shared_surface":
         largest_rate = max(model.c["kinetics"]["rate_a_to_A_1_per_s"]+model.c["kinetics"]["rate_a_to_M_1_per_s"],
@@ -122,13 +123,36 @@ def simulate(model, cycles, max_step, rtol=1e-8, stage_sink=None, step_sink=None
     y0 = model.initial_state()
     y = y0.copy()
     summation_remainder = np.zeros_like(y)
-    samples, clocks, stages, transitions, cycle_rows = [y.copy()], [0.], [1], [], []
     start, evaluations, accepted = 0., 0, 0
     maxima = {"net_energy_residual_J": 0., "SE_mass_residual_kg": 0., "mechanical_exchange_residual_J": 0.,
               "force_residual_N": 0., "displacement_residual_m": 0., "instantaneous_mechanical_residual_W": 0.}
     phase_range = [0., 1.]
     previous_endpoint = None
     duration = sum(model.c["stage_durations_s"])
+    first_cycle = 1
+    if resume is not None:
+        completed = resume['completed_cycles']
+        if (not isinstance(completed, int) or isinstance(completed, bool)
+                or not 0 < completed < cycles or resume['time_s'] != completed*duration):
+            raise ValueError('Require a complete-cycle restart before the target cycle')
+        y = np.array(resume['state'], dtype=float, copy=True)
+        summation_remainder = np.array(resume['summation_remainder'], dtype=float, copy=True)
+        model.unpack(y)
+        if summation_remainder.shape != y.shape or not np.isfinite(summation_remainder).all():
+            raise ValueError('Missing or invalid numerical summation remainder')
+        incoming = resume['maximum_online_numerical_residuals']
+        if set(incoming) != set(maxima) or any(not np.isfinite(v) or v < 0 for v in incoming.values()):
+            raise ValueError('Invalid inherited numerical-budget history')
+        maxima = incoming.copy()
+        if maxima['net_energy_residual_J'] > 1e-8 or maxima['SE_mass_residual_kg'] > 1e-15:
+            raise ValueError('Do not propagate a failed thermal numerical budget')
+        start, first_cycle = float(resume['time_s']), completed+1
+        evaluations, accepted = resume['RHS_evaluations'], resume['accepted_steps']
+        phase_range = list(resume['phase_range_all_accepted_steps'])
+        previous_endpoint = y.copy()
+    segment_start = start
+    samples, clocks, stages, transitions, cycle_rows = [y.copy()], [start], [4 if resume else 1], [], []
+    sample_cycles, stage_end_samples = [first_cycle-1], [True]
     # atol has physical units per coordinate: J, fraction, kg. It is not a
     # mixed-unit post hoc error metric and does not change a scientific gate.
     atol = np.full(model.size, 1e-10)
@@ -137,8 +161,11 @@ def simulate(model, cycles, max_step, rtol=1e-8, stage_sink=None, step_sink=None
     atol[model.slices["buffer_mass_change"]] = 1e-13
     if "boundary_mass" in model.slices:
         atol[model.slices["boundary_mass"]] = 1e-13
+    numerical_policy = dict(max_step_s=max_step, rtol=rtol, atol_by_coordinate=atol.tolist())
+    if resume is not None and resume['numerical_policy'] != numerical_policy:
+        raise ValueError('Do not silently change the restart integration policy')
     wall = time.perf_counter()
-    for cycle in range(1, cycles+1):
+    for cycle in range(first_cycle, cycles+1):
         row = {"cycle": cycle, "stage_ends": []}
         for stage, span in enumerate(model.c["stage_durations_s"], 1):
             end = start+span
@@ -172,13 +199,15 @@ def simulate(model, cycles, max_step, rtol=1e-8, stage_sink=None, step_sink=None
                     raise RuntimeError("Independent coordinate-sum numerical inventory budget failed")
                 if step_sink is not None:
                     step_sink(cycle, stage, previous_time, solver.t, solver.dense_output())
-                if cycle >= max(1, cycles-1):
+                if rolling_samples or cycle >= max(1, cycles-1):
                     while next_sample < end-1e-12 and next_sample <= solver.t+1e-12:
                         observed = solver.dense_output()(next_sample)
                         model.unpack(observed)
                         clocks.append(next_sample)
                         samples.append(observed.copy())
                         stages.append(stage)
+                        sample_cycles.append(cycle)
+                        stage_end_samples.append(False)
                         next_sample += .05
             evaluations += solver.nfev+solver.initial_control_nfev
             if solver.t != end:
@@ -187,6 +216,8 @@ def simulate(model, cycles, max_step, rtol=1e-8, stage_sink=None, step_sink=None
             clocks.append(end)
             samples.append(y.copy())
             stages.append(stage)
+            sample_cycles.append(cycle)
+            stage_end_samples.append(True)
             p = model.unpack(y)
             row["stage_ends"].append({"stage": stage, "time_s": end,
                 "SMA_T_range_K": [float(p["Ta"].min()), float(p["Ta"].max())],
@@ -207,15 +238,36 @@ def simulate(model, cycles, max_step, rtol=1e-8, stage_sink=None, step_sink=None
         previous_endpoint = y.copy()
         row["wall_seconds_since_start"] = time.perf_counter()-wall
         cycle_rows.append(row)
-    return {"time_s": np.asarray(clocks), "completed_stage": np.asarray(stages),
-            "diagnostic_coordinates_NOT_OP": np.asarray(samples)}, {
-        "cycles": cycles, "completed_time_s": start, "accepted_steps": accepted, "RHS_evaluations": evaluations,
+        if rolling_samples:
+            keep = [j for j, (c, endpoint) in enumerate(zip(sample_cycles, stage_end_samples))
+                    if endpoint or c >= cycle-1]
+            samples, clocks, stages, sample_cycles, stage_end_samples = (
+                [values[j] for j in keep] for values in
+                (samples, clocks, stages, sample_cycles, stage_end_samples))
+        if cycle_sink is not None:
+            stop = cycle_sink(dict(completed_cycles=cycle, time_s=start, state=y.copy(),
+                summation_remainder=summation_remainder.copy(), accepted_steps=accepted,
+                RHS_evaluations=evaluations, maximum_online_numerical_residuals=maxima.copy(),
+                phase_range_all_accepted_steps=phase_range.copy(),
+                numerical_policy=numerical_policy,
+                time_grid_s=np.asarray(clocks), coordinate_grid=np.asarray(samples),
+                stage_grid=np.asarray(stages), cycle_observation=row.copy()))
+            if stop:
+                break
+    result = {
+        "cycles": cycle, "completed_time_s": start, "accepted_steps": accepted, "RHS_evaluations": evaluations,
         "max_accepted_step_s": max_step, "rtol": rtol, "atol_by_coordinate": atol.tolist(),
         "maximum_online_numerical_residuals": maxima, "phase_range_all_accepted_steps": phase_range,
         "stage_transitions": transitions, "cycle_observations": cycle_rows,
         "independent_inventory_coordinate_sum_pass": True,
         "periodic_qualification": "not evaluated: complete mechanism/pump and material contracts unresolved",
         "before_blow_observation": "stage1/3 endpoints are left limits before prescribed SE flow; no new production gate substituted"}
+    if resume is not None or rolling_samples or cycle_sink is not None:
+        result.update(segment_start_time_s=segment_start, segment_start_cycle=first_cycle,
+            requested_end_cycle=cycles, rolling_last_two_cycle_profiles=rolling_samples,
+            continuation_scope='Independent caloric coordinates and numerical remainder, never a Simulink OP')
+    return {"time_s": np.asarray(clocks), "completed_stage": np.asarray(stages),
+            "diagnostic_coordinates_NOT_OP": np.asarray(samples)}, result
 
 
 def run(output, control, witness, metadata, cycles, max_step, rtol=1e-8, phase_operator="scheduled_reduced"):
