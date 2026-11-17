@@ -15,6 +15,7 @@ from Analyze_HeatDriveECC_CoupledCVBalance import energy_tables
 from Analyze_HeatDriveECC_CoupledCVTrajectories import stage_coordinates
 from Analyze_HeatDriveECC_SharedEndpointWarmup import matlab_metadata
 from Audit_HeatDriveECC_SegmentedEvidence import sha256
+from Audit_HeatDriveECC_TLDomainInventory import resolve_domains
 from HeatDriveECC_TraceColumns import load
 from Review_HeatDriveECC_CoupledCVPacket import on_grid
 
@@ -117,6 +118,10 @@ def prepare(epoch, paired_root, review_path, output):
         record = baseline["CV_packet"]
         if sha256(Path(record[role+"_file"])) != record[role+"_sha256"]:
             raise ValueError("Changed source used to determine the physical design")
+    for role, name in (("contract", "CV_contract.json"), ("tl_topology", "CV_tl_topology.json"),
+                       ("thermal_topology", "CV_thermal_topology.json")):
+        if sha256(arm/name) != baseline["CV_packet"]["contract_file_sha256"][role]:
+            raise ValueError("Changed source construction metadata")
     contract = read(arm/"CV_contract.json")
     options = matlab_metadata(loadmat(arm/"CV_options.mat", simplify_cells=True))["options"]
     construction_path = epoch/"endpoint_inventory_construction.json"
@@ -124,6 +129,11 @@ def prepare(epoch, paired_root, review_path, output):
     buffers = [r for r in construction["buffers"] if r["block_path"].rsplit("/", 1)[-1] in OLD_NAMES]
     settings = options["validation"]["dual_fluid_domain_audit"]["sma_settings_path"]
     parameters = next(r["parameters"] for r in contract["settings_tables"] if r["block_path"] == settings)
+    assignment, domains = resolve_domains(read(arm/"CV_tl_topology.json"))
+    primary_pipes = sorted(r["block_path"] for r in contract["storage_blocks"]
+        if r["mask_type"] == "Pipe (TL)" and assignment[r["block_path"]] == settings)
+    if domains != 2 or len(primary_pipes) != 23:
+        raise ValueError("Require the exact shared SMA 21 bed cells and two exchanger fluid cells")
     dimensions = aggregate(buffers, energy_tables(parameters), options["branch"]["connecting_pipe_flow_area_m2"])
     record = dict(schema="heatdrive_ecc_common_expansion_cold_design_v1", model_family="full_EOS_single_SMA_constant_load_compensator",
         preparation_source_sha256=sha256(Path(__file__)),
@@ -135,7 +145,11 @@ def prepare(epoch, paired_root, review_path, output):
         common_connection_reason="Actual q_A is negative in both SMA routes, so B is the physical pump suction, regardless of legacy component names",
         original_SMA_buffer_paths=[r["block_path"] for r in buffers], original_buffers=buffers,
         compensator=dimensions, expected_storage_count=97, expected_type_counts=[46, 3, 2, 46],
-        expected_public_target_count=158, expected_high_target_count=102,
+        expected_public_target_count=158, expected_high_target_count=100,
+        initialization_protocol="temperature_primary_SMA_full_EOS",
+        temperature_primary_pipe_paths=primary_pipes,
+        temperature_primary_chamber_paths=contract["endpoint_chamber_paths"],
+        dependent_SMA_u_and_chamber_mass_energy_targets="None, initial guesses only; full EOS and new pressure boundary determine actual values",
         all_fluid_property_tables_and_chamber_EOS_preserved=True,
         mechanical_load_approximation="Constant external pressure plus hydrostatic head; expanded energy includes external-load pV, gravity and inherited auxiliary capacity. No sealed-gas compliance is claimed.",
         source_for_connection_principle="https://www.xylem.com/siteassets/brand/bell-amp-gossett/resources/manual/a01500k.pdf",

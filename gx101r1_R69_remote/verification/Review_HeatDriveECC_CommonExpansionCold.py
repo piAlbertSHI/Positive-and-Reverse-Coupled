@@ -1,5 +1,6 @@
 """Review a new full-EOS single-point SMA compensation topology, not Table 4."""
 import argparse
+import copy
 from collections import Counter, defaultdict
 import hashlib
 import json
@@ -74,6 +75,23 @@ def mechanism_checks(diagnostics, balance, bridge, pressure):
         closed_mass_ports=balance["closed_fluid_port_mass_sum_max_abs_kg_s"] <= 1e-15)
 
 
+def expected_retained_targets(construction, design):
+    expected = {}
+    for original in construction["public_targets"]:
+        if original["block_path"] in design["original_SMA_buffer_paths"]:
+            continue
+        row = copy.deepcopy(original)
+        if row["block_path"] in design["temperature_primary_pipe_paths"]:
+            row["priority"] = "None" if row["state_name"] == "u_I" else "High"
+        elif row["block_path"] in design["temperature_primary_chamber_paths"]:
+            if row["state_name"] == "T_I":
+                row["priority"] = "High"
+            elif row["state_name"] in ("stored_mass", "stored_energy"):
+                row["priority"] = "None"
+        expected[row["path"]] = row
+    return expected
+
+
 def analyze(root, output):
     if output.exists():
         raise FileExistsError("Never overwrite a cold boundary decision")
@@ -121,6 +139,8 @@ def analyze(root, output):
     if hashlib.sha256(producer).hexdigest().upper() != execution["runner_source_sha256"]:
         raise ValueError("Actual model runner differs from its recorded Git source")
     design = read(execution["design_file"])
+    if design["initialization_protocol"] != "temperature_primary_SMA_full_EOS":
+        raise ValueError("The obsolete pressure-dependent-energy cold protocol is not admissible")
     runtime_file = Path(design["source_epoch"])/"state_interface_roundtrip.json"
     if sha256(runtime_file) != design["source_runtime_sha256"]:
         raise ValueError("Changed source runtime recipe")
@@ -205,9 +225,9 @@ def analyze(root, output):
     if target["has_private_data"] or target["source_time_s"] != 0 or len(target["targets"]) != 158:
         raise ValueError("Not the new 158-coordinate public cold construction")
     construction = read(design["construction_path"])
-    untouched = {r["path"]: r for r in construction["public_targets"] if r["block_path"] not in retired}
+    untouched = expected_retained_targets(construction, design)
     current = {r["path"]: r for r in target["targets"] if r["block_path"] != added}
-    if not metadata_equal(untouched, current) or sum(r["priority"] == "High" for r in target["targets"]) != 102:
+    if not metadata_equal(untouched, current) or sum(r["priority"] == "High" for r in target["targets"]) != 100:
         raise ValueError("Unchanged cold targets or exact new priority coverage changed")
     initial = [dict(path=r["path"], unit=r["unit"], priority=r["priority"],
         **compare_initial(initial_target_value(data, r), r["value"])) for r in target["targets"]]
@@ -256,7 +276,12 @@ def analyze(root, output):
         raise ValueError("Missing original SMA initial-temperature coordinates")
     new_mass = next(r for r in initial if r["path"] == design["compensator"]["block_name"]+"/stored_mass")
     new_temp = next(r for r in initial if r["path"] == design["compensator"]["block_name"]+"/T_I")
+    primary_paths = set(design["temperature_primary_pipe_paths"]+design["temperature_primary_chamber_paths"])
+    primary_temperatures = [r for r in initial if r["unit"] == "K" and model+"/"+r["path"].rsplit("/",1)[0] in primary_paths]
+    if len(primary_temperatures) != 25:
+        raise ValueError("Missing the declared 23 SMA fluid and two chamber temperatures")
     checks = dict(original_SMA_cold_temperature=all(r["abs_error"] <= 1e-6 for r in original_sma),
+        all_temperature_primary_initial_values=all(r["abs_error"] <= 1e-6 for r in primary_temperatures),
         new_cold_extensive_mass=new_mass["within_strict_comparison"], new_mixed_body_temperature=new_temp["abs_error"] <= 1e-6,
         full_EOS_properties=all(r["pass_"] for r in EOS),
         local_mass_energy=all(r["mass_closure_pass"] and r["energy_closure_pass"] for r in local),

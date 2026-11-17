@@ -5,6 +5,7 @@ function result=Run_HeatDriveECC_CommonExpansionCold(repo,design_file,folder,dur
     design=jsondecode(fileread(design_file));design_sha=file_hash(design_file);
     assert(strcmp(design.schema,'heatdrive_ecc_common_expansion_cold_design_v1') && ...
         design.expected_storage_count==97 && strcmp(design.common_connection_face,'B') && ...
+        strcmp(design.initialization_protocol,'temperature_primary_SMA_full_EOS') && ...
         design.compensator.auxiliary_reference_conserves_initial_wall_energy && ...
         ~design.complete_OP_imported && ~design.production_recovery_allowed);
     runner_sha=file_hash([mfilename('fullpath') '.m']);
@@ -72,7 +73,7 @@ function result=Run_HeatDriveECC_CommonExpansionCold(repo,design_file,folder,dur
         before=Export_HeatDriveECC_TLConnectivity(model);
         [contract,change]=apply_boundary(model,contract,design,before);
         [cold_public_targets,targets]=cold_targets(model,construction,design);
-        assert(numel(targets)==158 && sum(cellfun(@(r)strcmp(r.priority,'High'),targets))==102 && ...
+        assert(numel(targets)==158 && sum(cellfun(@(r)strcmp(r.priority,'High'),targets))==100 && ...
             ~hasPrivateData(cold_public_targets));
         assignin('base','cold_public_targets',cold_public_targets);
         set_param(model,'SimscapeUseOperatingPoints','on','SimscapeOperatingPoint','cold_public_targets');
@@ -80,6 +81,7 @@ function result=Run_HeatDriveECC_CommonExpansionCold(repo,design_file,folder,dur
         contract.initialization_construction_sha256=design_sha;
         contract.common_SMA_compensator=struct('design_sha256',design_sha,'change',change, ...
             'constant_external_load_not_sealed_gas',true,'legacy_sensor_names_not_compensator_state_measurements',true);
+        contract.cold_initialization_protocol=design.initialization_protocol;
         contract.tl_topology=Export_HeatDriveECC_TLConnectivity(model);
         contract.thermal_topology=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
         options.model_path=isolated;options.outputs_dir=folder;options.report_path=fullfile(folder,'diagnostic_report.txt');
@@ -162,10 +164,10 @@ function [contract,change]=apply_boundary(model,contract,design,topology)
     values=[p.tank_area_m2,p.port_area_m2,p.p_environment_Pa,p.gravity_m_s2,p.reference_temperature_K, ...
         p.auxiliary_depth_m,p.initial_mass_kg];units={'m^2','m^2','Pa','m/s^2','K','m','kg'};
     for k=1:numel(fields),set_param(block,fields{k},num2str(values(k),17),[fields{k} '_unit'],units{k});end
-    set_param(block,'stored_energy_specify','on','stored_energy_priority','High', ...
+    set_param(block,'stored_energy_specify','on','stored_energy_priority','None', ...
         'stored_energy',num2str(p.initial_extended_energy_J,17),'stored_energy_unit','J', ...
         'mass_offset_specify','on','mass_offset_priority','High','mass_offset','0','mass_offset_unit','kg', ...
-        'T_I_specify','on','T_I_priority','Low','T_I',num2str(p.initial_temperature_K,17),'T_I_unit','K');
+        'T_I_specify','on','T_I_priority','High','T_I',num2str(p.initial_temperature_K,17),'T_I_unit','K');
     pump=[model '/' design.common_connection_block];ports=Map_HeatDriveECC_PhysicalPortHandles(pump,scratch);
     suction=ports(cellfun(@(r)strcmp(r.name,design.common_connection_face),ports));assert(isscalar(suction));
     ports=Map_HeatDriveECC_PhysicalPortHandles(block,scratch);A=ports(cellfun(@(r)strcmp(r.name,'A'),ports));assert(isscalar(A));
@@ -215,10 +217,22 @@ function [point,records]=cold_targets(model,construction,design)
     source=construction.public_targets;
     if isstruct(source),source=num2cell(source);end
     records=source(~cellfun(@(r)ismember(r.block_path,design.original_SMA_buffer_paths),source));
+    for k=1:numel(records)
+        r=records{k};
+        if ismember(r.block_path,design.temperature_primary_pipe_paths)
+            if strcmp(r.state_name,'u_I'),r.priority='None';
+            else,assert(strcmp(r.state_name,'T_I'));r.priority='High';end
+        elseif ismember(r.block_path,design.temperature_primary_chamber_paths)
+            if strcmp(r.state_name,'T_I'),r.priority='High';
+            elseif ismember(r.state_name,{'stored_mass','stored_energy'}),r.priority='None';
+            else,assert(strcmp(r.state_name,'p_I') && strcmp(r.priority,'Low'));end
+        end
+        records{k}=r;
+    end
     p=design.compensator;block=[model '/' p.block_name];
     names={'stored_mass','stored_energy','T_I','level'};units={'kg','J','K','m'};
     values=[p.initial_mass_kg,p.initial_extended_energy_J,p.initial_temperature_K,p.initial_level_m];
-    priorities={'High','High','Low','Low'};
+    priorities={'High','None','High','Low'};
     for k=1:4
         records{end+1}=struct('path',[p.block_name '/' names{k}],'block_path',block,'state_name',names{k}, ...
             'unit',units{k},'value',values(k),'priority',priorities{k},'source_time_s',0); %#ok<AGROW>

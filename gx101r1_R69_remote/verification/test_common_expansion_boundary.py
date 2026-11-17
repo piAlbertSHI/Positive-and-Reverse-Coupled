@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 
 from Prepare_HeatDriveECC_CommonExpansionBoundary import aggregate
-from Review_HeatDriveECC_CommonExpansionCold import restricted_partition, mechanism_checks
+from Review_HeatDriveECC_CommonExpansionCold import restricted_partition, mechanism_checks, expected_retained_targets
 from pathlib import Path
 
 
@@ -106,6 +106,22 @@ class CommonExpansionTests(unittest.TestCase):
         self.assertIn("mass_offset_priority','High'",source)
         self.assertIn("live=cellfun(@(r)get_param(r.handle,'Line'),vertices(indices))",source)
         self.assertIn("The complete old conserving wire net must be detached",source)
+
+    def test_temperature_primary_protocol_does_not_reuse_an_old_pressure_energy_constraint(self):
+        design = dict(original_SMA_buffer_paths=["m/retired"], temperature_primary_pipe_paths=["m/SMA/pipe"],
+                      temperature_primary_chamber_paths=["m/chamber"])
+        rows = [dict(path="SMA/pipe/u_I", block_path="m/SMA/pipe", state_name="u_I", priority="High", value=1.),
+                dict(path="SMA/pipe/T_I", block_path="m/SMA/pipe", state_name="T_I", priority="Low", value=303.15),
+                dict(path="chamber/stored_mass", block_path="m/chamber", state_name="stored_mass", priority="High", value=.002),
+                dict(path="chamber/T_I", block_path="m/chamber", state_name="T_I", priority="Low", value=393.15),
+                dict(path="SE/u_I", block_path="m/SE", state_name="u_I", priority="High", value=2.)]
+        expected = expected_retained_targets(dict(public_targets=rows), design)
+        self.assertEqual(expected["SMA/pipe/u_I"]["priority"],"None")
+        self.assertEqual(expected["SMA/pipe/T_I"]["priority"],"High")
+        self.assertEqual(expected["chamber/stored_mass"]["priority"],"None")
+        self.assertEqual(expected["chamber/T_I"]["priority"],"High")
+        self.assertEqual(expected["SE/u_I"],rows[-1])
+        self.assertEqual(rows[0]["priority"],"High")
 
 
 if __name__ == "__main__":
