@@ -96,22 +96,22 @@ function result=Run_HeatDriveECC_SharedInventoryAblation(repo,epoch,folder,durat
                 common={'volume','volume_unit','area','area_unit','p_I','p_I_unit', ...
                     'p_I_specify','p_I_priority','T_I','T_I_unit','T_I_specify','T_I_priority'};
                 for k=1:numel(contract.endpoint_chamber_paths)
-                    path=contract.endpoint_chamber_paths{k};position=get_param(path,'Position');
-                    before=Map_HeatDriveECC_PhysicalPortHandles(path,scratch);
-                    assert(numel(before)==3);settings=cellfun(@(n)get_param(path,n),common,'UniformOutput',false);
+                    chamber=contract.endpoint_chamber_paths{k};position=get_param(chamber,'Position');
+                    before=Map_HeatDriveECC_PhysicalPortHandles(chamber,scratch);
+                    assert(numel(before)==3);settings=cellfun(@(n)get_param(chamber,n),common,'UniformOutput',false);
                     for j=1:3,before{j}.connected=get_param(before{j}.handle,'Line')>=0;end
-                    hit=replace_block(model,'Name',get_param(path,'Name'),leaf{1},'noprompt');assert(isscalar(hit));
-                    set_param(path,'Position',position);
-                    for j=1:numel(common),set_param(path,common{j},settings{j});end
-                    after=Map_HeatDriveECC_PhysicalPortHandles(path,scratch);
+                    hit=replace_block(model,'Name',get_param(chamber,'Name'),leaf{1},'noprompt');assert(isscalar(hit));
+                    set_param(chamber,'Position',position);
+                    for j=1:numel(common),set_param(chamber,common{j},settings{j});end
+                    after=Map_HeatDriveECC_PhysicalPortHandles(chamber,scratch);
                     for j=1:3
                         a=before{j};b=after(cellfun(@(r)strcmp(r.name,a.name),after));assert(isscalar(b));b=b{1};
                         assert(strcmp(a.domain,b.domain) && strcmp(a.side,b.side) && a.index==b.index && ...
                             a.connected==(get_param(b.handle,'Line')>=0));
                     end
-                    row=native(cellfun(@(r)strcmp(r.block_path,path) && strcmp(r.state_name,'T_I'),native));assert(isscalar(row));
+                    row=native(cellfun(@(r)strcmp(r.block_path,chamber) && strcmp(r.state_name,'T_I'),native));assert(isscalar(row));
                     T0=value(simscape.Value(row{1}.values(1),row{1}.unit),'K');
-                    maps{end+1}=Configure_HeatDriveECC_PressureOnlyInventoryMap(path,options,T0); %#ok<AGROW>
+                    maps{end+1}=Configure_HeatDriveECC_PressureOnlyInventoryMap(chamber,options,T0); %#ok<AGROW>
                 end
                 clear scratch_cleanup
             end

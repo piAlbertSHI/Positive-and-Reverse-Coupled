@@ -139,6 +139,7 @@ class InventoryAblationTests(unittest.TestCase):
         self.assertIn("row.values=row.values(1,:)", source)
         self.assertNotIn("setInitialState(", source)
         self.assertNotIn("load(runtime.operating_point_path", source)
+        self.assertNotIn("path=contract.endpoint_chamber_paths", source)
         self.assertLess(source.index("HeatDriveECC_ObserverContext('register'"), source.index("output=sim("))
 
     def test_counterfactual_keeps_mass_energy_ports_and_constitutive_fluxes(self):
