@@ -61,6 +61,15 @@ class CommonExpansionCostTests(unittest.TestCase):
         self.assertNotIn("latest_complete_operating_point",text)
         self.assertIn("timing.ExecutionElapsedWallTime",text)
         self.assertIn("runtime.loaded_project_sources",text)
+        self.assertIn("Test_HeatDriveECC_CostPhysicalContract",text)
+        self.assertLess(text.index("simulation_timing_before_capture.json"),text.index("capture=Capture_HeatDriveECC_CoupledCVPacket"))
+
+    def test_typed_contract_restores_container_shapes_without_weakening_capture_assertion(self):
+        text=(Path(__file__).parent/"Read_HeatDriveECC_CostPhysicalContract.m").read_text(encoding="utf-8")
+        self.assertIn("contract.type_counts=reshape(double(contract.type_counts),1,[])",text)
+        self.assertIn("isequal(contract.type_counts,[46 3 2 46])",text)
+        frozen=(Path(__file__).parent/"Extract_HeatDriveECC_NativeStorageTraces.m").read_text(encoding="utf-8")
+        self.assertIn("isequal(observed_counts,inventory_contract.type_counts)",frozen)
 
 
 if __name__=="__main__":

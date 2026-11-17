@@ -33,7 +33,8 @@ function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review
     end
     verify(fullfile(source_root,'CV_options.mat'),execution.CV_packet.options_sha256);
     verify(fullfile(source_root,'cold_public_targets.json'),execution.cold_targets_sha256);
-    raw_contract=jsondecode(fileread(fullfile(source_root,'CV_contract.json')));
+    Test_HeatDriveECC_CostPhysicalContract(fullfile(source_root,'CV_contract.json'));
+    raw_contract=Read_HeatDriveECC_CostPhysicalContract(fullfile(source_root,'CV_contract.json'));
     target_spec=jsondecode(fileread(fullfile(source_root,'cold_public_targets.json')));
     assert(~target_spec.has_private_data && target_spec.source_time_s==0 && numel(target_spec.targets)==158);
     numerical_source=jsondecode(fileread(fullfile(source_root,'numerical_solver_contract.json')));
@@ -96,8 +97,12 @@ function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review
             options.model_path=isolated;options.outputs_dir=arm;options.report_path=fullfile(arm,'diagnostic_report.txt');
             assignin('base','EIGHTH_ROUND_OPTIONS',options);
             contract=raw_contract;
-            if isstruct(contract.storage_blocks),contract.storage_blocks=num2cell(contract.storage_blocks);end
-            assert(iscell(contract.storage_blocks) && numel(contract.storage_blocks)==97);
+            observed_counts=[numel(find_system(model,'LookUnderMasks','all','FollowLinks','on','MaskType','Pipe (TL)')), ...
+                numel(contract.endpoint_buffer_paths),numel(contract.endpoint_chamber_paths), ...
+                numel(find_system(model,'LookUnderMasks','all','FollowLinks','on','MaskType','Thermal Mass'))];
+            assert(isequal(observed_counts,contract.type_counts) && ...
+                all(cellfun(@(p)getSimulinkBlockHandle(p)>0,contract.storage_paths)), ...
+                'The declared physical storage coverage must match before simulation.');
             contract.tl_topology=Export_HeatDriveECC_TLConnectivity(model);
             contract.thermal_topology=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
             contract.actual_execution_numerics=before;contract.numerical_solver_contract=struct('profile',study,'actual',before);
@@ -121,6 +126,9 @@ function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review
             timings=struct('initialization_wall_s',timing.InitializationElapsedWallTime, ...
                 'execution_wall_s',timing.ExecutionElapsedWallTime,'termination_wall_s',timing.TerminationElapsedWallTime, ...
                 'total_wall_s',timing.TotalElapsedWallTime,'sim_call_wall_s',elapsed,'sim_call_cpu_s',elapsed_cpu);
+            write_json(fullfile(arm,'simulation_timing_before_capture.json'),struct('timing',timings, ...
+                'actual_numerics_before',before,'actual_numerics_after',after,'capture_complete',false, ...
+                'stop_event',metadata.ExecutionInfo.StopEvent,'production_recovery_allowed',false));
             capture=Capture_HeatDriveECC_CoupledCVPacket(output,model,options,contract,arm);
             row=struct('profile',study,'model_path',isolated,'model_sha256',file_hash(isolated), ...
                 'actual_numerics_before',before,'actual_numerics_after',after,'timing',timings, ...
