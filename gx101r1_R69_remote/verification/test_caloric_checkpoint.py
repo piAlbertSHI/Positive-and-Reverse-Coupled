@@ -145,5 +145,18 @@ class CaloricCheckpointTests(unittest.TestCase):
             Path(clearance['cycle_history_path']).write_text('{}\n', encoding='utf-8')
             with self.assertRaises(ValueError): verify_recovery_clearance(path, checkpoint, digest, proof)
 
+    def test_completed_source_requires_its_hash_and_last_checkpoint_identity(self):
+        from Audit_HeatDriveECC_SegmentedEvidence import sha256
+        from Run_HeatDriveECC_CaloricSteadyContinuation import verify_completed_source
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'execution.json'; digest, proof = '1'*64, '2'*64
+            record = dict(schema='heatdrive_ecc_caloric_steady_continuation_v1', collection_complete=True,
+                natural_exit_code=0, production_recovery_allowed=False, qualification_sha256=proof,
+                latest_checkpoint=dict(sha256=digest), cycle_reviews=[dict(latest_checkpoint=dict(sha256=digest))])
+            path.write_text(json.dumps(record), encoding='utf-8'); expected = sha256(path)
+            verify_completed_source(path, expected, digest, proof)
+            with self.assertRaises(ValueError): verify_completed_source(path, '3'*64, digest, proof)
+            with self.assertRaises(ValueError): verify_completed_source(path, expected, '3'*64, proof)
+
 
 if __name__ == '__main__': unittest.main()

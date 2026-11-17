@@ -46,7 +46,21 @@ def verify_recovery_clearance(path, checkpoint, checkpoint_sha256, qualification
     return clearance
 
 
-def load_qualified(proof_path, override=None, override_sha256=None, recovery_clearance=None):
+def verify_completed_source(path, expected_sha256, checkpoint_sha256, qualification_sha256):
+    if path is None or expected_sha256 is None or sha256(path) != expected_sha256:
+        raise ValueError('Completed-source recovery requires the frozen execution-record hash')
+    record = read(path)
+    if (record['schema'] != 'heatdrive_ecc_caloric_steady_continuation_v1'
+            or not record['collection_complete'] or record['natural_exit_code'] != 0
+            or record['production_recovery_allowed'] or record['qualification_sha256'] != qualification_sha256
+            or record['latest_checkpoint']['sha256'] != checkpoint_sha256
+            or record['cycle_reviews'][-1]['latest_checkpoint']['sha256'] != checkpoint_sha256):
+        raise ValueError('Checkpoint is not the last verified completed-source state')
+    return record
+
+
+def load_qualified(proof_path, override=None, override_sha256=None, recovery_clearance=None,
+                   completed_source=None, completed_source_sha256=None):
     proof = read(proof_path)
     if (proof['schema'] != 'heatdrive_ecc_caloric_restart_qualification_v1'
             or not proof['collection_complete'] or not proof['qualification_pass']
@@ -61,13 +75,21 @@ def load_qualified(proof_path, override=None, override_sha256=None, recovery_cle
     e, model, _ = legacy_boundary(legacy.parent, Path(proof['review_path']))
     if e['contract_sha256'] != proof['contract_sha256']: raise ValueError('Changed physical contract')
     source = proof['qualified_checkpoint']
+    completed = None
     if override is not None:
         if override_sha256 is None: raise ValueError('Recovery checkpoint needs an exact hash')
-        verify_recovery_clearance(recovery_clearance, override, override_sha256, sha256(proof_path))
+        if completed_source is not None:
+            if recovery_clearance is not None: raise ValueError('Choose completed or interrupted-source recovery')
+            completed = verify_completed_source(completed_source, completed_source_sha256, override_sha256, sha256(proof_path))
+        else:
+            verify_recovery_clearance(recovery_clearance, override, override_sha256, sha256(proof_path))
         source = dict(path=str(override), sha256=override_sha256)
     state, meta = read_checkpoint(Path(source['path']), model, proof['contract_sha256'], source['sha256'])
     if override is not None and meta['origin'].get('qualification_decision_sha256') != sha256(proof_path):
         raise ValueError('Recovery checkpoint belongs to another qualification epoch')
+    if completed is not None and (state['completed_cycles'] != completed['result']['cycles']
+            or state['time_s'] != completed['result']['completed_time_s']):
+        raise ValueError('Completed-source clock does not match the checkpoint')
     if state['numerical_policy']['rtol'] != 1e-8 or state['numerical_policy']['max_step_s'] != .005:
         raise ValueError('The qualified continuation does not authorize a numerical-policy change')
     previous = None
@@ -83,7 +105,8 @@ def load_qualified(proof_path, override=None, override_sha256=None, recovery_cle
 def run(args):
     if args.output.exists(): raise FileExistsError('Never overwrite a continuation run')
     if not 30 <= args.max_cycles <= 120: raise ValueError('Require a bounded absolute target between C30 and C120')
-    proof, e, model, state, source, previous = load_qualified(args.qualification, args.checkpoint, args.checkpoint_sha256, args.recovery_clearance)
+    proof, e, model, state, source, previous = load_qualified(args.qualification, args.checkpoint, args.checkpoint_sha256,
+        args.recovery_clearance, args.completed_source, args.completed_source_sha256)
     if state['completed_cycles'] >= args.max_cycles: raise ValueError('Target must advance the actual reference cycle')
     provenance = execution_provenance((Path(__file__).name, 'HeatDriveECC_CaloricPeriodicity.py',
         'HeatDriveECC_CurrentCaloricMetrics.py', 'Qualify_HeatDriveECC_CaloricRestart.py'))
@@ -92,6 +115,8 @@ def run(args):
         qualification_path=str(args.qualification), qualification_sha256=sha256(args.qualification),
         recovery_clearance_path=str(args.recovery_clearance) if args.recovery_clearance else None,
         recovery_clearance_sha256=sha256(args.recovery_clearance) if args.recovery_clearance else None,
+        completed_source_path=str(args.completed_source) if args.completed_source else None,
+        completed_source_sha256=args.completed_source_sha256,
         source_checkpoint=source, source_completed_cycles=state['completed_cycles'], source_time_s=state['time_s'],
         contract_path=proof['contract_path'], contract_sha256=proof['contract_sha256'], network_contract=e['network_contract'],
         coordinate_slices=e['coordinate_slices'], max_absolute_cycles=args.max_cycles,
@@ -184,5 +209,6 @@ if __name__ == '__main__':
     p.add_argument('--max-cycles', type=int, default=120)
     p.add_argument('--checkpoint', type=Path); p.add_argument('--checkpoint-sha256')
     p.add_argument('--recovery-clearance', type=Path)
+    p.add_argument('--completed-source', type=Path); p.add_argument('--completed-source-sha256')
     a = p.parse_args(); a.output = a.output.resolve(); a.qualification = a.qualification.resolve()
     run(a)
