@@ -14,6 +14,7 @@ from Reference_HeatDriveECC_TensileCaloric import (
 from Run_HeatDriveECC_CurrentCaloric import reconstruct
 from Run_HeatDriveECC_CaloricCycle import simulate
 from Run_HeatDriveECC_MechanicalMatrix import checked_baseline, observe_profiles, prepare, write, completed_arm
+from Review_HeatDriveECC_MechanicalMatrix import packet, endpoint, ORDER
 
 
 class TensileCaloricTests(unittest.TestCase):
@@ -215,6 +216,27 @@ class TensileCaloricTests(unittest.TestCase):
         self.assertEqual(json.loads(json.dumps(review, allow_nan=False)), review)
         changed = copy.deepcopy(expected); changed['geometry']['L_r_m'] *= 1.01
         with self.assertRaises(ValueError): completed_arm(Path(evidence['root']), changed)
+
+    def test_saved_unloading_evidence_is_passive_and_does_not_make_a_new_gate(self):
+        matrix = json.loads(Path('<local-path>').read_text())
+        model, profiles, _ = packet(ORDER[0], matrix['arms'][ORDER[0]])
+        before = profiles['diagnostic_coordinates_NOT_OP'].copy()
+        observed, p, drive = endpoint(model, profiles)
+        np.testing.assert_array_equal(profiles['diagnostic_coordinates_NOT_OP'], before)
+        self.assertEqual(observed['zero_based_SE_cell'], int(np.argmax(p['xr'])))
+        self.assertAlmostEqual(observed['unloading_drive_MPa'], drive[np.argmax(p['xr'])]/1e6)
+        self.assertTrue(observed['no_universal_phase_completion_gate_introduced'])
+        self.assertNotIn('pass', observed)
+
+    def test_conditional_heat_demand_uses_same_declared_latent_and_cp_law(self):
+        matrix = json.loads(Path('<local-path>').read_text())
+        model, profiles, _ = packet(ORDER[2], matrix['arms'][ORDER[2]])
+        observed, p, _ = endpoint(model, profiles); j = observed['zero_based_SE_cell']
+        material = model.c['materials']['SE']; mass = model.c['solid_mass_kg']['SE']/model.n
+        self.assertEqual(observed['SE_stress_MPa'], 0)
+        expected = mass*(material['cp_J_per_kgK']*(material['T_As_K']-p['Tr'][j])
+            +material['Delta_h_J_per_kg']*p['xr'][j])
+        self.assertEqual(observed['conditional_heat_to_xM0_at_declared_surface_intercept_J'], expected)
 
 
 if __name__ == '__main__': unittest.main()
