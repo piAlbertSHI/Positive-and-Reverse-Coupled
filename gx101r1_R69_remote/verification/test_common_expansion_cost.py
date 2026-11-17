@@ -83,7 +83,11 @@ class CommonExpansionCostTests(unittest.TestCase):
         producer=(folder/"Profile_HeatDriveECC_CommonExpansionCost.m").read_text(encoding="utf-8")
         self.assertIn("if ~strcmp(mode,'factorial'),settings=settings(2);end",producer)
         self.assertIn("duration=.35",producer)
-        self.assertIn("if strcmp(mode,'accelerator_check'),execution_mode='accelerator'",producer)
+        self.assertIn("'classic_accelerator_check'",producer)
+        self.assertIn("set_param(0,'GlobalUseClassicAccelMode','on')",producer)
+        self.assertIn("clear cleanup_classic",producer)
+        self.assertIn("row.compiled_MEX_artifacts=generated",producer)
+        self.assertLess(producer.index("row=struct('profile'"),producer.index("row.compiled_MEX_artifacts=generated"))
 
     def test_profile_passivity_compares_real_shared_samples_without_interpolation(self):
         key=("m/pipe","T_I")

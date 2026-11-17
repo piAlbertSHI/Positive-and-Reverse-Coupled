@@ -1,9 +1,10 @@
 function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review_file,folder,mode)
 % Factorial numerical cost probe of one cold physical model; never resume OP.
     if nargin<5,mode='factorial';end
-    assert(ismember(mode,{'factorial','block_profile','accelerator_check'}));
+    assert(ismember(mode,{'factorial','block_profile','accelerator_check','classic_accelerator_check'}));
     duration=.2;if ~strcmp(mode,'factorial'),duration=.35;end
-    execution_mode='normal';if strcmp(mode,'accelerator_check'),execution_mode='accelerator';end
+    classic=strcmp(mode,'classic_accelerator_check');
+    execution_mode='normal';if ismember(mode,{'accelerator_check','classic_accelerator_check'}),execution_mode='accelerator';end
     assert(~isfolder(folder));mkdir(folder);
     old=pwd;old_path=path;restore=onCleanup(@() restore_environment(old,old_path));
     addpath(repo,fullfile(repo,'verification'));
@@ -60,6 +61,15 @@ function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review
         'physical_or_controller_parameters_changed',false,'old_complete_OP_loaded',false, ...
         'checkpoint_or_full_state_history_saved',false,'production_recovery_allowed',false, ...
         'all_mechanism_gates_evaluated',false,'outer_solve_eligible',false,'Table4_reproduction_claim',false);
+    if classic
+        prior_classic=get_param(0,'GlobalUseClassicAccelMode');
+        cleanup_classic=onCleanup(@() set_param(0,'GlobalUseClassicAccelMode',prior_classic));
+        set_param(0,'GlobalUseClassicAccelMode','on');
+        assert(strcmp(get_param(0,'GlobalUseClassicAccelMode'),'on'));
+        result.classic_environment=struct('process_pid',feature('getpid'), ...
+            'GlobalUseClassicAccelMode_before',prior_classic,'GlobalUseClassicAccelMode_during','on', ...
+            'only_this_fresh_MATLAB_process_affected',true,'compiler_optimization_requested','on');
+    end
     write_json(fullfile(folder,'cost_probe_plan.json'),result);
     try
         for k=1:numel(settings)
@@ -82,6 +92,7 @@ function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review
                 'StartTime','0','StopTime',num2str(duration,17),'Solver',study.solver,'FixedStep','0.001', ...
                 'SimulationMode',execution_mode,'FastRestart','off','ReturnWorkspaceOutputs','on');
             if strcmp(mode,'block_profile'),set_param(model,'Profile','on');end
+            if classic,set_param(model,'SimCompilerOptimization','on');end
             solver=find_system(model,'LookUnderMasks','all','FollowLinks','on','MaskType','Solver Configuration');
             assert(isscalar(solver));solver=solver{1};
             changed={'ConsistencyTolSource','ConsistencyAbsTol','ConsistencyRelTol','ResidualTolerance'};
@@ -140,12 +151,24 @@ function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review
                 block_profile=Export_HeatDriveECC_BlockCostProfile(output);
                 write_json(fullfile(arm,'block_cost_profile.json'),block_profile);
             end
+            if classic
+                assert(strcmp(get_param(0,'GlobalUseClassicAccelMode'),'on'));
+                binaries=dir(fullfile(arm,'**','*.mexw64'));assert(~isempty(binaries),'No classic accelerator MEX generated.');
+                assert(any(contains({binaries.name},[model '_acc'])),'No compiled model accelerator engine found.');
+                generated={};
+                for j=1:numel(binaries)
+                    binary=fullfile(binaries(j).folder,binaries(j).name);
+                    generated{end+1}=struct('path',binary,'bytes',binaries(j).bytes,'sha256',file_hash(binary)); %#ok<AGROW>
+                end
+                write_json(fullfile(arm,'classic_generated_artifacts.json'),struct('compiled_MEX_artifacts',{generated}));
+            end
             capture=Capture_HeatDriveECC_CoupledCVPacket(output,model,options,contract,arm);
             row=struct('profile',study,'model_path',isolated,'model_sha256',file_hash(isolated), ...
                 'actual_numerics_before',before,'actual_numerics_after',after,'timing',timings, ...
                 'simulation_metadata_solver',metadata.ModelInfo.SolverInfo,'CV_packet',capture, ...
                 'public_cold_targets_sha256',file_hash(fullfile(arm,'public_cold_targets.json')), ...
                 'no_physical_state_imported',true,'production_recovery_allowed',false);
+            if classic,row.compiled_MEX_artifacts=generated;end
             if strcmp(mode,'block_profile')
                 row.block_cost_profile_sha256=file_hash(fullfile(arm,'block_cost_profile.json'));
                 row.block_profile_exporter_sha256=file_hash(fullfile(repo,'verification','Export_HeatDriveECC_BlockCostProfile.m'));
@@ -156,6 +179,11 @@ function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review
             HeatDriveECC_ObserverContext('clear',model);
         end
         verify(execution.model_path,execution.model_sha256);verify(protected,protected_sha);
+        if classic
+            clear cleanup_classic
+            result.classic_environment.GlobalUseClassicAccelMode_after=get_param(0,'GlobalUseClassicAccelMode');
+            assert(strcmp(result.classic_environment.GlobalUseClassicAccelMode_after,prior_classic));
+        end
         result.execution_complete=true;result.protected_root_model_sha256=protected_sha;
         write_json(fullfile(folder,'cost_probe_execution.json'),result);
         disp(jsonencode(struct('execution_complete',true,'completed_cases',numel(result.cases),'folder',folder, ...
@@ -169,7 +197,7 @@ function value=snapshot(model,solver)
     fields={'UseLocalSolver','LocalSolverChoice','LocalSolverSampleTime','DoFixedCost','ConsistencySolver', ...
         'ConsistencyTolSource','ConsistencyAbsTol','ConsistencyRelTol','ResidualTolerance','ConsistencyTolFactor','DoDC'};
     value=struct();for k=1:numel(fields),value.(fields{k})=get_param(solver,fields{k});end
-    fields={'Solver','SolverType','FixedStep','RelTol','AbsTol','MaxStep','SimulationMode'};
+    fields={'Solver','SolverType','FixedStep','RelTol','AbsTol','MaxStep','SimulationMode','SimCompilerOptimization'};
     for k=1:numel(fields),value.(['global_' fields{k}])=get_param(model,fields{k});end
 end
 function verify(file,expected),assert(strcmp(file_hash(file),expected),'Frozen input changed: %s',file);end

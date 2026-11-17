@@ -22,7 +22,7 @@ def verify_run(root):
     if (not execution["execution_complete"] or execution["old_complete_OP_loaded"]
             or execution["checkpoint_or_full_state_history_saved"] or execution["production_recovery_allowed"]
             or execution["physical_or_controller_parameters_changed"] or len(execution["cases"])!=1
-            or execution["mode"] not in ("block_profile","accelerator_check") or execution["stop_time_s"]!=.35):
+            or execution["mode"] not in ("block_profile","accelerator_check","classic_accelerator_check") or execution["stop_time_s"]!=.35):
         raise ValueError("Unexpected bounded profiling/acceleration experiment")
     project=Path(__file__).resolve().parents[2]
     producer=subprocess.check_output(["git","-C",str(project),"show",execution["execution_commit"]+
@@ -36,11 +36,21 @@ def verify_run(root):
     if sha256(Path(source["model_path"]))!=source["model_sha256"]:
         raise ValueError("Changed physical source SLX")
     case=execution["cases"][0];folder=root/case["profile"]["name"]
-    mode="accelerator" if execution["mode"]=="accelerator_check" else "normal"
+    mode="normal" if execution["mode"]=="block_profile" else "accelerator"
     model=Path(case["model_path"])
     if sha256(model)!=case["model_sha256"] or physical_xml_signature(model)!=physical_xml_signature(source["model_path"]):
         raise ValueError("Profiling or acceleration changed a physical block or wire")
     check_numerics(case,model,mode)
+    if execution["mode"]=="classic_accelerator_check":
+        environment=execution["classic_environment"]
+        if (environment["GlobalUseClassicAccelMode_during"]!="on"
+                or environment["GlobalUseClassicAccelMode_after"]!=environment["GlobalUseClassicAccelMode_before"]
+                or case["actual_numerics_after"]["global_SimCompilerOptimization"]!="on"
+                or not case["compiled_MEX_artifacts"]):
+            raise ValueError("Classic compiled execution or process-local restoration not evidenced")
+        for artifact in case["compiled_MEX_artifacts"]:
+            if sha256(Path(artifact["path"]))!=artifact["sha256"]:
+                raise ValueError("Compiled acceleration artifact changed")
     for role in ("native","workspace","source","options"):
         if sha256(Path(case["CV_packet"][role+"_file"]))!=case["CV_packet"][role+"_sha256"]:
             raise ValueError("Changed captured evidence")
