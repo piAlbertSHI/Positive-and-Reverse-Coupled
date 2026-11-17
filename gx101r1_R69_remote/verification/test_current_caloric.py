@@ -9,6 +9,8 @@ import numpy as np
 from Audit_HeatDriveECC_SegmentedEvidence import sha256
 from Reference_HeatDriveECC_CurrentCaloric import mixed_energy,mixed_temperature
 from Run_HeatDriveECC_CurrentCaloric import reconstruct
+from Run_HeatDriveECC_CurrentCaloricBDF import NewtonTrialModel
+from Review_HeatDriveECC_CurrentCaloric import default_helper_compatible
 
 
 class CurrentCaloricTests(unittest.TestCase):
@@ -77,6 +79,20 @@ class CurrentCaloricTests(unittest.TestCase):
         text=Path(__file__).with_name('Run_HeatDriveECC_CurrentCaloric.py').read_text(encoding='utf-8')
         self.assertIn('from Run_HeatDriveECC_CaloricCycle import simulate',text)
         self.assertNotIn('setInitialState',text)
+
+    def test_newton_trial_extension_never_changes_accepted_state_checks(self):
+        m=self.model;trial=NewtonTrialModel(m.c,m.fluids);y=self.varied_state()
+        for stage in (1,2,3,4):
+            np.testing.assert_array_equal(m.evaluate(y,stage)[0],trial.evaluate(y,stage)[0])
+        y[m.slices['phase_a'].start]=1.01;before=y.copy()
+        with self.assertRaises(ValueError):m.evaluate(y,1)
+        trial.evaluate(y,1);np.testing.assert_array_equal(y,before)
+
+    def test_only_default_preserving_phase_check_keyword_is_historically_compatible(self):
+        old='def unpack(self,y):\n if min(y)<0 or max(y)>1:raise ValueError()\n return y\n'
+        new='def unpack(self,y,*,check_phase=True):\n if check_phase and (min(y)<0 or max(y)>1):raise ValueError()\n return y\n'
+        self.assertTrue(default_helper_compatible(old,new))
+        self.assertFalse(default_helper_compatible(old,new.replace('return y','return y*2')))
 
 
 if __name__=='__main__':unittest.main()

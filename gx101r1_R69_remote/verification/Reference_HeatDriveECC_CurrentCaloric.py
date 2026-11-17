@@ -58,13 +58,13 @@ class CurrentCaloricCycle(CaloricCycle):
             y[s['water_chambers']][j]=body['fixed_mass_kg']*self.fluids['SMA'].enthalpy(body['initial_T_K'])
         return y
 
-    def unpack(self,y):
+    def unpack(self,y,*,check_phase=True):
         if y.shape!=(self.size,) or not np.isfinite(y).all():raise ValueError('Invalid current caloric coordinates')
         s=self.slices;c=self.c;t={};h={}
         for name,item in self.components.items():
             h[name]=y[s[name]]/self.masses[name];t[name]=self.fluids[item['fluid']].temperature(h[name])
         xa,xr=y[s['phase_a']],y[s['phase_r']]
-        if min(xa.min(),xr.min()) < -1e-10 or max(xa.max(),xr.max())>1+1e-10:raise ValueError('Phase left its physical interval')
+        if check_phase and (min(xa.min(),xr.min()) < -1e-10 or max(xa.max(),xr.max())>1+1e-10):raise ValueError('Phase left its physical interval')
         masses=np.asarray(c['buffer_initial_masses_kg'])+np.r_[0.,y[s['buffer_mass_change']]]
         bt=np.array([mixed_temperature(self.fluids[m],y[s['buffer_H']][j],masses[j],c['buffer_auxiliary_capacity_J_K'][j])
             for j,m in enumerate(('SMA','SE','SE'))])
