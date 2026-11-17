@@ -14,7 +14,7 @@ import traceback
 
 import numpy as np
 import scipy
-from scipy.integrate import BDF
+from scipy.integrate import BDF,Radau
 from scipy.io import loadmat
 from threadpoolctl import threadpool_limits
 
@@ -51,7 +51,7 @@ def metrics(model,y,stage,cp):
     return np.r_[temperatures[:2],flow*cp*(temperatures[1]-temperatures[2]),flow*(hcold-hbed),sensor,positive_source]
 
 
-def simulate_bdf(model,cycles,max_step,cp,stage_sink):
+def simulate_bdf(model,cycles,max_step,cp,stage_sink,method='BDF'):
     trial=NewtonTrialModel(model.c,model.fluids);y0=model.initial_state();y=y0.copy();start=0.
     samples=[y.copy()];clocks=[0.];stages=[1];transitions=[];cycle_rows=[];previous=None
     atol=np.full(model.size,1e-10)
@@ -70,16 +70,20 @@ def simulate_bdf(model,cycles,max_step,cp,stage_sink):
                 phase=np.r_[value[model.slices['phase_a']],value[model.slices['phase_r']]]
                 trial_phase[0]=min(trial_phase[0],float(phase.min()));trial_phase[1]=max(trial_phase[1],float(phase.max()))
                 return trial.evaluate(value,stage)[0]
-            solver=BDF(rhs,start,y,stop,max_step=max_step,rtol=1e-8,atol=atol,first_step=1e-6,
+            solver_type={'BDF':BDF,'Radau':Radau}[method]
+            solver=solver_type(rhs,start,y,stop,max_step=max_step,rtol=1e-8,atol=atol,first_step=1e-6,
                 jac=lambda t,value:bounded_jacobian(rhs,t,value,model))
             if not np.array_equal(y,before):raise RuntimeError('Implicit initialization changed accepted physical state')
             if start:transitions.append(dict(time_s=start,to_stage=stage,state_bitwise_unchanged=True))
             next_sample=start+.05
             while solver.status=='running':
                 begin=solver.t;message=solver.step()
-                if solver.status=='failed':raise RuntimeError('BDF failed: '+str(message))
+                if solver.status=='failed':raise RuntimeError(method+' failed: '+str(message))
                 y=solver.y.copy();counts['accepted_steps']+=1
-                _,p,m=model.evaluate(y,stage)
+                try:_,p,m=model.evaluate(y,stage)
+                except ValueError as error:
+                    phase=np.r_[y[model.slices['phase_a']],y[model.slices['phase_r']]]
+                    raise RuntimeError(f'{method} accepted state rejected at t={solver.t:.17g}; phase min/max={phase.min():.17g}/{phase.max():.17g}: {error}') from error
                 for key,value in model.balance(y,y0).items():maxima[key]=max(maxima[key],abs(float(value)))
                 for key in ('force_residual_N','displacement_residual_m'):maxima[key]=max(maxima[key],abs(float(m[key])))
                 maxima['instantaneous_mechanical_residual_W']=max(maxima['instantaneous_mechanical_residual_W'],abs(float(m['mechanical_a_W'].sum()+m['mechanical_r_W'].sum())))
@@ -94,7 +98,7 @@ def simulate_bdf(model,cycles,max_step,cp,stage_sink):
                     while next_sample<stop-1e-12 and next_sample<=solver.t+1e-12:
                         observed=dense(next_sample);model.unpack(observed)
                         samples.append(observed.copy());clocks.append(next_sample);stages.append(stage);next_sample+=.05
-            if solver.t!=stop:raise RuntimeError('BDF did not reach the exact stage endpoint')
+            if solver.t!=stop:raise RuntimeError(method+' did not reach the exact stage endpoint')
             for key in ('nfev','njev','nlu'):counts[key]+=getattr(solver,key)
             p=model.unpack(y);samples.append(y.copy());clocks.append(stop);stages.append(stage)
             event=dict(stage=stage,time_s=stop,SMA_T_range_K=[float(p['Ta'].min()),float(p['Ta'].max())],SE_T_range_K=[float(p['Tr'].min()),float(p['Tr'].max())],
@@ -113,13 +117,13 @@ def simulate_bdf(model,cycles,max_step,cp,stage_sink):
     return dict(time_s=np.array(clocks),completed_stage=np.array(stages),diagnostic_coordinates_NOT_OP=np.array(samples)),dict(
         cycles=cycles,completed_time_s=start,maximum_online_numerical_residuals=maxima,phase_range_all_accepted_steps=accepted_phase,
         trial_phase_range_not_accepted_states=trial_phase,stage_transitions=transitions,cycle_observations=cycle_rows,**counts,
-        integration='public scipy.integrate.BDF, monolithic implicit variable order 1-5, same physical RHS',
+        integration='public scipy.integrate.'+method+', monolithic implicit same physical RHS',
         actual_rtol=1e-8,atol_by_coordinate=atol.tolist(),metric_names=['hhex_outlet_T_integral_K_s','chex_outlet_T_integral_K_s','Eq10_cp_stream_energy_J','native_caloric_advective_energy_J','CHEX_sensor_energy_J','positive_source_heat_J'],
         metric_cp_J_kgK=cp,metrics_are_passive_Gauss3_and_5_on_each_accepted_dense_interval=True,
         no_physical_projection_clipping_or_inventory_correction=True)
 
 
-def run(contract_path,material_review,output,cycles,max_step):
+def run(contract_path,material_review,output,cycles,max_step,method='BDF'):
     if output.exists():raise FileExistsError('Never overwrite an implicit thermal trial')
     c=json.loads(contract_path.read_text(encoding='utf-8-sig'));proof=json.loads(material_review.read_text(encoding='utf-8-sig'))
     if not proof['parity_pass'] or proof['contract_sha256']!=sha256(contract_path):raise ValueError('Require current material parity')
@@ -135,7 +139,7 @@ def run(contract_path,material_review,output,cycles,max_step):
         execution_commit=subprocess.check_output(['git','-C',str(Path(__file__).resolve().parents[2]),'rev-parse','HEAD'],text=True).strip(),
         source_sha256={p:sha256(Path(__file__).with_name(p)) for p in files},runtime=dict(python=platform.python_version(),scipy=scipy.__version__,numpy=np.__version__),
         network_contract=c,contract_path=str(contract_path),contract_sha256=sha256(contract_path),material_review_path=str(material_review),material_review_sha256=sha256(material_review),
-        requested_cycles=cycles,max_step_s=max_step,actual_rtol=1e-8,coordinate_slices={k:[v.start,v.stop] for k,v in model.slices.items()},
+        requested_cycles=cycles,max_step_s=max_step,method=method,actual_rtol=1e-8,coordinate_slices={k:[v.start,v.stop] for k,v in model.slices.items()},
         complete_state_imported=False,checkpoint_saved=False,full_step_history_saved=False,all_mechanism_gates_evaluated=False,
         full_EOS_or_native_Pipe_heat_law_equivalence_claimed=False,production_recovery_allowed=False,outer_solve_eligible=False,Table4_reproduction_claim=False)
     def write(name,value):(output/name).write_text(json.dumps(value,indent=2,allow_nan=False)+'\n',encoding='utf-8')
@@ -143,7 +147,7 @@ def run(contract_path,material_review,output,cycles,max_step):
     try:
         with (output/'completed_stage_observations.jsonl').open('x',encoding='utf-8') as stream,threadpool_limits(limits=1):
             def stage_sink(row):stream.write(json.dumps(row,allow_nan=False)+'\n');stream.flush()
-            profiles,result=simulate_bdf(model,cycles,max_step,cp,stage_sink)
+            profiles,result=simulate_bdf(model,cycles,max_step,cp,stage_sink,method)
         file=output/'selected_current_profiles.npz';np.savez_compressed(file,**profiles)
         record.update(result,collection_complete=True,wall_seconds=time.perf_counter()-wall,raw=dict(file=file.name,sha256=sha256(file),bytes=file.stat().st_size))
         write('current_caloric_execution.json',record)
@@ -157,4 +161,5 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     for key in ('contract','material-review','output'):p.add_argument('--'+key,type=Path,required=True)
     p.add_argument('--cycles',type=int,choices=(2,20),required=True);p.add_argument('--max-step',type=float,choices=(.005,.05),required=True)
-    a=p.parse_args();run(a.contract.resolve(),a.material_review.resolve(),a.output.resolve(),a.cycles,a.max_step)
+    p.add_argument('--method',choices=('BDF','Radau'),default='BDF')
+    a=p.parse_args();run(a.contract.resolve(),a.material_review.resolve(),a.output.resolve(),a.cycles,a.max_step,a.method)
