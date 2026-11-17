@@ -138,7 +138,7 @@ def bounded_initial_review(initial, design, actual_energy):
         raise ValueError("Incorrect cold temperature coverage or expanded admission scope")
     p = design["compensator"]
     mass = next(r for r in initial if r["path"] == p["block_name"]+"/stored_mass")
-    energy_error = abs(actual_energy-p["initial_extended_energy_J"])
+    energy_error = float(abs(actual_energy-p["initial_extended_energy_J"]))
     checks = dict(all_97_initial_temperatures=max(r["abs_error"] for r in temperatures) <= budget["temperature_budget_K"],
         common_mass_within_thermal_resolution=mass["abs_error"] <= budget["common_mass_budget_kg"],
         common_expanded_energy_within_thermal_resolution=energy_error <= budget["common_expanded_energy_budget_J"])

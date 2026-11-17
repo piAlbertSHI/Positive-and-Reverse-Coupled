@@ -1,5 +1,6 @@
 """Conservative consolidation does not invent mass, energy or compliance."""
 import copy
+import json
 import unittest
 import numpy as np
 
@@ -151,7 +152,8 @@ class CommonExpansionTests(unittest.TestCase):
         design = dict(compensator=p, initialization_admission=budget)
         initial = [dict(path="body"+str(k)+"/T_I", unit="K", abs_error=9e-5) for k in range(97)]
         initial.append(dict(path=p["block_name"]+"/stored_mass", unit="kg", abs_error=0.,actual=p["initial_mass_kg"]))
-        review = bounded_initial_review(initial, design, p["initial_extended_energy_J"])
+        review = bounded_initial_review(initial, design, np.float64(p["initial_extended_energy_J"]))
+        self.assertTrue(json.loads(json.dumps(review,allow_nan=False))["pass_"])
         self.assertTrue(review["pass_"])
         self.assertTrue(review["not_strict_coordinate_equivalence"])
         initial[0]["abs_error"] = 1.01e-4
