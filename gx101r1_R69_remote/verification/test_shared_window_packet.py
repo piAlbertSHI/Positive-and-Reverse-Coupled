@@ -62,6 +62,8 @@ class SharedWindowTests(unittest.TestCase):
         self.assertIn("setInitialState(current)", source)
         self.assertIn("latest_complete_operating_point.mat", source)
         self.assertIn("checkpoint_retirement_receipt.json", source)
+        self.assertLess(source.index("HeatDriveECC_ObserverContext('register'"),
+                        source.index("output=sim("))
         self.assertLess(source.index("assert(review.diagnostic_continuation_subset_pass"),
                         source.index("movefile(pending,latest,'f')"))
         self.assertNotIn("SimscapeLogDataHistory", source)

@@ -32,6 +32,7 @@ function result=Collect_HeatDriveECC_SharedEndpointWindow(repo,folder,input,poin
         start=1400+(k-1)*20;stop=start+20;
         packet=fullfile(folder,sprintf('packet_C%03d_C%03d',start/10+1,stop/10));mkdir(packet);
         assert(current.snapshotTime==start);
+        HeatDriveECC_ObserverContext('register',model,fullfile(packet,'solver_time.json'));
         output=sim(input.setModelParameter('StopTime',num2str(stop,17)).setInitialState(current));
         assert(isempty(output.ErrorMessage),'Packet failed: %s',output.ErrorMessage);
         diagnostic_operating_point=output.interface_final_op;production_recovery_allowed=false; %#ok<NASGU>
