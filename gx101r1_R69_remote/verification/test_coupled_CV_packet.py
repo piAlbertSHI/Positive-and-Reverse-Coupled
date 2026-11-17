@@ -46,7 +46,7 @@ class PacketTests(unittest.TestCase):
         self.assertIn('sort(inventory_contract.storage_paths(:))',source)
         self.assertIn('isequal(observed_counts,inventory_contract.type_counts)',source)
         capture=(root/'Capture_HeatDriveECC_CoupledCVPacket.m').read_text(encoding='utf-8')
-        self.assertLess(capture.index("save(file,'packet','-v7')"),capture.index('Extract_HeatDriveECC_BoundaryTraces'))
+        self.assertLess(capture.index("save(file,'packet','-v7')"),capture.index('[sources,boundary]=boundary_reader('))
         self.assertNotIn('save_system(',capture)
 
     def test_hex_pressure_uses_absolute_exposed_Pa_port_not_difference_P(self):

@@ -179,13 +179,14 @@ def sources(data):
     rows=[]
     for b in data['boundary']['blocks']:
         path=b['block_path'];kind=b['source_file']
-        name='power' if kind=='foundation.thermal_liquid.sources.pressure_source' else 'Q'
+        fluid_kind=kind in ('foundation.thermal_liquid.sources.pressure_source','foundation.thermal_liquid.sources.flow_rate_source')
+        name='power' if fluid_kind else 'Q'
         trace=data['sources'][path,name];values=on_grid(trace,data['time'])[:,0]
         values=convert(values,trace['unit'],'W')
         if name=='power':
             if b['parameters']['power_spec']!='foundation.enum.power_spec.none':raise ValueError('Review pump thermal mode')
             sign=1;rule='native Phi_A+Phi_B+power=0; engineering pump work is separate'
-            role='native_pressure_source_thermal_input'
+            role='native_pressure_source_thermal_input' if kind.endswith('.pressure_source') else 'native_flow_source_thermal_input'
         else:
             sign,rule=source_sign(path,kind,nets,reference_ports)
             if kind.endswith('.temperature'):role='external_fixed_temperature'
@@ -193,8 +194,15 @@ def sources(data):
             else:role='external_controlled_load'
         rows.append(dict(path=path,kind=kind,sign=sign,rule=rule,role=role,power=sign*values))
     if len(rows)!=49 or len({r['path'] for r in rows})!=49:raise ValueError('Source coverage differs')
-    if Counter(r['role'] for r in rows)!=Counter({'external_fixed_temperature':3,'external_controlled_load':1,
-            'constitutive_to_thermal_solver_NOT_device_external_heat':42,'native_pressure_source_thermal_input':3}):
+    expected=Counter({'external_fixed_temperature':3,'external_controlled_load':1,
+            'constitutive_to_thermal_solver_NOT_device_external_heat':42,'native_pressure_source_thermal_input':3})
+    if 'prescribed_SE_transport' in data['contract']:
+        declared={r['block_path'] for r in data['contract']['prescribed_SE_transport']['replacements']}
+        actual={r['path'] for r in rows if r['role']=='native_flow_source_thermal_input'}
+        if len(declared)!=2 or actual!=declared:
+            raise ValueError('The two flow-source boundaries must match the explicit transport contract')
+        expected['native_pressure_source_thermal_input']=1;expected['native_flow_source_thermal_input']=2
+    if Counter(r['role'] for r in rows)!=expected:
         raise ValueError('Unclassified thermal source ownership')
     return rows
 
@@ -247,7 +255,7 @@ def balance_window(data,components,boundary,start,stop):
 def engineering_pumps(data,start,stop):
     time=data['time'];a,b=window_indices(time,start,stop);dt=np.diff(time)[a:b];rows=[]
     for source in data['boundary']['blocks']:
-        if source['source_file']!='foundation.thermal_liquid.sources.pressure_source':continue
+        if source['source_file'] not in ('foundation.thermal_liquid.sources.pressure_source','foundation.thermal_liquid.sources.flow_rate_source'):continue
         path=source['block_path'];name=path[len(data['model'])+1:]
         probes={p['source_port_name']:p for p in data['contract']['pump_pressure_contract']['probes'] if p['source_block']==name}
         if set(probes)!={'A','B'}:raise ValueError('Need both actual pressure-source faces')

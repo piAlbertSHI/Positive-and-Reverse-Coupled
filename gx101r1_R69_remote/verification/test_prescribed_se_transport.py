@@ -1,8 +1,12 @@
 """Keep the isolated transport reference separate from piston/recovery claims."""
 from pathlib import Path
+import copy
 import unittest
+from unittest.mock import patch
 import numpy as np
 from Analyze_HeatDriveECC_SEStroke import be_integral
+from Analyze_HeatDriveECC_CoupledCVBalance import sources
+from Review_HeatDriveECC_PrescribedSETransportCold import compare_blocks
 
 
 class PrescribedSETransportTests(unittest.TestCase):
@@ -38,6 +42,43 @@ class PrescribedSETransportTests(unittest.TestCase):
         self.assertIn("values=-nominal*alpha.*active(:,k)",builder)
         self.assertIn("shared_piston_position_or_volume_constraint_implemented',false",builder)
         self.assertNotIn("final_operating_point",text)
+
+    def test_every_retained_controller_geometry_and_solver_block_must_match(self):
+        root='simulink/systems/system_root.xml'
+        old={(root,f'SE_Stage{s}_PistonPressureSource'):'pressure' for s in (2,4)}
+        old[root,'Constitutive']='frozen';new=copy.deepcopy(old)
+        for s in (2,4):
+            new[root,f'SE_Stage{s}_PistonPressureSource']='flow'
+            for kind in ('FromWorkspace','SimulinkPS'):new[root,f'PrescribedSETransport{s}_{kind}']='declared'
+        compare_blocks(old,new)
+        new[root,'Constitutive']='changed'
+        with self.assertRaises(ValueError):compare_blocks(old,new)
+
+    def source_fixture(self,flow):
+        t=np.arange(3)*.001;blocks=[];traces={};replacement=[]
+        for k in range(49):
+            path=f'm/source{k}'
+            if k<3:
+                kind='foundation.thermal_liquid.sources.'+('flow_rate_source' if flow and k>0 else 'pressure_source')
+                name='power'
+                if flow and k>0:replacement.append(dict(block_path=path))
+            elif k<6:kind='foundation.thermal.sources.temperature';name='Q'
+            else:
+                kind='foundation.thermal.sources.controlled_heat_flow';name='Q'
+                if k>6:path=f'm/SE/Subsystem2/source{k}'
+            blocks.append(dict(block_path=path,source_file=kind,parameters=dict(power_spec='foundation.enum.power_spec.none')))
+            traces[path,name]=dict(time_s=t,values=np.zeros((3,1)),unit='W')
+        contract={} if not flow else dict(prescribed_SE_transport=dict(replacements=replacement))
+        return dict(time=t,boundary=dict(blocks=blocks),thermal=dict(blocks=[],vertices=[]),sources=traces,contract=contract)
+
+    def test_flow_source_requires_exact_explicit_transport_contract(self):
+        with patch('Analyze_HeatDriveECC_CoupledCVBalance.wire_nets',return_value=[]),patch('Analyze_HeatDriveECC_CoupledCVBalance.source_sign',return_value=(1,'fixture')):
+            old=self.source_fixture(False);self.assertEqual(len(sources(old)),49)
+            new=self.source_fixture(True);self.assertEqual(len(sources(new)),49)
+            del new['contract']['prescribed_SE_transport']
+            with self.assertRaises(ValueError):sources(new)
+            new=self.source_fixture(True);new['contract']['prescribed_SE_transport']['replacements'][0]['block_path']='m/foreign'
+            with self.assertRaises(ValueError):sources(new)
 
 
 if __name__=="__main__":unittest.main()

@@ -61,6 +61,13 @@ class TLDomainTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unregistered"):
             resolve_domains(data)
 
+    def test_flow_source_has_exactly_two_thermal_liquid_faces(self):
+        data=topology();data['blocks'][0]['source_file']='foundation.thermal_liquid.sources.flow_rate_source'
+        self.assertEqual(resolve_domains(data)[1],2)
+        data['blocks'][0]['vertex_indices']=[1]
+        with self.assertRaisesRegex(ValueError,'port count'):
+            resolve_domains(data)
+
     def test_wrong_port_count_rejected(self):
         data = topology()
         data["blocks"][0]["vertex_indices"] = [1]
