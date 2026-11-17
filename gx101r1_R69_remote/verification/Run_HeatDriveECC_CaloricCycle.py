@@ -112,7 +112,7 @@ def load_network(control_root, fluid_execution, metadata, aux_nodes=7, phase_ope
     return CaloricCycle(c, fluids), c
 
 
-def simulate(model, cycles, max_step, rtol=1e-8, stage_sink=None):
+def simulate(model, cycles, max_step, rtol=1e-8, stage_sink=None, step_sink=None):
     largest_rate = max(v for k, v in model.c["kinetics"].items() if k.startswith("rate_"))
     if model.c.get("phase_operator") == "stage_free_shared_surface":
         largest_rate = max(model.c["kinetics"]["rate_a_to_A_1_per_s"]+model.c["kinetics"]["rate_a_to_M_1_per_s"],
@@ -153,6 +153,7 @@ def simulate(model, cycles, max_step, rtol=1e-8, stage_sink=None):
                                    controlled_size=getattr(model, "controlled_size", None))
             next_sample = start+.05
             while solver.status == "running":
+                previous_time = solver.t
                 message = solver.step()
                 if solver.status == "failed":
                     raise RuntimeError("Coupled integration failed: "+str(message))
@@ -169,6 +170,8 @@ def simulate(model, cycles, max_step, rtol=1e-8, stage_sink=None):
                 phase_range[1] = max(phase_range[1], float(max(p["xa"].max(), p["xr"].max())))
                 if maxima["net_energy_residual_J"] > 1e-8 or maxima["SE_mass_residual_kg"] > 1e-15:
                     raise RuntimeError("Independent coordinate-sum numerical inventory budget failed")
+                if step_sink is not None:
+                    step_sink(cycle, stage, previous_time, solver.t, solver.dense_output())
                 if cycle >= max(1, cycles-1):
                     while next_sample < end-1e-12 and next_sample <= solver.t+1e-12:
                         observed = solver.dense_output()(next_sample)

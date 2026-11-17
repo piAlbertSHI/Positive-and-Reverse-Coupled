@@ -11,6 +11,8 @@ from Reference_HeatDriveECC_CurrentCaloric import mixed_energy,mixed_temperature
 from Run_HeatDriveECC_CurrentCaloric import reconstruct
 from Run_HeatDriveECC_CurrentCaloricBDF import NewtonTrialModel,bounded_jacobian
 from Review_HeatDriveECC_CurrentCaloric import default_helper_compatible
+from Run_HeatDriveECC_CaloricCycle import simulate
+from HeatDriveECC_CurrentCaloricMetrics import metrics
 
 
 class CurrentCaloricTests(unittest.TestCase):
@@ -103,6 +105,16 @@ class CurrentCaloricTests(unittest.TestCase):
         jac=bounded_jacobian(rhs,1.,y,m)
         np.testing.assert_array_equal(jac[:,independent],0)
         np.testing.assert_array_equal(y,before)
+
+    def test_accepted_step_metric_observer_is_bitwise_passive(self):
+        contract=copy.deepcopy(self.contract);contract['stage_durations_s']=[.01]*4
+        m=reconstruct(contract);a,ra=simulate(m,2,.001);observed=[]
+        def observe(cycle,stage,begin,end,dense):
+            observed.append(metrics(m,dense((begin+end)/2),stage,3638.))
+        b,rb=simulate(m,2,.001,step_sink=observe)
+        for name in a:np.testing.assert_array_equal(a[name],b[name])
+        self.assertEqual(ra['accepted_steps'],rb['accepted_steps'])
+        self.assertEqual(ra['RHS_evaluations'],rb['RHS_evaluations']);self.assertTrue(observed)
 
 
 if __name__=='__main__':unittest.main()

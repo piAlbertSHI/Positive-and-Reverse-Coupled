@@ -21,6 +21,7 @@ from threadpoolctl import threadpool_limits
 from Audit_HeatDriveECC_SegmentedEvidence import sha256
 from Reference_HeatDriveECC_CurrentCaloric import CurrentCaloricCycle
 from Run_HeatDriveECC_CurrentCaloric import reconstruct
+from HeatDriveECC_CurrentCaloricMetrics import metrics
 
 
 class NewtonTrialModel(CurrentCaloricCycle):
@@ -39,16 +40,6 @@ def bounded_jacobian(rhs,t,y,model):
         if any(model.slices[n].start<=k<model.slices[n].stop for n in ('phase_a','phase_r')) and y[k]+step>1:step=-step
         trial=y.copy();trial[k]+=step;jac[:,k]=(rhs(t,trial)-f)/step
     return jac
-
-
-def metrics(model,y,stage,cp):
-    s=model.slices;f=model.fluids['SE'];hhot=y[s['hhex_r']][0]/model.masses['hhex_r']
-    hcold=y[s['chex']][0]/model.masses['chex'];hbed=y[s['bed_r']][-1]/model.masses['bed_r']
-    temperatures=f.temperature(np.array([hhot,hcold,hbed]));flow=model.c['mass_flow_kg_s']['SE'] if stage==4 else 0.
-    bus=303.15+y[s['bus_E']]/model.bus_capacity
-    sensor=model.c['cold_load_UA_W_K']*(bus[3]-bus[2])
-    positive_source=max(0.,model.c['source_UA_W_K']*(model.c['source_K']-bus[0]))
-    return np.r_[temperatures[:2],flow*cp*(temperatures[1]-temperatures[2]),flow*(hcold-hbed),sensor,positive_source]
 
 
 def simulate_bdf(model,cycles,max_step,cp,stage_sink,method='BDF'):
