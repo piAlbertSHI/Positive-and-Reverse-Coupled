@@ -99,6 +99,7 @@ function result=Profile_HeatDriveECC_CommonExpansionCost(repo,source_root,review
                 str2double(before.LocalSolverSampleTime)==.001 && strcmp(before.DoFixedCost,'off'));
             assert(strcmp(before.global_Solver,study.solver) && strcmp(before.global_SimulationMode,'normal'));
             options.simulation.solver=study.solver;options.simulation.mode='normal';
+            options.simulation.stop_time_s=duration;
             options.model_path=isolated;options.outputs_dir=arm;options.report_path=fullfile(arm,'diagnostic_report.txt');
             assignin('base','EIGHTH_ROUND_OPTIONS',options);
             contract=raw_contract;
