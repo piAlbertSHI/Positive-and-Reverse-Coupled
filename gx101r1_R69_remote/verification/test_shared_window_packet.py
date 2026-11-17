@@ -1,5 +1,6 @@
 """Do not turn diagnostic transport or equation closure into a paper pass."""
 import copy
+import hashlib
 from pathlib import Path
 import unittest
 
@@ -73,6 +74,14 @@ class SharedWindowTests(unittest.TestCase):
         self.assertIn('execution["observation_sha256"]', source)
         self.assertIn('extension["past_command_prefix_preserved"]', source)
         self.assertIn('extension["physical_parameters_changed"]', source)
+
+    def test_frozen_observer_is_unchanged_and_window_exporter_is_separate(self):
+        root = Path(__file__).parent
+        self.assertEqual(hashlib.sha256((root/"Capture_HeatDriveECC_StateInterfaceTrace.m").read_bytes()).hexdigest().upper(),
+                         "382B004BBEAAAD287B3936E3DE86FD39B89EB26E08557042A0E47E5B7CEFAC6F")
+        collector = (root/"Collect_HeatDriveECC_SharedEndpointWindow.m").read_text(encoding="utf-8")
+        self.assertIn("Capture_HeatDriveECC_WindowInterfaceTrace", collector)
+        self.assertNotIn("Capture_HeatDriveECC_StateInterfaceTrace(output", collector)
 
 
 if __name__ == "__main__":
