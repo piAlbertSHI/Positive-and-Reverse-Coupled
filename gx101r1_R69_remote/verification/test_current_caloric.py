@@ -9,7 +9,7 @@ import numpy as np
 from Audit_HeatDriveECC_SegmentedEvidence import sha256
 from Reference_HeatDriveECC_CurrentCaloric import mixed_energy,mixed_temperature
 from Run_HeatDriveECC_CurrentCaloric import reconstruct
-from Run_HeatDriveECC_CurrentCaloricBDF import NewtonTrialModel
+from Run_HeatDriveECC_CurrentCaloricBDF import NewtonTrialModel,bounded_jacobian
 from Review_HeatDriveECC_CurrentCaloric import default_helper_compatible
 
 
@@ -93,6 +93,16 @@ class CurrentCaloricTests(unittest.TestCase):
         new='def unpack(self,y,*,check_phase=True):\n if check_phase and (min(y)<0 or max(y)>1):raise ValueError()\n return y\n'
         self.assertTrue(default_helper_compatible(old,new))
         self.assertFalse(default_helper_compatible(old,new.replace('return y','return y*2')))
+
+    def test_jacobian_never_perturbs_the_exact_no_feedback_coordinates(self):
+        m=self.model;trial=NewtonTrialModel(m.c,m.fluids);y=self.varied_state();before=y.copy()
+        independent=[m.slices['buffer_H'].start,*range(m.slices['ledgers'].start,m.slices['ledgers'].stop)]
+        def rhs(t,value):
+            np.testing.assert_array_equal(value[independent],y[independent])
+            return trial.evaluate(value,1)[0]
+        jac=bounded_jacobian(rhs,1.,y,m)
+        np.testing.assert_array_equal(jac[:,independent],0)
+        np.testing.assert_array_equal(y,before)
 
 
 if __name__=='__main__':unittest.main()

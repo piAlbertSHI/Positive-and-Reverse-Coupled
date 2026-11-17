@@ -28,6 +28,19 @@ class NewtonTrialModel(CurrentCaloricCycle):
         return super().unpack(y,check_phase=False)
 
 
+def bounded_jacobian(rhs,t,y,model):
+    """Fixed dimensional probe size; exact no-feedback columns are not probed."""
+    f=rhs(t,y);jac=np.zeros((model.size,model.size))
+    independent={model.slices['buffer_H'].start,*range(model.slices['ledgers'].start,model.slices['ledgers'].stop)}
+    for k in range(model.size):
+        if k in independent:continue
+        scale=.01 if model.slices['buffer_mass_change'].start<=k<model.slices['buffer_mass_change'].stop else 1.
+        step=np.sqrt(np.finfo(float).eps)*max(abs(y[k]),scale)
+        if any(model.slices[n].start<=k<model.slices[n].stop for n in ('phase_a','phase_r')) and y[k]+step>1:step=-step
+        trial=y.copy();trial[k]+=step;jac[:,k]=(rhs(t,trial)-f)/step
+    return jac
+
+
 def metrics(model,y,stage,cp):
     s=model.slices;f=model.fluids['SE'];hhot=y[s['hhex_r']][0]/model.masses['hhex_r']
     hcold=y[s['chex']][0]/model.masses['chex'];hbed=y[s['bed_r']][-1]/model.masses['bed_r']
@@ -57,7 +70,8 @@ def simulate_bdf(model,cycles,max_step,cp,stage_sink):
                 phase=np.r_[value[model.slices['phase_a']],value[model.slices['phase_r']]]
                 trial_phase[0]=min(trial_phase[0],float(phase.min()));trial_phase[1]=max(trial_phase[1],float(phase.max()))
                 return trial.evaluate(value,stage)[0]
-            solver=BDF(rhs,start,y,stop,max_step=max_step,rtol=1e-8,atol=atol,first_step=1e-6)
+            solver=BDF(rhs,start,y,stop,max_step=max_step,rtol=1e-8,atol=atol,first_step=1e-6,
+                jac=lambda t,value:bounded_jacobian(rhs,t,value,model))
             if not np.array_equal(y,before):raise RuntimeError('Implicit initialization changed accepted physical state')
             if start:transitions.append(dict(time_s=start,to_stage=stage,state_bitwise_unchanged=True))
             next_sample=start+.05
