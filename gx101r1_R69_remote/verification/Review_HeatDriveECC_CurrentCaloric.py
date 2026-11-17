@@ -84,7 +84,9 @@ def compare(first,second):
 def analyze(root,output,reference=None):
     if output.exists():raise FileExistsError('Never overwrite a thermal review')
     e,m,t,y,p=packet(root);energy=np.array([independent_energy(m,v) for v in y])
-    external=np.array([math.fsum(v[m.slices['ledgers']][:3]) for v in y]);residual=energy-energy[0]-external
+    external=np.array([math.fsum(v[m.slices['ledgers']][:3]) for v in y])
+    if 'cold_reservoir_heat' in m.slices:external+=y[:,m.slices['cold_reservoir_heat']][:,0]
+    residual=energy-energy[0]-external
     phase=np.c_[y[:,m.slices['phase_a']],y[:,m.slices['phase_r']]]
     mass=y[:,m.slices['buffer_mass_change']].sum(axis=1)
     temp=np.array([temperatures(m,row) for row in p]);declared=np.array([r['temperature_target_K'] for r in m.c['native_storage_mapping']])
@@ -118,6 +120,10 @@ def analyze(root,output,reference=None):
     result=dict(schema='heatdrive_ecc_current_caloric_review_v1',execution_path=str(root/'current_caloric_execution.json'),
         execution_sha256=sha256(root/'current_caloric_execution.json'),analysis_sha256=sha256(Path(__file__)),
         actual_cycles=e['cycles'],actual_time_s=float(t[-1]),independent_saved_observations=len(t),mapped_temperatures=97,
+        cold_boundary_mode=m.c.get('cold_boundary_mode','free_thermal_inventory_no_ideal_cold_source'),
+        fixed_cold_temperature_range_K=[float(temp[:,next(j for j,r in enumerate(m.c['native_storage_mapping']) if r['reference_group']=='bus_E' and r['reference_cell']==2)].min()),
+            float(temp[:,next(j for j,r in enumerate(m.c['native_storage_mapping']) if r['reference_group']=='bus_E' and r['reference_cell']==2)].max())],
+        external_cold_reservoir_heat_J=float(y[-1,m.slices['cold_reservoir_heat']][0]) if 'cold_reservoir_heat' in m.slices else None,
         checks=checks,cold_numerical_contract_subset_pass=all(checks.values()),
         independent_saved_energy_residual_max_J=float(abs(residual).max()),independent_saved_mass_residual_max_kg=float(abs(mass).max()),
         all_initial_temperature_difference_max_K=float(abs(temp[0]-declared).max()),drift=drift,diagnostic_metrics=metrics,

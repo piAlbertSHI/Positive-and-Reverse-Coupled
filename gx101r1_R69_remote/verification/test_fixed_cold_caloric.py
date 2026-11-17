@@ -8,6 +8,7 @@ import numpy as np
 from Audit_HeatDriveECC_SegmentedEvidence import sha256
 from Reference_HeatDriveECC_CaloricCoupling import CaloricFluid
 from Reference_HeatDriveECC_FixedColdCaloric import FixedColdCaloricCycle
+from Run_HeatDriveECC_CurrentCaloric import reconstruct,material_scope_matches
 
 
 class FixedColdTests(unittest.TestCase):
@@ -48,6 +49,18 @@ class FixedColdTests(unittest.TestCase):
         hit=self.c['boundary_correction']['actual_temperature_source']
         row=next(r for r in self.c['temperature_source_mapping'] if r['source_path']==hit)
         self.assertIn(self.c['boundary_correction']['actual_clamped_stock']+':M',row['same_net_keys'])
+
+    def test_factory_selects_fixed_source_without_changing_free_historical_contract(self):
+        self.assertIsInstance(reconstruct(self.c),FixedColdCaloricCycle)
+        free=copy.deepcopy(self.c);free.pop('cold_boundary_mode')
+        self.assertNotIsInstance(reconstruct(free),FixedColdCaloricCycle)
+
+    def test_material_parity_scope_cannot_transfer_across_material_parameter_changes(self):
+        root=Path(__file__).resolve().parents[1]/'outputs_storage_audit/current_caloric_alignment_20261117'
+        proof=json.loads((root/'material_parity_review_r1.json').read_text(encoding='utf-8-sig'))
+        self.assertTrue(material_scope_matches(self.c,root/'fixed_cold_caloric_contract.json',proof))
+        changed=copy.deepcopy(self.c);changed['kinetics']['drive_width_a_Pa']*=2
+        self.assertFalse(material_scope_matches(changed,root/'fixed_cold_caloric_contract.json',proof))
 
 
 if __name__=='__main__':unittest.main()

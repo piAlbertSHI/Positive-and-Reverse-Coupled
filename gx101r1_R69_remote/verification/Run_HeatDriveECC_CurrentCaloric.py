@@ -16,24 +16,36 @@ from Reference_HeatDriveECC_CurrentCaloric import CurrentCaloricCycle
 from Run_HeatDriveECC_CaloricCycle import simulate
 from HeatDriveECC_CurrentCaloricMetrics import metrics
 from scipy.io import loadmat
+from Reference_HeatDriveECC_FixedColdCaloric import FixedColdCaloricCycle
 
 
 def reconstruct(contract):
     fluids={m:CaloricFluid(r['temperature_K'],r['cp_J_kgK'],r['conductivity_W_mK'],r['fixed_density_kg_m3'],r['reference_temperature_K'])
         for m,r in contract['fluid_caloric_contracts'].items()}
-    return CurrentCaloricCycle(contract,fluids)
+    kind=FixedColdCaloricCycle if contract.get('cold_boundary_mode')=='fixed_reservoir_temperature' else CurrentCaloricCycle
+    return kind(contract,fluids)
+
+
+def material_scope_matches(contract,contract_path,proof):
+    if not proof['parity_pass']:return False
+    original_path=Path(proof['contract_path'])
+    if sha256(original_path)!=proof['contract_sha256']:return False
+    original=json.loads(original_path.read_text(encoding='utf-8-sig'))
+    material_keys=('nodes','geometry','materials','kinetics','solid_mass_kg','stage_durations_s')
+    return all(original[k]==contract[k] for k in material_keys)
 
 
 def run(contract_path,material_review,output,cycles,max_step):
     if output.exists():raise FileExistsError('Never overwrite a current caloric trial')
     c=json.loads(contract_path.read_text(encoding='utf-8-sig'));p=json.loads(material_review.read_text(encoding='utf-8-sig'))
-    if not p['parity_pass'] or p['contract_sha256']!=sha256(contract_path):raise ValueError('Current material parity is missing')
+    if not material_scope_matches(c,contract_path,p):raise ValueError('Current material parity is missing or a material input changed')
     for path,expected in c['input_sha256'].items():
         if sha256(Path(path))!=expected:raise ValueError('Changed cold construction input')
     if cycles not in (2,20) or not 0<max_step<=.005:raise ValueError('Unexpected independent cold trial')
     model=reconstruct(c);output.mkdir(parents=True)
     names=['Run_HeatDriveECC_CurrentCaloric.py','Reference_HeatDriveECC_CurrentCaloric.py','Run_HeatDriveECC_CaloricCycle.py',
         'HeatDriveECC_CurrentCaloricMetrics.py',
+        'Reference_HeatDriveECC_FixedColdCaloric.py',
         'Reference_HeatDriveECC_CaloricCoupling.py','Reference_HeatDriveECC_ConservativeTransport.py','Reference_HeatDriveECC_CompensatedBS3.py']
     record=dict(schema='heatdrive_ecc_current_caloric_execution_v1',collection_complete=False,
         execution_commit=subprocess.check_output(['git','-C',str(Path(__file__).resolve().parents[2]),'rev-parse','HEAD'],text=True).strip(),
@@ -41,6 +53,8 @@ def run(contract_path,material_review,output,cycles,max_step):
         contract_sha256=sha256(contract_path),material_review_path=str(material_review),material_review_sha256=sha256(material_review),
         runtime=dict(python=platform.python_version(),numpy=np.__version__,scipy=scipy.__version__),
         requested_cycles=cycles,max_step_s=max_step,actual_rtol=1e-8,network_contract=c,
+        cold_boundary_mode=c.get('cold_boundary_mode','free_thermal_inventory_no_ideal_cold_source'),
+        material_parity_scope='Same nodes/geometry/materials/kinetics/masses/stage durations verified; an external reservoir change is not a new material law',
         coordinate_slices={k:[s.start,s.stop] for k,s in model.slices.items()},
         complete_state_imported=False,checkpoint_saved=False,full_step_history_saved=False,
         full_EOS_or_native_Pipe_heat_law_equivalence_claimed=False,all_mechanism_gates_evaluated=False,
