@@ -147,6 +147,8 @@ def prepare(epoch, paired_root, review_path, output):
         compensator=dimensions, expected_storage_count=97, expected_type_counts=[46, 3, 2, 46],
         expected_public_target_count=158, expected_high_target_count=100,
         initialization_protocol="temperature_primary_SMA_full_EOS",
+        numerical_consistency_profile="local_tight",
+        numerical_profile_reason="The inherited GLOBAL consistency tolerances cannot guarantee the unchanged 1e-6 K cold-temperature specification. Reuse the existing stricter consistency profile without changing the 1 ms integrator or physical gates.",
         temperature_primary_pipe_paths=primary_pipes,
         temperature_primary_chamber_paths=contract["endpoint_chamber_paths"],
         dependent_SMA_u_and_chamber_mass_energy_targets="None, initial guesses only; full EOS and new pressure boundary determine actual values",

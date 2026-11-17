@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 
 from Prepare_HeatDriveECC_CommonExpansionBoundary import aggregate
-from Review_HeatDriveECC_CommonExpansionCold import restricted_partition, mechanism_checks, expected_retained_targets
+from Review_HeatDriveECC_CommonExpansionCold import restricted_partition, mechanism_checks, expected_retained_targets, check_numerical_profile
 from pathlib import Path
 
 
@@ -122,6 +122,16 @@ class CommonExpansionTests(unittest.TestCase):
         self.assertEqual(expected["chamber/T_I"]["priority"],"High")
         self.assertEqual(expected["SE/u_I"],rows[-1])
         self.assertEqual(rows[0]["priority"],"High")
+
+    def test_tight_consistency_is_not_permission_to_change_the_integrator(self):
+        before = dict(ConsistencyTolSource="GLOBAL",ConsistencyAbsTol=".001",ConsistencyRelTol=".001",ResidualTolerance=".001",
+            UseLocalSolver="on",LocalSolverChoice="NE_BACKWARD_EULER_ADVANCER",LocalSolverSampleTime=".001",global_Solver="ode3")
+        after = dict(before,ConsistencyTolSource="LOCAL",ConsistencyAbsTol="1e-12",ConsistencyRelTol="1e-9",ResidualTolerance="1e-12")
+        record = dict(profile="local_tight",changed_parameters=["ConsistencyTolSource","ConsistencyAbsTol","ConsistencyRelTol","ResidualTolerance"],before=before,after=after)
+        check_numerical_profile(record)
+        record["after"]["LocalSolverSampleTime"] = ".01"
+        with self.assertRaises(ValueError):
+            check_numerical_profile(record)
 
 
 if __name__ == "__main__":

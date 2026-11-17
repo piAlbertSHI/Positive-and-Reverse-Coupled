@@ -92,6 +92,19 @@ def expected_retained_targets(construction, design):
     return expected
 
 
+def check_numerical_profile(record):
+    expected = dict(ConsistencyTolSource="LOCAL", ConsistencyAbsTol="1e-12", ConsistencyRelTol="1e-9", ResidualTolerance="1e-12")
+    if record["profile"] != "local_tight" or set(record["changed_parameters"]) != set(expected):
+        raise ValueError("Unregistered consistency profile")
+    before, after = record["before"], record["after"]
+    if any(after[k] != v for k, v in expected.items()):
+        raise ValueError("The consistency solver was not tightened as preregistered")
+    if (after["UseLocalSolver"] != "on" or after["LocalSolverChoice"] != "NE_BACKWARD_EULER_ADVANCER"
+            or float(after["LocalSolverSampleTime"]) != .001
+            or any(before[k] != after[k] for k in before if k not in expected)):
+        raise ValueError("Integration, fixed step or another numerical setting changed")
+
+
 def analyze(root, output):
     if output.exists():
         raise FileExistsError("Never overwrite a cold boundary decision")
@@ -180,6 +193,12 @@ def analyze(root, output):
     if read(root/"commands.json") != read(source_root/"commands.json"):
         raise ValueError("Command arrays changed with the boundary topology")
     c = data["contract"]
+    if sha256(root/"numerical_solver_contract.json") != execution["numerical_solver_contract_sha256"]:
+        raise ValueError("Numerical construction evidence changed")
+    numerical = read(root/"numerical_solver_contract.json")
+    if not metadata_equal(numerical, c["numerical_solver_contract"]):
+        raise ValueError("CV contract does not describe its actual solver")
+    check_numerical_profile(numerical)
     if (data["options"]["simscape"]["local_solver_sample_time_s"] != .001
             or data["options"]["simscape"]["local_solver_choice"] != "NE_BACKWARD_EULER_ADVANCER"
             or not set(c["required_workspace_variables"]) <= {name for _, name in data["workspace"]}):
@@ -302,6 +321,7 @@ def analyze(root, output):
         checks=checks, failed_checks=[k for k, v in checks.items() if not v],
         cold_short_scope_pass=stop == .2 and selected, cold_C2_scope_pass=stop == 20 and selected,
         topology_review=graphs, initial_coordinates=initial, full_EOS_comparisons=EOS,
+        numerical_consistency_profile=numerical,
         local_mass_energy=local, expanded_state_definitions=definitions,
         modeled_thermal_balance=balance, mechanical_latent_bridge=bridge,
         corrected_expanded_energy_residual_J=corrected, pressure_faces=pressure,
