@@ -1,5 +1,6 @@
-function record=Capture_HeatDriveECC_CoupledCVPacket(output,model,options,contract,folder)
+function record=Capture_HeatDriveECC_CoupledCVPacket(output,model,options,contract,folder,boundary_reader)
 % Save disjoint raw groups immediately; never an aggregate duplicate packet.
+    if nargin<6,boundary_reader=@Extract_HeatDriveECC_BoundaryTraces;end
     chambers={};buffers={};
     if strcmp(contract.schema,'heatdrive_ecc_endpoint_CV_inventory_v1')
         chambers=contract.endpoint_chamber_paths;buffers=contract.endpoint_buffer_paths;
@@ -57,7 +58,7 @@ function record=Capture_HeatDriveECC_CoupledCVPacket(output,model,options,contra
     record.workspace_file=file;record.workspace_sha256=file_hash(file);
     record.workspace_signal_count=numel(traces);record.optional_variables_not_recorded=skipped;
     write_json(fullfile(folder,'workspace_CV_saved.json'),record);clear packet traces
-    [sources,boundary]=Extract_HeatDriveECC_BoundaryTraces(output.simlog,model,contract.tl_topology,contract.thermal_topology);
+    [sources,boundary]=boundary_reader(output.simlog,model,contract.tl_topology,contract.thermal_topology);
     if tail,sources=Select_HeatDriveECC_TraceWindow(sources,contract.observation_window.start_s,contract.observation_window.stop_s);end
     packet=Pack_HeatDriveECC_TraceColumns(sources); %#ok<NASGU>
     file=fullfile(folder,'source_CV_observations.mat');assert(~isfile(file));save(file,'packet','boundary','-v7');
