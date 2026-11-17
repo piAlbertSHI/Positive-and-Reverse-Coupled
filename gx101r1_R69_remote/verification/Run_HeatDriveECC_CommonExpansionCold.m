@@ -196,9 +196,17 @@ function record=detach_leaf(model,block,topology)
     labels=conncomp(graph(cellfun(@(r)r.a,e(keep)),cellfun(@(r)r.b,e(keep)),[],numel(vertices)));
     indices=find(labels==labels(index));neighbors=vertices(setdiff(indices,index));
     assert(numel(neighbors)>=2 && all(cellfun(@(r)strcmp(get_param(r.block_path,'Parent'),model),neighbors)));
-    line=get_param(vertices{index}.handle,'Line');assert(line>0);parent=get_param(line,'LineParent');
-    while parent>0,line=parent;parent=get_param(line,'LineParent');end
-    delete_line(line);
+    % One undirected conserving net may contain several independent line
+    % objects. Re-query live ports after every deletion; cached lines expire.
+    for attempt=1:numel(indices)
+        live=cellfun(@(r)get_param(r.handle,'Line'),vertices(indices));
+        first=find(live>0,1);if isempty(first),break;end
+        line=live(first);parent=get_param(line,'LineParent');
+        while parent>0,line=parent;parent=get_param(line,'LineParent');end
+        delete_line(line);
+    end
+    assert(all(cellfun(@(r)get_param(r.handle,'Line')<0,vertices(indices))), ...
+        'The complete old conserving wire net must be detached before rebuilding.');
     for k=2:numel(neighbors),add_line(model,neighbors{1}.handle,neighbors{k}.handle,'autorouting','on');end
     record=struct('retired_leaf_key',[block ':A'],'remaining_wire_keys',{cellfun(@(r)r.key,neighbors,'UniformOutput',false)});
 end

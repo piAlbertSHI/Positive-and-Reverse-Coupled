@@ -104,6 +104,8 @@ class CommonExpansionTests(unittest.TestCase):
         self.assertIn("runtime.loaded_project_sources",source)
         self.assertIn("'old_heat_ports_all_adiabatic',true",source)
         self.assertIn("mass_offset_priority','High'",source)
+        self.assertIn("live=cellfun(@(r)get_param(r.handle,'Line'),vertices(indices))",source)
+        self.assertIn("The complete old conserving wire net must be detached",source)
 
 
 if __name__ == "__main__":
