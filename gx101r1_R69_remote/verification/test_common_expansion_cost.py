@@ -71,6 +71,16 @@ class CommonExpansionCostTests(unittest.TestCase):
         frozen=(Path(__file__).parent/"Extract_HeatDriveECC_NativeStorageTraces.m").read_text(encoding="utf-8")
         self.assertIn("isequal(observed_counts,inventory_contract.type_counts)",frozen)
 
+    def test_block_profiler_uses_public_trees_and_explicit_bounded_mode(self):
+        folder=Path(__file__).parent
+        text=(folder/"Export_HeatDriveECC_BlockCostProfile.m").read_text(encoding="utf-8")
+        self.assertIn("data.rootUINode",text);self.assertIn("data.rootExecNode",text)
+        self.assertIn("self_time_s",text)
+        self.assertNotIn("simscape.internal",text)
+        producer=(folder/"Profile_HeatDriveECC_CommonExpansionCost.m").read_text(encoding="utf-8")
+        self.assertIn("if strcmp(mode,'block_profile'),settings=settings(2);end",producer)
+        self.assertIn("duration=.35",producer)
+
 
 if __name__=="__main__":
     unittest.main()
