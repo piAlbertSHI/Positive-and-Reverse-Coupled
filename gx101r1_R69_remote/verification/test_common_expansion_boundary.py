@@ -8,6 +8,7 @@ from Prepare_HeatDriveECC_CommonExpansionBoundary import aggregate, initializati
 from Review_HeatDriveECC_CommonExpansionCold import (restricted_partition, mechanism_checks,
     expected_retained_targets, check_numerical_profile, bounded_initial_review, check_actual_numerics)
 from pathlib import Path
+from Analyze_HeatDriveECC_CommonExpansionC2 import stage_indices
 import tempfile
 import zipfile
 
@@ -187,6 +188,13 @@ class CommonExpansionTests(unittest.TestCase):
         self.assertNotIn("'SaveState','on'",source)
         self.assertNotIn("'SaveOperatingPoint','on'",source)
         self.assertNotIn("latest_complete_operating_point.mat",source)
+
+    def test_four_stage_budgets_keep_shared_endpoints_without_time_shifts(self):
+        np.testing.assert_array_equal(stage_indices([3.5,5.,8.5,10.]),[10000,13500,15000,18500,20000])
+        np.testing.assert_array_equal(stage_indices([3.5,5.,8.5,10.],1),[0,3500,5000,8500,10000])
+        for invalid in ([3.5,5.,8.5,11.],[3.5,3.5,8.5,10.],[3.50001,5.,8.5,10.]):
+            with self.assertRaises(ValueError):
+                stage_indices(invalid)
 
 
 if __name__ == "__main__":
