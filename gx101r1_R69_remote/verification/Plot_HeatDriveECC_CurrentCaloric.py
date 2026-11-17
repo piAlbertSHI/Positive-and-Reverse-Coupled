@@ -100,7 +100,72 @@ def build(free20,free2,fixed2,output):
     print(json.dumps(summary))
 
 
+def build_fixed20(fixed20,free20,output):
+    if output.exists():raise FileExistsError('Never overwrite fixed-cold C20 figures')
+    e,m,t,y,p=packet(fixed20);f,mf,tf,yf,pf=packet(free20)
+    if e['cycles']!=20 or f['cycles']!=20 or not np.array_equal(t,tf):raise ValueError('Need common actual C20 observation clocks')
+    allowed={'cold_boundary_mode','cold_reservoir_K','temperature_source_mapping','boundary_correction','limitations'}
+    changed={k for k in e['network_contract'].keys()|f['network_contract'].keys() if e['network_contract'].get(k)!=f['network_contract'].get(k)}
+    if changed!=allowed:raise ValueError('Unregistered C20 boundary contrast')
+    temperature=np.array([temperatures(m,q) for q in p]);free_T=np.array([temperatures(mf,q) for q in pf])
+    phase=np.c_[y[:,m.slices['phase_a']],y[:,m.slices['phase_r']]]
+    windows=[np.flatnonzero((t>=start-1e-10)&(t<=start+10+1e-10)) for start in (180,190)]
+    if any(len(w)!=201 for w in windows):raise ValueError('Missing last-two-cycle observations')
+    delta=temperature[windows[1]]-temperature[windows[0]];dp=phase[windows[1]]-phase[windows[0]]
+    endpoint=np.array([np.flatnonzero(t==cycle*10)[0] for cycle in range(1,21)])
+    drifts=[np.max(abs(np.diff(a[endpoint],axis=0)),axis=1) for a in (temperature,free_T)]
+    maximum=np.max(abs(delta),axis=0);order=np.argsort(maximum)[::-1]
+    top=[dict(mapping=m.c['native_storage_mapping'][int(j)],max_same_phase_difference_K=float(maximum[j])) for j in order[:8]]
+    location=np.unravel_index(abs(dp).argmax(),dp.shape)
+    phase_peak=dict(relative_cycle_time_s=float(t[windows[1][location[0]]]-190),
+        material='SMA' if location[1]<m.n else 'SE',cell=int(location[1]%m.n),difference=float(dp[location]))
+    output.mkdir(parents=True);files=[]
+    plt.rcParams.update({'font.family':'DejaVu Sans','font.size':9,'axes.titlesize':10,
+        'axes.spines.top':False,'axes.spines.right':False,'svg.fonttype':'none','savefig.facecolor':'white'})
+    blue,orange,green='#0072B2','#D55E00','#009E73'
+    fig,axes=plt.subplots(2,2,figsize=(8.6,6),layout='constrained')
+    cold_index=next(j for j,r in enumerate(m.c['native_storage_mapping']) if r['reference_group']=='bus_E' and r['reference_cell']==2)
+    ax=axes[0,0];ax.plot(np.arange(1,21),temperature[endpoint,cold_index],color=blue,label='Fixed source')
+    ax.plot(np.arange(1,21),free_T[endpoint,cold_index],color=orange,ls='--',label='Free cold control');ax.set(ylabel='Cold-sink temperature (K)',title='(a) Actually executed cold boundary');ax.legend(frameon=False,fontsize=8)
+    ax=axes[0,1]
+    for d,color,label,style in zip(drifts,(blue,orange),('Fixed source','Free cold control'),('-','--')):ax.semilogy(np.arange(2,21),d,color=color,ls=style,label=label)
+    ax.axhline(.05,color='#555555',ls=':',label='Endpoint limit: 0.05 K');ax.set(ylabel='Maximum endpoint drift (K)',title='(b) All 97 temperature endpoints');ax.legend(frameon=False,fontsize=7.5)
+    tau=t[windows[1]]-190;amax=np.max(abs(delta),axis=1);rms=np.sqrt(np.mean(delta**2,axis=1))
+    ax=axes[1,0];ax.plot(tau,amax,color=blue,label='Maximum');ax.plot(tau,rms,color=green,label='RMS')
+    ax.axhline(.05,color=blue,ls=':',lw=1,label='Max limit: 0.05 K');ax.axhline(.01,color=green,ls=':',lw=1,label='RMS limit: 0.01 K')
+    ax.set(ylabel='C20 minus C19 magnitude (K)',title='(c) Fixed source: same-phase temperature');ax.legend(frameon=False,fontsize=7.2)
+    ax=axes[1,1]
+    for sl,color,label in ((slice(0,m.n),blue,'SMA'),(slice(m.n,2*m.n),orange,'SE')):ax.plot(tau,np.max(abs(dp[:,sl]),axis=1),color=color,label=label)
+    ax.axhline(1e-4,color='#555555',ls=':',label='Existing limit: 0.0001');ax.set(ylabel='Maximum absolute phase difference',title='(d) Fixed source: same-phase material');ax.legend(frameon=False,fontsize=7.2)
+    for ax in axes[0]:ax.set_xlabel('Completed cycle')
+    for ax in axes[1]:ax.set(xlabel='Relative cycle time (s)',xlim=(0,10),xticks=[0,2,4,6,8,10])
+    for ax in axes.flat:ax.grid(axis='y',alpha=.16)
+    fig.suptitle('Corrected fixed-cold C20 | completed transient run, periodicity still not qualified',fontsize=10)
+    def register(path):files.append(dict(path=str(path),bytes=path.stat().st_size,sha256=sha256(path)))
+    for extension in ('png','svg'):
+        path=output/('Fig03_fixed_cold_C20_boundary_and_periodicity.'+extension);fig.savefig(path,dpi=300);register(path)
+    plt.close(fig)
+    path=output/'fixed_cold_C20_phase_drift.csv'
+    with path.open('w',encoding='ascii',newline='') as stream:
+        writer=csv.writer(stream);writer.writerow(['relative_cycle_time_s','temperature_max_K','temperature_RMS_K','SMA_phase_max_difference','SE_phase_max_difference'])
+        writer.writerows(zip(tau,amax,rms,np.max(abs(dp[:,:m.n]),axis=1),np.max(abs(dp[:,m.n:]),axis=1)))
+    register(path)
+    summary=dict(schema='heatdrive_ecc_fixed_cold_C20_figures_v1',analysis_sha256=sha256(Path(__file__)),
+        fixed_execution_sha256=sha256(fixed20/'current_caloric_execution.json'),free_execution_sha256=sha256(free20/'current_caloric_execution.json'),
+        fixed_raw_sha256=e['raw']['sha256'],free_raw_sha256=f['raw']['sha256'],physical_changed_fields=sorted(changed),
+        top_same_phase_temperature_drifts=top,largest_phase_drift_location=phase_peak,files=files,
+        full_EOS_or_steady_performance_or_validation_claimed=False)
+    (output/'fixed_C20_figure_manifest.json').write_text(json.dumps(summary,indent=2,allow_nan=False)+'\n',encoding='utf-8')
+    print(json.dumps(summary))
+
+
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
-    for key in ('free20','free2','fixed2','output'):p.add_argument('--'+key,type=Path,required=True)
-    a=p.parse_args();build(a.free20.resolve(),a.free2.resolve(),a.fixed2.resolve(),a.output.resolve())
+    for key in ('free20','free2','fixed2','fixed20'):p.add_argument('--'+key,type=Path)
+    p.add_argument('--output',type=Path,required=True);a=p.parse_args()
+    if a.fixed20:
+        if not a.free20 or a.free2 or a.fixed2:p.error('Fixed-C20 mode needs --fixed20 and --free20 only')
+        build_fixed20(a.fixed20.resolve(),a.free20.resolve(),a.output.resolve())
+    else:
+        if not all((a.free20,a.free2,a.fixed2)):p.error('C2 mode needs --free20, --free2 and --fixed2')
+        build(a.free20.resolve(),a.free2.resolve(),a.fixed2.resolve(),a.output.resolve())
