@@ -1,0 +1,110 @@
+"""Conservative consolidation does not invent mass, energy or compliance."""
+import copy
+import unittest
+import numpy as np
+
+from Prepare_HeatDriveECC_CommonExpansionBoundary import aggregate
+from Review_HeatDriveECC_CommonExpansionCold import restricted_partition, mechanism_checks
+from pathlib import Path
+
+
+class CommonExpansionTests(unittest.TestCase):
+    def fixture(self):
+        # Fixed-density, constant-cp fixture with a known exact mixed state.
+        table = dict(rho=lambda q: np.full(len(q), 1000.),
+            cp=lambda q: np.full(len(q), 4000.),
+            u=lambda q: np.asarray(q)[:, 0]*4000.)
+        buffers = [dict(block_path="m/"+name, p_environment_Pa=1e5, gravity_m_s2=9.81,
+            tank_area_m2=.001, initial_mass_kg=.1, initial_volume_m3=.0001,
+            initial_extended_energy_J=.1*4000*T+1e5*.0001+.1*9.81*.1/2,
+            reference_temperature_K=T, auxiliary_depth_m=.001)
+            for name, T in (("SHEXFluidBuffer", 390.), ("SMAHotFluidBuffer", 300.))]
+        return buffers, table
+
+    def test_combination_preserves_extensive_quantities_and_auxiliary_capacity(self):
+        buffers, table = self.fixture()
+        result = aggregate(buffers, table, 8e-6)
+        self.assertAlmostEqual(result["initial_mass_kg"], .2)
+        self.assertAlmostEqual(result["initial_extended_energy_J"], sum(b["initial_extended_energy_J"] for b in buffers))
+        self.assertAlmostEqual(result["tank_area_m2"], .002)
+        self.assertAlmostEqual(result["reference_temperature_K"], 345.)
+        self.assertAlmostEqual(result["initial_temperature_K"], 345.)
+        self.assertAlmostEqual(result["preserved_reference_auxiliary_capacity_J_K"], 8.)
+        self.assertAlmostEqual(result["auxiliary_depth_m"], .001)
+        self.assertLess(abs(result["initial_energy_reconstruction_residual_J"]), 1e-8)
+        self.assertFalse(result["spatial_temperature_history_preserved"])
+
+    def test_summing_temperatures_instead_of_energy_is_not_used(self):
+        buffers, table = self.fixture()
+        buffers[0]["initial_mass_kg"] = .2
+        buffers[0]["initial_volume_m3"] = .0002
+        buffers[0]["initial_extended_energy_J"] = .2*4000*390+20+.2*9.81*.2/2
+        result = aggregate(buffers, table, 8e-6)
+        self.assertNotAlmostEqual(result["initial_temperature_K"], 345.)
+        self.assertAlmostEqual(result["initial_mass_kg"], .3)
+
+    def test_different_external_pressure_or_wrong_buffer_identity_is_rejected(self):
+        buffers, table = self.fixture()
+        for key in ("p_environment_Pa", "gravity_m_s2"):
+            other = copy.deepcopy(buffers)
+            other[1][key] += 1
+            with self.assertRaises(ValueError):
+                aggregate(other, table, 8e-6)
+        buffers[1]["block_path"] = "m/ColdFluidBuffer"
+        with self.assertRaises(ValueError):
+            aggregate(buffers, table, 8e-6)
+
+    def test_merged_auxiliary_reference_keeps_its_original_energy_zero(self):
+        buffers, table = self.fixture()
+        buffers[1]["tank_area_m2"] = .002
+        buffers[1]["initial_extended_energy_J"] = .1*4000*300+10+.1*9.81*.05/2
+        result = aggregate(buffers, table, 8e-6)
+        self.assertAlmostEqual(result["reference_temperature_K"], 330.)
+        self.assertAlmostEqual(result["preserved_reference_auxiliary_capacity_J_K"], 12.)
+        self.assertLess(result["initial_temperature_K"],345.)
+        self.assertTrue(result["auxiliary_reference_conserves_initial_wall_energy"])
+        self.assertLess(abs(result["initial_energy_reconstruction_residual_J"]),1e-8)
+
+    def test_invalid_port_geometry_and_impossible_energy_are_not_fitted(self):
+        buffers, table = self.fixture()
+        for area in (0, -.1, .01):
+            with self.assertRaises(ValueError):
+                aggregate(buffers, table, area)
+        buffers[0]["initial_extended_energy_J"] = 1e9
+        with self.assertRaises(ValueError):
+            aggregate(buffers, table, 8e-6)
+
+    def test_removing_only_dead_leaves_preserves_a_wire_partition(self):
+        old = {"m/a:A": 1, "m/b:B": 1, "m/old:A": 1, "m/c:A": 2}
+        new = {"m/a:A": 9, "m/b:B": 9, "m/c:A": 7, "m/new:A": 7}
+        self.assertEqual(restricted_partition(old, {"m/old"}), restricted_partition(new, {"m/new"}))
+        new["m/b:B"] = 7
+        self.assertNotEqual(restricted_partition(old, {"m/old"}), restricted_partition(new, {"m/new"}))
+
+    def test_new_storage_count_does_not_relax_original_flow_limits(self):
+        passed = dict(direction_pass=True, instantaneous_target_pass=True, RMS_target_pass=True)
+        diagnostics = dict(settled_flow_original_thresholds=[{n:copy.deepcopy(passed)
+            for n in ("SMA", "SE_stage2", "SE_stage4")} for _ in range(2)], phase_bounds_pass=True,
+            all_fluid_pressure_temperature_domains=[dict(within_actual_property_interpolation_domain=True) for _ in range(51)])
+        balance = dict(source_component_identity_max_abs_W=0.,closed_fluid_port_mass_sum_max_abs_kg_s=0.)
+        bridge = dict(force_and_displacement_checks_pass=True)
+        self.assertTrue(all(mechanism_checks(diagnostics,balance,bridge,[dict(pass_=True)]*6).values()))
+        diagnostics["settled_flow_original_thresholds"][0]["SE_stage4"]["RMS_target_pass"] = False
+        self.assertFalse(mechanism_checks(diagnostics,balance,bridge,[dict(pass_=True)]*6)["original_flow_and_direction_gates"])
+        diagnostics["all_fluid_pressure_temperature_domains"].pop()
+        with self.assertRaises(ValueError):
+            mechanism_checks(diagnostics,balance,bridge,[dict(pass_=True)]*6)
+
+    def test_new_runner_preserves_frozen_sources_and_is_cold_only(self):
+        source = (Path(__file__).parent/"Run_HeatDriveECC_CommonExpansionCold.m").read_text(encoding="utf-8")
+        self.assertIn("'LoadInitialState','off'",source)
+        self.assertIn("'SaveOperatingPoint','off'",source)
+        self.assertNotIn("setInitialState(",source)
+        self.assertNotIn("ssc_build(",source)
+        self.assertIn("runtime.loaded_project_sources",source)
+        self.assertIn("'old_heat_ports_all_adiabatic',true",source)
+        self.assertIn("mass_offset_priority','High'",source)
+
+
+if __name__ == "__main__":
+    unittest.main()

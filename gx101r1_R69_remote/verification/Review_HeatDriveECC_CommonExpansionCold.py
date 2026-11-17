@@ -1,0 +1,300 @@
+"""Review a new full-EOS single-point SMA compensation topology, not Table 4."""
+import argparse
+from collections import Counter, defaultdict
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+import numpy as np
+from scipy.io import loadmat
+
+from Analyze_HeatDriveECC_CoupledCVBalance import (
+    load_case, storage, sources, balance_window, mechanical_bridge,
+    engineering_pumps, exchanger_metrics, native_value)
+from Analyze_HeatDriveECC_EndpointInventoryProbe import cycle_diagnostics, initial_target_value
+from Analyze_HeatDriveECC_SharedEndpointWarmup import matlab_metadata
+from Analyze_HeatDriveECC_SharedInventoryAblation import metadata_equal, pressure_faces, same_options
+from Audit_HeatDriveECC_ColdCoordinateSmoke import compare_initial, ledger
+from Audit_HeatDriveECC_SegmentedEvidence import sha256
+from Audit_HeatDriveECC_SMAFlowCoordinates import liquid_wire_labels
+from Audit_HeatDriveECC_ThermalConnectivity import wire_nets
+from Review_HeatDriveECC_CoupledCVPacket import CORE_FIELDS, on_grid
+
+
+def read(path):
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+
+def restricted_partition(labels, removed_paths):
+    groups = defaultdict(set)
+    for key, label in labels.items():
+        if key.rsplit(":", 1)[0] not in removed_paths:
+            groups[label].add(key)
+    return {frozenset(group) for group in groups.values() if group}
+
+
+def thermal_labels(topology):
+    return {key: i for i, group in enumerate(wire_nets(topology)) for key in group}
+
+
+def topology_change(old, new, retired, added, suction_key, thermal=False):
+    labels = [thermal_labels(t) if thermal else liquid_wire_labels(t) for t in (old, new)]
+    blocks = [{r["block_path"]: r for r in t["blocks"]} for t in (old, new)]
+    if set(blocks[1]) != (set(blocks[0])-set(retired))|{added}:
+        raise ValueError("Unregistered physical component deletion/addition")
+    for path in set(blocks[0])-set(retired):
+        if blocks[0][path]["source_file"] != blocks[1][path]["source_file"]:
+            raise ValueError("An undeclared physical equation source changed")
+    if blocks[1][added]["source_file"] != "ecc_buffer_coupled_offset.conservative_buffer":
+        raise ValueError("The compensator is not the full-EOS conservative buffer")
+    if restricted_partition(labels[0], retired) != restricted_partition(labels[1], {added}):
+        raise ValueError("A retained physical wire net split or merged")
+    if thermal:
+        if [key for key, label in labels[1].items() if label == labels[1][added+":H"]] != [added+":H"]:
+            raise ValueError("The compensator gained an undeclared thermal boundary")
+    elif labels[1][added+":A"] != labels[1][suction_key]:
+        raise ValueError("Compensator is not at the measured physical suction face")
+    return dict(retained_wire_partition_identical=True, exact_new_body_source_verified=True)
+
+
+def mechanism_checks(diagnostics, balance, bridge, pressure):
+    flows = diagnostics["settled_flow_original_thresholds"]
+    if len(flows) != 2 or len(diagnostics["all_fluid_pressure_temperature_domains"]) != 51:
+        raise ValueError("Require exactly the new 97-body two-cycle topology")
+    return dict(original_flow_and_direction_gates=all(
+        r[name]["direction_pass"] and r[name]["instantaneous_target_pass"] and r[name].get("RMS_target_pass", True)
+        for r in flows for name in ("SMA", "SE_stage2", "SE_stage4")),
+        phase_bounds=diagnostics["phase_bounds_pass"],
+        all_fluid_domains=all(r["within_actual_property_interpolation_domain"]
+            for r in diagnostics["all_fluid_pressure_temperature_domains"]),
+        force_and_displacement=bridge["force_and_displacement_checks_pass"],
+        all_pressure_faces=all(r["pass_"] for r in pressure),
+        source_port_identity=balance["source_component_identity_max_abs_W"] <= 1e-8,
+        closed_mass_ports=balance["closed_fluid_port_mass_sum_max_abs_kg_s"] <= 1e-15)
+
+
+def analyze(root, output):
+    if output.exists():
+        raise FileExistsError("Never overwrite a cold boundary decision")
+    execution_path = root/"common_expansion_execution.json"
+    execution = read(execution_path)
+    if (not execution["execution_complete"] or execution["complete_OP_imported"]
+            or execution["controls_modified"]
+            or execution["real_fluid_chamber_EOS_changed"] or execution["production_recovery_allowed"]):
+        raise ValueError("Not a new completed cold physical-boundary experiment")
+    stop = execution["stop_time_s"]
+    if stop not in (.2, 20):
+        raise ValueError("Unexpected experiment duration")
+    if execution["checkpoint_saved"] != (stop == 20):
+        raise ValueError("Only the formal C2 may retain one necessary complete endpoint OP")
+    if stop == 20:
+        if (execution["OP_strict_checksum_policy"] != "error/error"
+                or not execution["OP_not_yet_qualified_for_continuation"]):
+            raise ValueError("OP transport must not preauthorize a failed physical endpoint")
+        for key in ("OP", "context"):
+            if sha256(Path(execution[key+"_path"])) != execution[key+"_sha256"]:
+                raise ValueError("New endpoint or its frozen construction context changed")
+    dependencies = {str(execution_path): sha256(execution_path)}
+    for path, expected in ((Path(execution["design_file"]), execution["design_sha256"]),
+                           (Path(execution["model_path"]), execution["model_sha256"])):
+        if sha256(path) != expected:
+            raise ValueError("Changed cold design or isolated model")
+        dependencies[str(path)] = expected
+    for name, key in (("cold_public_targets.json", "cold_targets_sha256"),
+                      ("commands.json", "commands_sha256"), ("boundary_change.json", "boundary_change_sha256")):
+        if sha256(root/name) != execution[key]:
+            raise ValueError("Changed runtime construction evidence")
+    capture = execution["CV_packet"]
+    for role in ("native", "workspace", "source", "options"):
+        path = Path(capture[role+"_file"])
+        if sha256(path) != capture[role+"_sha256"]:
+            raise ValueError("Captured evidence changed")
+        dependencies[str(path)] = capture[role+"_sha256"]
+    for key, file in (("contract", "CV_contract.json"), ("tl_topology", "CV_tl_topology.json"),
+                      ("thermal_topology", "CV_thermal_topology.json")):
+        if sha256(root/file) != capture["contract_file_sha256"][key]:
+            raise ValueError("Runtime CV contract changed")
+    project = Path(__file__).resolve().parents[2]
+    producer = subprocess.check_output(["git", "-C", str(project), "show", execution["execution_commit"]+
+        ":gx101r1_R69_remote/verification/Run_HeatDriveECC_CommonExpansionCold.m"])
+    if hashlib.sha256(producer).hexdigest().upper() != execution["runner_source_sha256"]:
+        raise ValueError("Actual model runner differs from its recorded Git source")
+    design = read(execution["design_file"])
+    runtime_file = Path(design["source_epoch"])/"state_interface_roundtrip.json"
+    if sha256(runtime_file) != design["source_runtime_sha256"]:
+        raise ValueError("Changed source runtime recipe")
+    runtime = read(runtime_file)
+    for p, expected in ((runtime["saved_runtime_model_path"], runtime["saved_runtime_model_sha256"]),
+                        (runtime["interface_contract_path"], runtime["interface_contract_sha256"]),
+                        (runtime["base_workspace"]["path"], runtime["base_workspace"]["sha256"])):
+        if sha256(Path(p)) != expected:
+            raise ValueError("Frozen construction input changed")
+    for row in runtime["loaded_project_sources"]:
+        if sha256(Path(row["path"])) != row["sha256"]:
+            raise ValueError("A frozen physical or execution source changed")
+    if sha256(Path(design["causal_review_path"])) != design["causal_review_sha256"]:
+        raise ValueError("Physical orientation source review changed")
+    if sha256(Path(design["construction_path"])) != design["construction_sha256"]:
+        raise ValueError("Cold extensive-quantity construction changed")
+    source_review = read(design["causal_review_path"])
+    source_root = next(Path(p).parent for p in source_review["cases"][0]["dependencies"]
+                       if Path(p).name == "native_CV_observations.mat")
+    source_execution_path = source_root.parent/"inventory_ablation_execution.json"
+    if sha256(source_execution_path) != source_review["source_manifest_sha256"]:
+        raise ValueError("Source paired experiment changed")
+    source_case = next(r for r in read(source_execution_path)["cases"] if r["law"] == "full_EOS")
+    for key, file in (("contract", "CV_contract.json"), ("tl_topology", "CV_tl_topology.json"),
+                      ("thermal_topology", "CV_thermal_topology.json")):
+        if sha256(source_root/file) != source_case["CV_packet"]["contract_file_sha256"][key]:
+            raise ValueError("Comparison construction metadata changed")
+    for role in ("options", "native", "workspace", "source"):
+        if sha256(Path(source_case["CV_packet"][role+"_file"])) != source_case["CV_packet"][role+"_sha256"]:
+            raise ValueError("Source paired observation changed")
+    old_contract = read(source_root/"CV_contract.json")
+    data = load_case(root, {"arm": "."})
+    data["options"] = matlab_metadata(data["options"])
+    baseline = dict(tl=read(source_root/"CV_tl_topology.json"), thermal=read(source_root/"CV_thermal_topology.json"),
+                    options=matlab_metadata(loadmat(source_root/"CV_options.mat", simplify_cells=True))["options"])
+    same_options(baseline["options"], data["options"])
+    if read(root/"commands.json") != read(source_root/"commands.json"):
+        raise ValueError("Command arrays changed with the boundary topology")
+    c = data["contract"]
+    if (data["options"]["simscape"]["local_solver_sample_time_s"] != .001
+            or data["options"]["simscape"]["local_solver_choice"] != "NE_BACKWARD_EULER_ADVANCER"
+            or not set(c["required_workspace_variables"]) <= {name for _, name in data["workspace"]}):
+        raise ValueError("Numerical solver or required measured output coverage changed")
+    expected = {"Pipe (TL)": 46, "Endpoint Buffer": 3, "Endpoint Chamber": 2, "Thermal Mass": 46}
+    if (c["storage_formulation"] != "endpoint_inventory_common_SMA_compensator"
+            or Counter(r["mask_type"] for r in c["storage_blocks"]) != expected
+            or c["type_counts"] != [46, 3, 2, 46] or len(c["storage_paths"]) != 97
+            or {p for p, _ in data["native"]} != set(c["storage_paths"])):
+        raise ValueError("Wrong explicit new storage coverage")
+    model = data["model"];added = model+"/"+design["compensator"]["block_name"]
+    retired = set(design["original_SMA_buffer_paths"])
+    suction = model+"/"+design["common_connection_block"]+":"+design["common_connection_face"]
+    graphs = dict(liquid=topology_change(baseline["tl"], data["tl"], retired, added, suction),
+        thermal=topology_change(baseline["thermal"], data["thermal"], retired, added, suction, True))
+    old_rows = {r["block_path"]: r for r in old_contract["storage_blocks"]}
+    for row in c["storage_blocks"]:
+        if row["block_path"] != added and not metadata_equal(old_rows[row["block_path"]], row):
+            raise ValueError("A retained storage parameter changed")
+    new_row = next(r for r in c["storage_blocks"] if r["block_path"] == added)
+    fields = dict(tank_area=("tank_area_m2", "m^2"), port_area=("port_area_m2", "m^2"),
+        p_environment=("p_environment_Pa", "Pa"), gravity=("gravity_m_s2", "m/s^2"),
+        reference_temperature=("reference_temperature_K", "K"), auxiliary_depth=("auxiliary_depth_m", "m"),
+        initial_stored_mass=("initial_mass_kg", "kg"))
+    if set(new_row["mask_parameters"]) != set(fields):
+        raise ValueError("Compensator parameters are incomplete")
+    for key, (field, unit) in fields.items():
+        value = new_row["mask_parameters"][key]
+        if value["unit"] != unit or value["value"] != design["compensator"][field]:
+            raise ValueError("A derived compensator parameter was altered")
+    time = np.arange(round(stop*1000)+1)*.001
+    for rows in (data["native"], data["workspace"], data["sources"]):
+        for row in rows.values():
+            on_grid(row, time)
+    data["native"] = {key: dict(row, time_s=time, values=on_grid(row, time)) for key, row in data["native"].items()}
+    data["time"] = time
+    for row in c["storage_blocks"]:
+        if not CORE_FIELDS[row["mask_type"]] <= {n for p, n in data["native"] if p == row["block_path"]}:
+            raise ValueError("Missing a native state or flux")
+    if len({p for p, n in data["sources"]}) != 49:
+        raise ValueError("Missing a constitutive, pump or external source")
+    target = read(root/"cold_public_targets.json")
+    if target["has_private_data"] or target["source_time_s"] != 0 or len(target["targets"]) != 158:
+        raise ValueError("Not the new 158-coordinate public cold construction")
+    construction = read(design["construction_path"])
+    untouched = {r["path"]: r for r in construction["public_targets"] if r["block_path"] not in retired}
+    current = {r["path"]: r for r in target["targets"] if r["block_path"] != added}
+    if not metadata_equal(untouched, current) or sum(r["priority"] == "High" for r in target["targets"]) != 102:
+        raise ValueError("Unchanged cold targets or exact new priority coverage changed")
+    initial = [dict(path=r["path"], unit=r["unit"], priority=r["priority"],
+        **compare_initial(initial_target_value(data, r), r["value"])) for r in target["targets"]]
+    components, boundary = storage(data), sources(data)
+    balance = balance_window(data, components, boundary, 0, stop)
+    bridge = mechanical_bridge(data, boundary, 0, stop)
+    corrected = (balance["source_net_input_J"]-bridge["native_constitutive_heat_BE_J"]
+        -balance["endpoint_energy_change_J"]+bridge["solid_mL_delta_phase_J"])
+    pressure = pressure_faces(data)
+    local, budgets, EOS, definitions = [], [], [], []
+    sma_mass = np.zeros_like(time)
+    for row in c["storage_blocks"]:
+        if row["mask_type"] not in ("Endpoint Buffer", "Endpoint Chamber"):
+            continue
+        path = row["block_path"]
+        get = lambda name, unit: native_value(data, path, name, unit)
+        m, U = get("stored_mass", "kg"), get("stored_energy", "J")
+        component = next(r for r in components if r["path"] == path)
+        local.append(dict(path=path, **ledger(time, m, U, component["mdot"], component["power"])))
+        if row["mask_type"] == "Endpoint Buffer":
+            extended = sum((get(n, "J") for n in ("fluid_internal_energy", "environment_pv_energy",
+                "gravitational_energy", "auxiliary_energy")), np.zeros_like(U))
+            mass_residual = m-row["mask_parameters"]["initial_stored_mass"]["value"]-get("mass_offset", "kg")
+        else:
+            extended = m*get("u_I", "J/kg")
+            mass_residual = m-row["mask_parameters"]["volume"]["value"]*get("rho_I", "kg/m^3")
+        definitions.append(dict(path=path, energy_alias_error_J=float(abs(U-extended).max()),
+            mass_state_alias_error_kg=float(abs(mass_residual).max()),
+            pass_=bool(abs(U-extended).max() <= 1e-8 and abs(mass_residual).max() <= 1e-15)))
+        T, P = get("T_I", "K"), get("p_I", "Pa")
+        table = data["tables"][data["assignment"][path]]
+        coordinates = np.column_stack((T, P))
+        error_rho = float(abs(table["rho"](coordinates)-get("rho_I", "kg/m^3")).max())
+        error_u = float(abs(table["u"](coordinates)-get("u_I", "J/kg")).max())
+        EOS.append(dict(path=path, density_error_kg_m3=error_rho, u_error_J_kg=error_u,
+                        pass_=error_rho <= 1e-7 and error_u <= 1e-6))
+        if path == added or row["mask_type"] == "Endpoint Chamber":
+            sma_mass += m
+        if stop == 20:
+            for a in (0, 10000):
+                b = a+10000
+                budgets.append(dict(component=path.rsplit("/", 1)[-1], cycle=b//10000,
+                    mass_change_kg=float(m[b]-m[a]), energy_change_J=float(U[b]-U[a])))
+    original_sma = [r for r in initial if r["unit"] == "K" and r["path"].startswith("SMA/HoldPipe_")]
+    if len(original_sma) != 21:
+        raise ValueError("Missing original SMA initial-temperature coordinates")
+    new_mass = next(r for r in initial if r["path"] == design["compensator"]["block_name"]+"/stored_mass")
+    new_temp = next(r for r in initial if r["path"] == design["compensator"]["block_name"]+"/T_I")
+    checks = dict(original_SMA_cold_temperature=all(r["abs_error"] <= 1e-6 for r in original_sma),
+        new_cold_extensive_mass=new_mass["within_strict_comparison"], new_mixed_body_temperature=new_temp["abs_error"] <= 1e-6,
+        full_EOS_properties=all(r["pass_"] for r in EOS),
+        local_mass_energy=all(r["mass_closure_pass"] and r["energy_closure_pass"] for r in local),
+        explicit_expanded_state_definitions=all(r["pass_"] for r in definitions),
+        global_expanded_thermal_endpoint=abs(corrected) <= 1e-8,
+        closed_mass_ports=balance["closed_fluid_port_mass_sum_max_abs_kg_s"] <= 1e-15,
+        SMA_total_variable_stock_conserved=bool(abs(sma_mass-sma_mass[0]).max() <= 1e-15),
+        source_port_identity=balance["source_component_identity_max_abs_W"] <= 1e-8,
+        force_displacement=bridge["force_and_displacement_checks_pass"],
+        all_six_absolute_pressure_faces=all(r["pass_"] for r in pressure))
+    diagnostics = cycle_diagnostics(data, stop)
+    if stop == 20:
+        checks.update(mechanism_checks(diagnostics, balance, bridge, pressure))
+    selected = all(checks.values())
+    result = dict(schema="heatdrive_ecc_common_expansion_cold_review_v1", root=str(root), stop_time_s=stop,
+        runner_source_sha256=execution["runner_source_sha256"], design_sha256=execution["design_sha256"],
+        analysis_source_sha256=sha256(Path(__file__)), input_sha256=dependencies,
+        checks=checks, failed_checks=[k for k, v in checks.items() if not v],
+        cold_short_scope_pass=stop == .2 and selected, cold_C2_scope_pass=stop == 20 and selected,
+        topology_review=graphs, initial_coordinates=initial, full_EOS_comparisons=EOS,
+        local_mass_energy=local, expanded_state_definitions=definitions,
+        modeled_thermal_balance=balance, mechanical_latent_bridge=bridge,
+        corrected_expanded_energy_residual_J=corrected, pressure_faces=pressure,
+        SMA_stock_max_change_kg=float(abs(sma_mass-sma_mass[0]).max()), cycle_budgets=budgets,
+        cycle_diagnostics=diagnostics, engineering_pumps=engineering_pumps(data, 0, stop),
+        outlet_metrics=exchanger_metrics(data, 10, 20) if stop == 20 else None,
+        all_mechanism_gates_evaluated=False, complete_hidden_state_periodicity_verified=False,
+        actual_Qian_hardware_equivalence=False, legacy_cold_recipe_not_paper_all_ambient=True,
+        production_recovery_allowed=False, outer_solve_eligible=False, Table4_reproduction_claim=False)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2, allow_nan=False)+"\n", encoding="utf-8")
+    return result
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--root", type=Path, required=True);p.add_argument("--output", type=Path, required=True)
+    a = p.parse_args();r = analyze(a.root.resolve(), a.output.resolve())
+    print(json.dumps({k: r[k] for k in ("stop_time_s", "cold_short_scope_pass", "cold_C2_scope_pass", "failed_checks", "cycle_budgets")}))
+    if not (r["cold_short_scope_pass"] or r["cold_C2_scope_pass"]):
+        raise SystemExit(1)
