@@ -5,7 +5,7 @@ function record=Resume_HeatDriveECC_SharedEndpointOP(repo,source,folder,mode)
         'bounded_command_horizon_probe_from_C100','bounded_command_horizon_probe_from_C120', ...
         'warmup_C40','warmup_C60_from_C40', ...
         'warmup_C80_from_C60','warmup_C100_from_C80','warmup_C120_from_C100', ...
-        'warmup_C140_from_C120'}));
+        'warmup_C140_from_C120','collect_C150_from_C140'}));
     assert(~isfolder(folder));mkdir(folder);old=pwd;oldpath=path;
     cleanup_path=onCleanup(@() restore_path(old,oldpath));addpath(repo,fullfile(repo,'verification'));
     record=struct('schema','heatdrive_ecc_shared_endpoint_new_process_OP_v1', ...
@@ -14,6 +14,7 @@ function record=Resume_HeatDriveECC_SharedEndpointOP(repo,source,folder,mode)
         is_continuation=~isempty(strfind(mode,'_from_C')); %#ok<STREMP>
         buffer_state_probe=strcmp(mode,'bounded_buffer_state_probe_from_C100');
         command_horizon_probe=~isempty(regexp(mode,'^bounded_command_horizon_probe_from_C\d+$','once'));
+        collect_window=strcmp(mode,'collect_C150_from_C140');
         assert(~(buffer_state_probe || command_horizon_probe) || is_continuation, ...
             'Bounded continuation probes must be anchored to a recorded continuation.');
         if is_continuation
@@ -87,7 +88,13 @@ function record=Resume_HeatDriveECC_SharedEndpointOP(repo,source,folder,mode)
                 numeric_parameter(get_param(model,'MaxDataPoints'))==40002);
         end
         target_cycles=previous_cycles;
-        if is_continuation && ~(buffer_state_probe || command_horizon_probe)
+        if collect_window
+            assert(previous_cycles==140 && point_snapshot==1400);
+            target_cycles=160;stop=1500;
+            assert(strcmp(get_param(model,'SimscapeLogLimitData'),'on') && ...
+                numeric_parameter(get_param(model,'SimscapeLogDataHistory'))==20002 && ...
+                numeric_parameter(get_param(model,'MaxDataPoints'))==40002);
+        elseif is_continuation && ~(buffer_state_probe || command_horizon_probe)
             numbers=sscanf(mode,'warmup_C%d_from_C%d');
             assert(numel(numbers)==2 && numbers(2)==previous_cycles && numbers(1)>numbers(2));
             stop=numbers(1)*10;target_cycles=numbers(1);
@@ -158,6 +165,19 @@ function record=Resume_HeatDriveECC_SharedEndpointOP(repo,source,folder,mode)
             'operating_point_start_time_s',op_start_time,'stop_time_s',stop, ...
             'operating_point_snapshot_s',point_snapshot,'start_time_override_used',start_override, ...
             'start_time_matches_operating_point',model_start_time==op_start_time);
+        if collect_window
+            record.source_root=source;record.source_OP_sha256=point_sha;
+            record.source_OP_path=point_path;
+            previous_context=load(prior.context_path,'boundary');
+            record.collection=Collect_HeatDriveECC_SharedEndpointWindow( ...
+                repo,folder,input,point.diagnostic_operating_point,model,config.contract, ...
+                previous_context.boundary,record,point_path,point_sha);
+            verify(point_path,point_sha);
+            verify(runtime.saved_runtime_model_path,runtime.saved_runtime_model_sha256);
+            HeatDriveECC_ObserverContext('clear',model);
+            disp(jsonencode(record.collection));
+            return
+        end
         output=sim(input ...
             .setInitialState(point.diagnostic_operating_point));
         record.simulation_wall_seconds=toc(wall);record.simulation_CPU_seconds=cputime-cpu;
