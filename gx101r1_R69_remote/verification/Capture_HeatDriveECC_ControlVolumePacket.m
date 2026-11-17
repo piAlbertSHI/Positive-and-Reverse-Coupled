@@ -19,6 +19,7 @@ function [packet, audit] = Capture_HeatDriveECC_ControlVolumePacket(sim_out, opt
     try
         physical = Extract_HeatDriveECC_PhysicalLogs( ...
             sim_out, options, model_name, true, inventory_metadata);
+        physical = crop_physical_to_native_window(physical,provenance);
         [packet, audit] = Build_HeatDriveECC_ControlVolumePacket( ...
             physical, provenance);
     catch ME
@@ -26,4 +27,29 @@ function [packet, audit] = Capture_HeatDriveECC_ControlVolumePacket(sim_out, opt
         audit.error_message = ME.message;
         audit.error_report = getReport(ME,'extended','hyperlinks','off');
     end
+end
+
+function physical = crop_physical_to_native_window(physical, provenance)
+% Workspace signals may span the full run while native Simscape logs retain
+% only the final audited window.  Crop before finite/completeness checks.
+    required={'native_log_window_start_s','simulation_stop_s'};
+    if ~all(isfield(provenance,required)) || ~isfield(physical,'time_s')
+        return;
+    end
+    time_s=double(physical.time_s(:));
+    start_s=double(provenance.native_log_window_start_s);
+    stop_s=double(provenance.simulation_stop_s);
+    tolerance=32*eps(max([abs(start_s),abs(stop_s),1]));
+    selected=time_s>=start_s-tolerance & time_s<=stop_s+tolerance;
+    if ~any(selected) || selected(1) && nnz(selected)==numel(time_s)
+        return;
+    end
+    names=fieldnames(physical);
+    for idx=1:numel(names)
+        name=names{idx};value=physical.(name);
+        if isnumeric(value) && size(value,1)==numel(time_s)
+            physical.(name)=value(selected,:);
+        end
+    end
+    physical.time_s=time_s(selected);
 end

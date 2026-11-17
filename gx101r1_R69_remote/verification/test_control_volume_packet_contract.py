@@ -53,6 +53,14 @@ class ControlVolumePacketContractTests(unittest.TestCase):
         ):
             self.assertIn(token, source)
 
+    def test_control_volume_packet_crops_to_native_log_window(self):
+        source = (VERIFY / "Capture_HeatDriveECC_ControlVolumePacket.m").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("crop_physical_to_native_window", source)
+        self.assertIn("native_log_window_start_s", source)
+        self.assertIn("simulation_stop_s", source)
+
     def test_cold_runner_persists_sidecar_and_failure_contract(self):
         source = (VERIFY / "Run_HeatDriveECC_ColdChamberDiagnostic.m").read_text(
             encoding="utf-8"
