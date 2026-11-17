@@ -86,15 +86,34 @@ class CubicPhaseCycles:
         return result
 
 
-def observed_cycle(model, time_grid, coordinates, end):
+def observed_cycle(model, time_grid, coordinates, end, *, return_selection=False):
     duration = sum(model.c['stage_durations_s'])
     indices = np.flatnonzero((time_grid >= end-duration-1e-9) & (time_grid <= end+1e-9))
     ticks = np.rint((time_grid[indices]-(end-duration))/.05).astype(int)
-    if not np.array_equal(ticks, np.arange(int(round(duration/.05))+1)):
-        raise ValueError('Need all actual 50ms cycle observations')
     if np.max(abs(time_grid[indices]-(end-duration)-ticks*.05)) > 1e-9:
         raise ValueError('Do not silently interpolate or realign observation clocks')
-    return coordinates[indices].copy()
+    expected = np.arange(int(round(duration/.05))+1)
+    if not np.array_equal(np.unique(ticks), expected):
+        raise ValueError('Need every actual 50ms cycle observation')
+    boundaries = {0, *np.rint(np.cumsum(model.c['stage_durations_s'])/.05).astype(int)}
+    selected = []; redundant = []
+    for tick in expected:
+        group = indices[ticks == tick]
+        if len(group) > 1:
+            target = end-duration+tick*.05
+            exact = group[time_grid[group] == target]
+            if tick not in boundaries or len(exact) != 1:
+                raise ValueError('Only a real exact stage endpoint may replace roundoff-near duplicate samples')
+            selected.append(int(exact[0]))
+            redundant.append(dict(tick=int(tick), actual_times_s=time_grid[group].tolist(),
+                retained_exact_stage_endpoint_s=float(time_grid[exact[0]])))
+        else:
+            selected.append(int(group[0]))
+    result = coordinates[selected].copy()
+    selection = dict(actual_samples_considered=len(indices), actual_unique_phase_ticks=len(expected),
+        redundant_near_endpoint_samples=len(indices)-len(expected), endpoint_selections=redundant,
+        interpolation_or_timestamp_rewriting=False)
+    return (result, selection) if return_selection else result
 
 
 def observed_drift(model, prior, current):

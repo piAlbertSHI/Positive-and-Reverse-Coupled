@@ -20,7 +20,33 @@ from Review_HeatDriveECC_CurrentCaloric import read
 from Run_HeatDriveECC_CaloricCycle import simulate
 
 
-def load_qualified(proof_path, override=None, override_sha256=None):
+def verify_recovery_clearance(path, checkpoint, checkpoint_sha256, qualification_sha256):
+    if path is None: raise ValueError('An interrupted run requires explicit checked recovery clearance')
+    clearance = read(path)
+    if (clearance['schema'] != 'heatdrive_ecc_caloric_observation_recovery_v1'
+            or clearance['checkpoint_sha256'] != checkpoint_sha256
+            or clearance['qualification_sha256'] != qualification_sha256
+            or not clearance['clock_only_reproduction_passed']
+            or clearance['physical_source_or_numerical_policy_changed']
+            or clearance['scientific_thresholds_changed']):
+        raise ValueError('Unapproved interrupted-run recovery')
+    failure_path = Path(clearance['failure_record_path']); history_path = Path(clearance['cycle_history_path'])
+    if sha256(failure_path) != clearance['failure_record_sha256'] or sha256(history_path) != clearance['cycle_history_sha256']:
+        raise ValueError('Interrupted-run evidence changed')
+    failure = read(failure_path)
+    if ('observed_cycle' not in failure['error_traceback']
+            or 'Need all actual 50ms cycle observations' not in failure['error_traceback']):
+        raise ValueError('This clearance covers only the diagnosed near-endpoint observation error')
+    latest = failure['last_verified_checkpoint']
+    last_row = json.loads(history_path.read_text(encoding='utf-8').splitlines()[-1])
+    if (Path(latest['path']).resolve() != checkpoint.resolve() or latest['sha256'] != checkpoint_sha256
+            or last_row['latest_checkpoint']['sha256'] != checkpoint_sha256
+            or last_row['cycle'] != latest['completed_cycles']):
+        raise ValueError('Only the explicitly last verified cycle may be recovered')
+    return clearance
+
+
+def load_qualified(proof_path, override=None, override_sha256=None, recovery_clearance=None):
     proof = read(proof_path)
     if (proof['schema'] != 'heatdrive_ecc_caloric_restart_qualification_v1'
             or not proof['collection_complete'] or not proof['qualification_pass']
@@ -37,6 +63,7 @@ def load_qualified(proof_path, override=None, override_sha256=None):
     source = proof['qualified_checkpoint']
     if override is not None:
         if override_sha256 is None: raise ValueError('Recovery checkpoint needs an exact hash')
+        verify_recovery_clearance(recovery_clearance, override, override_sha256, sha256(proof_path))
         source = dict(path=str(override), sha256=override_sha256)
     state, meta = read_checkpoint(Path(source['path']), model, proof['contract_sha256'], source['sha256'])
     if override is not None and meta['origin'].get('qualification_decision_sha256') != sha256(proof_path):
@@ -56,13 +83,15 @@ def load_qualified(proof_path, override=None, override_sha256=None):
 def run(args):
     if args.output.exists(): raise FileExistsError('Never overwrite a continuation run')
     if not 30 <= args.max_cycles <= 120: raise ValueError('Require a bounded absolute target between C30 and C120')
-    proof, e, model, state, source, previous = load_qualified(args.qualification, args.checkpoint, args.checkpoint_sha256)
+    proof, e, model, state, source, previous = load_qualified(args.qualification, args.checkpoint, args.checkpoint_sha256, args.recovery_clearance)
     if state['completed_cycles'] >= args.max_cycles: raise ValueError('Target must advance the actual reference cycle')
     provenance = execution_provenance((Path(__file__).name, 'HeatDriveECC_CaloricPeriodicity.py',
         'HeatDriveECC_CurrentCaloricMetrics.py', 'Qualify_HeatDriveECC_CaloricRestart.py'))
     args.output.mkdir(parents=True)
     record = dict(provenance, schema='heatdrive_ecc_caloric_steady_continuation_v1', collection_complete=False,
         qualification_path=str(args.qualification), qualification_sha256=sha256(args.qualification),
+        recovery_clearance_path=str(args.recovery_clearance) if args.recovery_clearance else None,
+        recovery_clearance_sha256=sha256(args.recovery_clearance) if args.recovery_clearance else None,
         source_checkpoint=source, source_completed_cycles=state['completed_cycles'], source_time_s=state['time_s'],
         contract_path=proof['contract_path'], contract_sha256=proof['contract_sha256'], network_contract=e['network_contract'],
         coordinate_slices=e['coordinate_slices'], max_absolute_cycles=args.max_cycles,
@@ -96,7 +125,7 @@ def run(args):
 
             def cycle_sink(boundary):
                 nonlocal previous, streak, last_verified, latest_digest
-                current = observed_cycle(model, boundary['time_grid_s'], boundary['coordinate_grid'], boundary['time_s'])
+                current, clock_selection = observed_cycle(model, boundary['time_grid_s'], boundary['coordinate_grid'], boundary['time_s'], return_selection=True)
                 drift = observed_drift(model, previous, current) if previous is not None else None
                 dense = phase_observer.finish()
                 passes = bool(drift is not None and drift['sampled_thermal_periodic_subset_pass']
@@ -107,6 +136,7 @@ def run(args):
                         passing_thermal_periodic_pair=passes, role='explicit_reference_only'), latest_digest)
                 latest_digest = last_verified['sha256']
                 row = dict(cycle=boundary['completed_cycles'], time_s=boundary['time_s'], sampled_drift=drift,
+                    observation_clock_selection=clock_selection,
                     full_cubic_phase_comparison=dense, thermal_periodic_pair_pass=passes,
                     consecutive_passing_thermal_pairs=streak, integrated_metrics_Gauss3=integrals[0].tolist(),
                     integrated_metrics_Gauss5=integrals[1].tolist(), numerical_residuals=boundary['maximum_online_numerical_residuals'],
@@ -153,5 +183,6 @@ if __name__ == '__main__':
     p.add_argument('--qualification', type=Path, required=True); p.add_argument('--output', type=Path, required=True)
     p.add_argument('--max-cycles', type=int, default=120)
     p.add_argument('--checkpoint', type=Path); p.add_argument('--checkpoint-sha256')
+    p.add_argument('--recovery-clearance', type=Path)
     a = p.parse_args(); a.output = a.output.resolve(); a.qualification = a.qualification.resolve()
     run(a)

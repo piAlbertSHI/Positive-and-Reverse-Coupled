@@ -110,5 +110,40 @@ class CaloricCheckpointTests(unittest.TestCase):
         m, state = self.checkpoint_state()
         with self.assertRaises(ValueError): simulate(m, 2, .002, resume=state)
 
+    def recovery_fixture(self, directory):
+        from Audit_HeatDriveECC_SegmentedEvidence import sha256
+        checkpoint = Path(directory)/'latest.npz'; digest = '1'*64; qualification = '2'*64
+        failure = Path(directory)/'failure.json'; history = Path(directory)/'history.jsonl'
+        latest = dict(path=str(checkpoint), sha256=digest, completed_cycles=51)
+        failure.write_text(json.dumps(dict(error_traceback='observed_cycle: Need all actual 50ms cycle observations', last_verified_checkpoint=latest)), encoding='utf-8')
+        history.write_text(json.dumps(dict(cycle=51, latest_checkpoint=latest))+'\n', encoding='utf-8')
+        clearance = dict(schema='heatdrive_ecc_caloric_observation_recovery_v1', checkpoint_sha256=digest,
+            qualification_sha256=qualification, clock_only_reproduction_passed=True,
+            physical_source_or_numerical_policy_changed=False, scientific_thresholds_changed=False,
+            failure_record_path=str(failure), failure_record_sha256=sha256(failure),
+            cycle_history_path=str(history), cycle_history_sha256=sha256(history))
+        path = Path(directory)/'clearance.json'; path.write_text(json.dumps(clearance), encoding='utf-8')
+        return path, checkpoint, digest, qualification, clearance
+
+    def test_recovery_clearance_matches_last_verified_cycle_not_failed_cycle(self):
+        from Run_HeatDriveECC_CaloricSteadyContinuation import verify_recovery_clearance
+        with tempfile.TemporaryDirectory() as directory:
+            path, checkpoint, digest, proof, _ = self.recovery_fixture(directory)
+            verify_recovery_clearance(path, checkpoint, digest, proof)
+            with self.assertRaises(ValueError): verify_recovery_clearance(None, checkpoint, digest, proof)
+            with self.assertRaises(ValueError): verify_recovery_clearance(path, checkpoint, '3'*64, proof)
+            with self.assertRaises(ValueError): verify_recovery_clearance(path, Path(directory)/'other.npz', digest, proof)
+
+    def test_recovery_clearance_rejects_changed_evidence_or_thresholds(self):
+        from Run_HeatDriveECC_CaloricSteadyContinuation import verify_recovery_clearance
+        with tempfile.TemporaryDirectory() as directory:
+            path, checkpoint, digest, proof, clearance = self.recovery_fixture(directory)
+            bad = dict(clearance, scientific_thresholds_changed=True)
+            path.write_text(json.dumps(bad), encoding='utf-8')
+            with self.assertRaises(ValueError): verify_recovery_clearance(path, checkpoint, digest, proof)
+            path.write_text(json.dumps(clearance), encoding='utf-8')
+            Path(clearance['cycle_history_path']).write_text('{}\n', encoding='utf-8')
+            with self.assertRaises(ValueError): verify_recovery_clearance(path, checkpoint, digest, proof)
+
 
 if __name__ == '__main__': unittest.main()
