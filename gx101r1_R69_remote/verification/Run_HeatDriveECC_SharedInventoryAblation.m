@@ -87,7 +87,7 @@ function result=Run_HeatDriveECC_SharedInventoryAblation(repo,epoch,folder,durat
                 char(java.io.File(isolated).getCanonicalPath())));
             set_param(model,'LoadInitialState','off','SaveState','off','SaveFinalState','off', ...
                 'SaveOperatingPoint','off','StartTime','0','StopTime',num2str(duration,17), ...
-                'CaptureErrors','on','ReturnWorkspaceOutputs','on');
+                'ReturnWorkspaceOutputs','on');
             maps={};chamber_source='ecc_inventory_endpoint.conservative_chamber';
             if strcmp(name,'pressure_only')
                 chamber_source='ecc_inventory_pressure_only.conservative_chamber';
@@ -158,7 +158,8 @@ function result=Run_HeatDriveECC_SharedInventoryAblation(repo,epoch,folder,durat
                 'full_operating_point_loaded',false,'checkpoint_saved',false,'production_recovery_allowed',false));
             HeatDriveECC_ObserverContext('register',model,fullfile(arm,'solver_time.json'));
             wall=tic;cpu=cputime;
-            output=sim(Simulink.SimulationInput(model).setVariable('cold_public_targets',cold_public_targets));
+            input=Simulink.SimulationInput(model).setVariable('cold_public_targets',cold_public_targets);
+            output=sim(input.setModelParameter('CaptureErrors','on'));
             wall_seconds=toc(wall);cpu_seconds=cputime-cpu;
             assert(isempty(output.ErrorMessage),'Cold ablation failed: %s',output.ErrorMessage);
             captured=Capture_HeatDriveECC_CoupledCVPacket(output,model,options,contract,arm);
