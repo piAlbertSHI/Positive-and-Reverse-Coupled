@@ -1,5 +1,5 @@
 function Test_HeatDriveECC_PrescribedSETransport()
-    t=(0:.001:20)';phase=mod(t,10);alpha=zeros(size(t));v=zeros(numel(t),6);
+    ticks=(0:20000)';t=ticks*.001;phase=mod(ticks,10000)*.001;alpha=zeros(size(t));v=zeros(numel(t),6);
     for k=1:2
         starts=[3.5 8.5];s=starts(k);a=min(max((phase-s)/.15,0),1).*min(max((s+1.5-phase)/.15,0),1);
         alpha=alpha+a;v(:,(1:3)+3*(k-1))=repmat(a,1,3);
