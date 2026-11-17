@@ -13,7 +13,7 @@ from Reference_HeatDriveECC_TensileCaloric import (
     ablation_contract, mechanical_state, reconstruct_ablation, FORCE_MODES, ENERGY_MODES)
 from Run_HeatDriveECC_CurrentCaloric import reconstruct
 from Run_HeatDriveECC_CaloricCycle import simulate
-from Run_HeatDriveECC_MechanicalMatrix import checked_baseline, observe_profiles, prepare, write
+from Run_HeatDriveECC_MechanicalMatrix import checked_baseline, observe_profiles, prepare, write, completed_arm
 
 
 class TensileCaloricTests(unittest.TestCase):
@@ -178,6 +178,8 @@ class TensileCaloricTests(unittest.TestCase):
         self.assertEqual(review['diagnostic_window_cycles'], [1, 2])
         self.assertFalse(review['long_chain_seed_qualified'])
         self.assertFalse(review['Table4_reproduction_claim'])
+        self.assertEqual(json.loads(json.dumps(review, allow_nan=False)), review)
+        self.assertTrue(all(type(v) is bool for v in review['cold_structural_scope_checks'].values()))
 
     def test_arm_contract_changes_only_the_two_explicit_structural_flags(self):
         old = copy.deepcopy(self.c)
@@ -197,6 +199,22 @@ class TensileCaloricTests(unittest.TestCase):
             write(marker, dict(started=True))
             with self.assertRaises(FileExistsError): write(marker, dict(started=False))
             self.assertTrue(json.loads(marker.read_text())['started'])
+
+    def test_unsupported_json_value_never_creates_an_empty_evidence_file(self):
+        with tempfile.TemporaryDirectory(prefix='se21_tensile_unit_') as folder:
+            path = Path(folder)/'invalid.json'
+            with self.assertRaises(TypeError): write(path, dict(check=np.bool_(True)))
+            self.assertFalse(path.exists())
+
+    def test_completed_report_only_failure_is_read_back_without_physics_rerun(self):
+        expected = ablation_contract(self.c, 'bilateral_signed', 'sensible_plus_recoverable_elastic')
+        evidence, review = completed_arm(Path('<local-path>'), expected)
+        self.assertTrue(review['cold_structural_scope_pass'])
+        self.assertFalse(evidence['new_computation'])
+        self.assertEqual(evidence['raw_sha256'], 'F8BE1A2DD7ECB9D3D748F88B5EF8F81BE2A155996FBC0092176E4D463719E7B2')
+        self.assertEqual(json.loads(json.dumps(review, allow_nan=False)), review)
+        changed = copy.deepcopy(expected); changed['geometry']['L_r_m'] *= 1.01
+        with self.assertRaises(ValueError): completed_arm(Path(evidence['root']), changed)
 
 
 if __name__ == '__main__': unittest.main()

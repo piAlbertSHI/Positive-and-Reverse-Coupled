@@ -43,8 +43,9 @@ def read(path):
 
 
 def write(path, value):
+    payload = json.dumps(value, indent=2, allow_nan=False)+'\n'
     with path.open('x', encoding='utf-8') as stream:
-        stream.write(json.dumps(value, indent=2, allow_nan=False)+'\n')
+        stream.write(payload)
 
 
 def commit():
@@ -73,7 +74,41 @@ def checked_baseline(root, base):
     return record, raw
 
 
-def prepare(contract_path, baseline_root, output):
+def completed_arm(root, expected_contract):
+    """Read a complete physical C2 after a diagnosed report-only failure."""
+    execution = root/'mechanical_arm_execution.json'; record = read(execution)
+    original_plan = root.parent/'mechanical_matrix_plan.json'
+    marker = read(root.parent/'MATRIX_EXECUTION_STARTED.json')
+    failure = root/'FAILED_DO_NOT_RESUME.json'; failed = read(failure)
+    if (marker['plan_sha256'] != sha256(original_plan)
+            or record['source_sha256'] != read(original_plan)['source_sha256']
+            or not record['collection_complete'] or record['cycles'] != 2 or record['completed_time_s'] != 20.
+            or record['arm'] != 'signed_elastic' or record['network_contract'] != expected_contract
+            or not failed['collection_complete']
+            or "Object of type bool is not JSON serializable" not in failed.get('error_traceback', '')):
+        raise ValueError('Not the diagnosed complete-arm/report-only failure')
+    for name, expected in record['source_sha256'].items():
+        if name != 'Run_HeatDriveECC_MechanicalMatrix.py' and sha256(Path(__file__).with_name(name)) != expected:
+            raise ValueError('A physical/helper source changed; completed arm cannot be reused: '+name)
+    if record['runtime'] != runtime():
+        raise ValueError('Changed completed-arm readback runtime')
+    raw = root/record['raw']['file']
+    if sha256(raw) != record['raw']['sha256']:
+        raise ValueError('Changed completed-arm raw')
+    review = observe_profiles(reconstruct_ablation(expected_contract), raw, record)
+    if not review['cold_structural_scope_pass']:
+        raise ValueError('Do not reuse a physical/numerical gate failure')
+    evidence = dict(root=str(root), execution_path=str(execution), execution_sha256=sha256(execution),
+        raw_path=str(raw), raw_sha256=sha256(raw), raw_bytes=raw.stat().st_size,
+        original_plan_path=str(original_plan), original_plan_sha256=sha256(original_plan),
+        original_failure_path=str(failure), original_failure_sha256=sha256(failure),
+        original_execution_commit=record['execution_commit'], original_wall_seconds=record['wall_seconds'],
+        scope='Read completed C2 observations only; no state/OP or trajectory continuation',
+        physical_sources_unchanged=True, new_computation=False)
+    return evidence, review
+
+
+def prepare(contract_path, baseline_root, output, reuse_completed_arm=None):
     if output.exists():
         raise FileExistsError('A structural epoch always has a fresh output directory')
     if sha256(contract_path) != BASE_CONTRACT_SHA:
@@ -96,11 +131,19 @@ def prepare(contract_path, baseline_root, output):
         path = output/(name+'_contract.json')
         write(path, ablation_contract(base, force, energy))
         arms[name] = dict(contract_path=str(path), contract_sha256=sha256(path))
+    reuse = {}
+    if reuse_completed_arm is not None:
+        evidence, review = completed_arm(reuse_completed_arm,
+            read(Path(arms['signed_elastic']['contract_path'])))
+        review_path = output/'recovered_signed_elastic_review.json'
+        write(review_path, review)
+        evidence.update(review_path=str(review_path), review_sha256=sha256(review_path))
+        reuse['signed_elastic'] = evidence
     plan = dict(schema='heatdrive_ecc_mechanical_matrix_plan_v1', prepare_commit=commit(),
         baseline_execution_path=str(baseline_root/'current_caloric_execution.json'),
         baseline_execution_sha256=BASE_EXECUTION_SHA, baseline_raw_path=str(raw), baseline_raw_sha256=BASE_RAW_SHA,
         base_contract_path=str(contract_path), base_contract_sha256=BASE_CONTRACT_SHA,
-        runtime=runtime(), source_sha256=sources(), arms=arms, cycles=2,
+        runtime=runtime(), source_sha256=sources(), arms=arms, completed_arm_reuse=reuse, cycles=2,
         max_step_s=.005, rtol=1e-8, metric_cp_J_kgK=cp,
         baseline_reused_not_reexecuted=True,
         baseline_wall_seconds=old['wall_seconds'],
@@ -116,7 +159,8 @@ def prepare(contract_path, baseline_root, output):
         raw_policy='stage endpoints and final-two-cycle 50ms profiles; no full accepted-step history')
     write(output/'mechanical_matrix_plan.json', plan)
     return dict(plan=str(output/'mechanical_matrix_plan.json'), sha256=sha256(output/'mechanical_matrix_plan.json'),
-        new_arms=len(arms), baseline_reused=True, estimated_new_raw_bytes_upper_order=2000000)
+        new_arms=len(arms)-len(reuse), baseline_reused=True, completed_arm_reused=bool(reuse),
+        estimated_new_raw_bytes_upper_order=2000000)
 
 
 def observe_profiles(model, raw, record):
@@ -148,6 +192,7 @@ def observe_profiles(model, raw, record):
         geometric_constraint=max(abs(np.asarray(geometry))) <= 1e-12)
     if model.force_mode == 'unilateral_tension':
         checks.update(no_compressive_force=forces.min() >= 0., slack_complementarity=max(abs(np.asarray(product))) <= 1e-12)
+    checks = {key: bool(value) for key, value in checks.items()}
     sums = sum(np.asarray(row['integrated_metrics_Gauss5']) for row in record['cycle_observations'])
     duration = record['completed_time_s']; mass = model.c['solid_mass_kg']['SE']
     pre_blow = []
@@ -271,9 +316,27 @@ def execute(plan_path):
         result['arms']['signed_sensible_REUSED'] = dict(output=str(raw.parent),
             execution_sha256=BASE_EXECUTION_SHA, raw_sha256=BASE_RAW_SHA, new_computation=False, **baseline)
         for name, settings in plan['arms'].items():
-            result['arms'][name] = run_arm(plan, name, settings, output/name)
+            reused = plan.get('completed_arm_reuse', {}).get(name)
+            if reused is None:
+                result['arms'][name] = run_arm(plan, name, settings, output/name)
+            else:
+                for path_key, hash_key in (('execution_path', 'execution_sha256'), ('raw_path', 'raw_sha256'),
+                        ('original_plan_path', 'original_plan_sha256'), ('original_failure_path', 'original_failure_sha256'),
+                        ('review_path', 'review_sha256')):
+                    if sha256(Path(reused[path_key])) != reused[hash_key]:
+                        raise ValueError('Changed completed-arm recovery evidence: '+path_key)
+                evidence, review = completed_arm(Path(reused['root']), read(Path(settings['contract_path'])))
+                if review != read(Path(reused['review_path'])):
+                    raise ValueError('Completed-arm readback is not reproducible')
+                result['arms'][name] = dict(output=evidence['root'], new_computation=False,
+                    execution_sha256=evidence['execution_sha256'], raw_sha256=evidence['raw_sha256'],
+                    raw_bytes=evidence['raw_bytes'], review_sha256=reused['review_sha256'],
+                    original_execution_commit=evidence['original_execution_commit'],
+                    reuse_reason='Completed physical C2 passed readback after report-only NumPy-bool serialization repair', **review)
         result.update(collection_complete=True, wall_seconds=time.perf_counter()-begin,
-            same_input_structural_factorial_completed=True, new_arm_raw_bytes=sum(result['arms'][name]['raw_bytes'] for name in ARMS),
+            same_input_structural_factorial_completed=True,
+            new_arm_raw_bytes=sum(result['arms'][name]['raw_bytes'] for name in ARMS
+                if result['arms'][name].get('new_computation', True)),
             periodic_or_Table4_qualification=False, no_selection_by_target_metric=True,
             next_step='Review contact and elastic effects separately; no automatic long-chain promotion')
         write(output/'mechanical_matrix_review.json', result)
@@ -285,7 +348,8 @@ def execute(plan_path):
             for name, row in result['arms'].items():
                 writer.writerow(dict(arm=name, **{key: row[key] for key in columns[1:]}))
         print(json.dumps(dict(output=str(output), collection_complete=True,
-            new_arms=len(ARMS), baseline_reused=True, wall_seconds=result['wall_seconds'],
+            new_arms=len(ARMS)-len(plan.get('completed_arm_reuse', {})), baseline_reused=True,
+            completed_arm_reused=bool(plan.get('completed_arm_reuse')), wall_seconds=result['wall_seconds'],
             new_raw_bytes=result['new_arm_raw_bytes'], review_sha256=sha256(output/'mechanical_matrix_review.json'),
             all_mechanism_gates_evaluated=False, Table4_reproduction_claim=False)))
     except Exception:
@@ -300,9 +364,11 @@ if __name__ == '__main__':
     pre = sub.add_parser('prepare')
     for key in ('contract', 'baseline-root', 'output'):
         pre.add_argument('--'+key, type=Path, required=True)
+    pre.add_argument('--reuse-completed-arm', type=Path)
     run = sub.add_parser('execute'); run.add_argument('--plan', type=Path, required=True)
     a = parser.parse_args()
     if a.action == 'prepare':
-        print(json.dumps(prepare(a.contract.resolve(), a.baseline_root.resolve(), a.output.resolve())))
+        print(json.dumps(prepare(a.contract.resolve(), a.baseline_root.resolve(), a.output.resolve(),
+            a.reuse_completed_arm.resolve() if a.reuse_completed_arm else None)))
     else:
         execute(a.plan.resolve())
