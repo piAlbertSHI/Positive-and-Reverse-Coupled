@@ -3,9 +3,12 @@ import copy
 import unittest
 import numpy as np
 
-from Prepare_HeatDriveECC_CommonExpansionBoundary import aggregate
-from Review_HeatDriveECC_CommonExpansionCold import restricted_partition, mechanism_checks, expected_retained_targets, check_numerical_profile
+from Prepare_HeatDriveECC_CommonExpansionBoundary import aggregate, initialization_budget
+from Review_HeatDriveECC_CommonExpansionCold import (restricted_partition, mechanism_checks,
+    expected_retained_targets, check_numerical_profile, bounded_initial_review, check_actual_numerics)
 from pathlib import Path
+import tempfile
+import zipfile
 
 
 class CommonExpansionTests(unittest.TestCase):
@@ -132,6 +135,56 @@ class CommonExpansionTests(unittest.TestCase):
         record["after"]["LocalSolverSampleTime"] = ".01"
         with self.assertRaises(ValueError):
             check_numerical_profile(record)
+
+    def test_bounded_initial_resolution_is_derived_not_a_new_seed_gate(self):
+        buffers, table = self.fixture()
+        p = aggregate(buffers, table, 8e-6)
+        validation = dict(max_periodic_endpoint_drift_K=.05,
+            max_periodic_same_phase_temperature_drift_K=.05,
+            max_periodic_same_phase_temperature_p99_drift_K=.05,
+            max_periodic_same_phase_temperature_rms_drift_K=.01)
+        budget = initialization_budget(p, table, validation)
+        self.assertEqual(budget["temperature_budget_K"], 1e-4)
+        self.assertAlmostEqual(budget["expanded_thermal_capacity_J_K"], 808.)
+        self.assertAlmostEqual(budget["common_expanded_energy_budget_J"], .0808)
+        self.assertFalse(budget["authorizes_long_chain_seed"])
+        design = dict(compensator=p, initialization_admission=budget)
+        initial = [dict(path="body"+str(k)+"/T_I", unit="K", abs_error=9e-5) for k in range(97)]
+        initial.append(dict(path=p["block_name"]+"/stored_mass", unit="kg", abs_error=0.,actual=p["initial_mass_kg"]))
+        review = bounded_initial_review(initial, design, p["initial_extended_energy_J"])
+        self.assertTrue(review["pass_"])
+        self.assertTrue(review["not_strict_coordinate_equivalence"])
+        initial[0]["abs_error"] = 1.01e-4
+        self.assertFalse(bounded_initial_review(initial,design,p["initial_extended_energy_J"])["pass_"])
+        initial[0]["abs_error"] = 0.
+        self.assertFalse(bounded_initial_review(initial,design,p["initial_extended_energy_J"]+.081)["pass_"])
+        initial[-1]["abs_error"] = budget["common_mass_budget_kg"]*1.01
+        self.assertFalse(bounded_initial_review(initial,design,p["initial_extended_energy_J"])["pass_"])
+
+    def test_options_or_get_param_alone_do_not_prove_saved_solver(self):
+        after = dict(Solver="ode3",SolverType="Fixed-step",FixedStep="0.001",SimulationMode="normal")
+        record = dict(after=after,old_complete_OP_or_frozen_SLX_modified=False)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/"model.slx"
+            for solver in ("ode3","ode23t"):
+                with zipfile.ZipFile(path,"w") as model:
+                    model.writestr("simulink/configSet0.xml",'<Config><P Name="SolverName">'+solver+'</P><P Name="FixedStep">0.001</P></Config>')
+                    model.writestr("simulink/blockdiagram.xml",'<Model><P Name="SimulationMode">normal</P></Model>')
+                if solver == "ode3":
+                    check_actual_numerics(record,after,path)
+                    with self.assertRaises(ValueError):
+                        check_actual_numerics(record,dict(after,FixedStep=".01"),path)
+                else:
+                    with self.assertRaises(ValueError):
+                        check_actual_numerics(record,after,path)
+
+    def test_bounded_runner_cannot_propagate_diagnostic_checkpoint(self):
+        source = (Path(__file__).parent/"Run_HeatDriveECC_CommonExpansionCold.m").read_text(encoding="utf-8")
+        self.assertIn("Configure_HeatDriveECC_ActualExecutionNumerics(model,options)",source)
+        self.assertIn("result.long_chain_seed_eligible=false",source)
+        self.assertNotIn("'SaveState','on'",source)
+        self.assertNotIn("'SaveOperatingPoint','on'",source)
+        self.assertNotIn("latest_complete_operating_point.mat",source)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,39 @@ OLD_NAMES = {"SHEXFluidBuffer", "SMAHotFluidBuffer"}
 NEW_NAME = "SMACommonCompensator"
 
 
+def initialization_budget(compensator, table, validation):
+    """Resolution budget for a bounded diagnostic, never an exact-IC claim."""
+    names = ("max_periodic_endpoint_drift_K", "max_periodic_same_phase_temperature_drift_K",
+             "max_periodic_same_phase_temperature_p99_drift_K", "max_periodic_same_phase_temperature_rms_drift_K")
+    resolution = min(float(validation[n]) for n in names)
+    if not np.isfinite(resolution) or resolution <= 0:
+        raise ValueError("Invalid existing temperature resolution")
+    dT = .01*resolution
+    p = compensator
+    T, P, M, A = p["initial_temperature_K"], p["p_environment_Pa"], p["initial_mass_kg"], p["tank_area_m2"]
+    query = np.array([[T-.01, P], [T+.01, P]])
+    rho, u = np.asarray(table["rho"](query)), np.asarray(table["u"](query))
+    derivative_rho = float((rho[1]-rho[0])/.02)
+    volume = M/rho
+    E = (M*u+P*volume+M*p["gravity_m_s2"]*volume/(2*A)
+         +p["preserved_reference_auxiliary_capacity_J_K"]*(query[:, 0]-p["reference_temperature_K"]))
+    capacity = float((E[1]-E[0])/.02)
+    if capacity <= 0 or not np.isfinite([capacity, derivative_rho]).all():
+        raise ValueError("Invalid full-EOS cold perturbation scales")
+    return dict(schema="heatdrive_ecc_bounded_initial_resolution_v1", temperature_budget_K=dT,
+        fraction_of_smallest_existing_periodic_temperature_resolution=.01,
+        existing_temperature_resolution_K=resolution,
+        common_mass_budget_kg=max(1e-10+1e-11*M, abs(derivative_rho)*p["initial_volume_m3"]*dT),
+        common_expanded_energy_budget_J=capacity*dT,
+        local_density_temperature_slope_kg_m3_K=derivative_rho,
+        expanded_thermal_capacity_J_K=capacity,
+        finite_difference_half_width_K=.01,
+        original_strict_coordinate_gate_preserved=True, actual_initial_states_must_be_reported=True,
+        local_mass_energy_and_mechanism_thresholds_unchanged=True,
+        authorizes_only_two_cycle_diagnostic=True, authorizes_long_chain_seed=False,
+        production_recovery_allowed=False, Table4_reproduction_claim=False)
+
+
 def aggregate(buffers, table, port_area):
     if len(buffers) != 2 or {r["block_path"].rsplit("/", 1)[-1] for r in buffers} != OLD_NAMES:
         raise ValueError("Need the two named SMA buffers, not SE inventories")
@@ -134,7 +167,8 @@ def prepare(epoch, paired_root, review_path, output):
         if r["mask_type"] == "Pipe (TL)" and assignment[r["block_path"]] == settings)
     if domains != 2 or len(primary_pipes) != 23:
         raise ValueError("Require the exact shared SMA 21 bed cells and two exchanger fluid cells")
-    dimensions = aggregate(buffers, energy_tables(parameters), options["branch"]["connecting_pipe_flow_area_m2"])
+    table = energy_tables(parameters)
+    dimensions = aggregate(buffers, table, options["branch"]["connecting_pipe_flow_area_m2"])
     record = dict(schema="heatdrive_ecc_common_expansion_cold_design_v1", model_family="full_EOS_single_SMA_constant_load_compensator",
         preparation_source_sha256=sha256(Path(__file__)),
         source_epoch=str(epoch), source_runtime_sha256=sha256(epoch/"state_interface_roundtrip.json"),
@@ -147,8 +181,10 @@ def prepare(epoch, paired_root, review_path, output):
         compensator=dimensions, expected_storage_count=97, expected_type_counts=[46, 3, 2, 46],
         expected_public_target_count=158, expected_high_target_count=100,
         initialization_protocol="temperature_primary_SMA_full_EOS",
+        execution_numerics="persisted_global_ode3_local_BE_1ms",
+        initialization_admission=initialization_budget(dimensions, table, options["validation"]),
         numerical_consistency_profile="local_tight",
-        numerical_profile_reason="The inherited GLOBAL consistency tolerances cannot guarantee the unchanged 1e-6 K cold-temperature specification. Reuse the existing stricter consistency profile without changing the 1 ms integrator or physical gates.",
+        numerical_profile_reason="Retain the executed local-tight numerical profile. Historical and current zero-time evidence rejects a claim that tightening it repairs initial-target differences. Persist and independently verify the actual global solver separately.",
         temperature_primary_pipe_paths=primary_pipes,
         temperature_primary_chamber_paths=contract["endpoint_chamber_paths"],
         dependent_SMA_u_and_chamber_mass_energy_targets="None, initial guesses only; full EOS and new pressure boundary determine actual values",

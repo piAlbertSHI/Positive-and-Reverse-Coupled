@@ -6,6 +6,8 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import xml.etree.ElementTree as ET
+import zipfile
 
 import numpy as np
 from scipy.io import loadmat
@@ -21,6 +23,11 @@ from Audit_HeatDriveECC_SegmentedEvidence import sha256
 from Audit_HeatDriveECC_SMAFlowCoordinates import liquid_wire_labels
 from Audit_HeatDriveECC_ThermalConnectivity import wire_nets
 from Review_HeatDriveECC_CoupledCVPacket import CORE_FIELDS, on_grid
+from Prepare_HeatDriveECC_CommonExpansionBoundary import initialization_budget
+
+
+STRICT_INITIAL_CHECKS = {"original_SMA_cold_temperature", "all_temperature_primary_initial_values",
+                         "new_cold_extensive_mass", "new_mixed_body_temperature"}
 
 
 def read(path):
@@ -105,6 +112,43 @@ def check_numerical_profile(record):
         raise ValueError("Integration, fixed step or another numerical setting changed")
 
 
+def check_actual_numerics(record, after_execution, model_path):
+    expected = dict(Solver="ode3", SolverType="Fixed-step", FixedStep="0.001", SimulationMode="normal")
+    if (any(record["after"][k] != v for k, v in expected.items())
+            or not metadata_equal(record["after"], after_execution)
+            or record["old_complete_OP_or_frozen_SLX_modified"]):
+        raise ValueError("Actual executable solver or execution mode violates the declared contract")
+    with zipfile.ZipFile(model_path) as model:
+        config = ET.fromstring(model.read("simulink/configSet0.xml"))
+        diagram = ET.fromstring(model.read("simulink/blockdiagram.xml"))
+    def one(root, name):
+        values = [q.text for q in root.iter("P") if q.get("Name") == name]
+        if len(values) != 1:
+            raise ValueError("Ambiguous persisted executable numerical setting")
+        return values[0]
+    if (one(config, "SolverName") != "ode3" or float(one(config, "FixedStep")) != .001
+            or one(diagram, "SimulationMode") != "normal"):
+        raise ValueError("Saved SLX and reported execution numerics disagree")
+
+
+def bounded_initial_review(initial, design, actual_energy):
+    budget = design["initialization_admission"]
+    temperatures = [r for r in initial if r["unit"] == "K"]
+    if len(temperatures) != 97 or budget["authorizes_long_chain_seed"]:
+        raise ValueError("Incorrect cold temperature coverage or expanded admission scope")
+    p = design["compensator"]
+    mass = next(r for r in initial if r["path"] == p["block_name"]+"/stored_mass")
+    energy_error = abs(actual_energy-p["initial_extended_energy_J"])
+    checks = dict(all_97_initial_temperatures=max(r["abs_error"] for r in temperatures) <= budget["temperature_budget_K"],
+        common_mass_within_thermal_resolution=mass["abs_error"] <= budget["common_mass_budget_kg"],
+        common_expanded_energy_within_thermal_resolution=energy_error <= budget["common_expanded_energy_budget_J"])
+    return dict(budget=budget, checks=checks, pass_=all(checks.values()),
+        maximum_initial_temperature_error_K=max(r["abs_error"] for r in temperatures),
+        common_initial_mass_error_kg=mass["abs_error"], common_initial_expanded_energy_error_J=energy_error,
+        actual_common_initial_mass_kg=mass["actual"], actual_common_initial_expanded_energy_J=actual_energy,
+        not_strict_coordinate_equivalence=True, not_a_long_chain_seed=True)
+
+
 def analyze(root, output):
     if output.exists():
         raise FileExistsError("Never overwrite a cold boundary decision")
@@ -117,15 +161,8 @@ def analyze(root, output):
     stop = execution["stop_time_s"]
     if stop not in (.2, 20):
         raise ValueError("Unexpected experiment duration")
-    if execution["checkpoint_saved"] != (stop == 20):
-        raise ValueError("Only the formal C2 may retain one necessary complete endpoint OP")
-    if stop == 20:
-        if (execution["OP_strict_checksum_policy"] != "error/error"
-                or not execution["OP_not_yet_qualified_for_continuation"]):
-            raise ValueError("OP transport must not preauthorize a failed physical endpoint")
-        for key in ("OP", "context"):
-            if sha256(Path(execution[key+"_path"])) != execution[key+"_sha256"]:
-                raise ValueError("New endpoint or its frozen construction context changed")
+    if execution["checkpoint_saved"] or execution["long_chain_seed_eligible"]:
+        raise ValueError("A bounded diagnostic must not save or authorize a continuation checkpoint")
     dependencies = {str(execution_path): sha256(execution_path)}
     for path, expected in ((Path(execution["design_file"]), execution["design_sha256"]),
                            (Path(execution["model_path"]), execution["model_sha256"])):
@@ -151,6 +188,10 @@ def analyze(root, output):
         ":gx101r1_R69_remote/verification/Run_HeatDriveECC_CommonExpansionCold.m"])
     if hashlib.sha256(producer).hexdigest().upper() != execution["runner_source_sha256"]:
         raise ValueError("Actual model runner differs from its recorded Git source")
+    numerical_producer = subprocess.check_output(["git", "-C", str(project), "show", execution["execution_commit"]+
+        ":gx101r1_R69_remote/verification/Configure_HeatDriveECC_ActualExecutionNumerics.m"])
+    if hashlib.sha256(numerical_producer).hexdigest().upper() != execution["actual_numerics_source_sha256"]:
+        raise ValueError("Actual numerical configurator differs from its recorded Git source")
     design = read(execution["design_file"])
     if design["initialization_protocol"] != "temperature_primary_SMA_full_EOS":
         raise ValueError("The obsolete pressure-dependent-energy cold protocol is not admissible")
@@ -199,6 +240,15 @@ def analyze(root, output):
     if not metadata_equal(numerical, c["numerical_solver_contract"]):
         raise ValueError("CV contract does not describe its actual solver")
     check_numerical_profile(numerical)
+    if sha256(root/"actual_execution_numerics.json") != execution["actual_execution_numerics_sha256"]:
+        raise ValueError("Actual execution numerical evidence changed")
+    actual_numerics = read(root/"actual_execution_numerics.json")
+    if (not metadata_equal(actual_numerics, c["actual_execution_numerics"])
+            or execution["SimulationInput_model_parameter_overrides"] != ["CaptureErrors=on"]
+            or numerical["after"]["global_Solver"] != "ode3"
+            or float(numerical["after"]["global_FixedStep"]) != .001):
+        raise ValueError("Executable numerical configuration is not the actual run contract")
+    check_actual_numerics(actual_numerics, execution["actual_execution_numerics_after"], execution["model_path"])
     if (data["options"]["simscape"]["local_solver_sample_time_s"] != .001
             or data["options"]["simscape"]["local_solver_choice"] != "NE_BACKWARD_EULER_ADVANCER"
             or not set(c["required_workspace_variables"]) <= {name for _, name in data["workspace"]}):
@@ -299,6 +349,11 @@ def analyze(root, output):
     primary_temperatures = [r for r in initial if r["unit"] == "K" and model+"/"+r["path"].rsplit("/",1)[0] in primary_paths]
     if len(primary_temperatures) != 25:
         raise ValueError("Missing the declared 23 SMA fluid and two chamber temperatures")
+    table = data["tables"][data["assignment"][added]]
+    expected_budget = initialization_budget(design["compensator"], table, data["options"]["validation"])
+    if not metadata_equal(expected_budget, design["initialization_admission"]):
+        raise ValueError("Initial diagnostic budget is not derived from the unchanged resolution and full EOS")
+    bounded_initial = bounded_initial_review(initial, design, native_value(data, added, "stored_energy", "J")[0])
     checks = dict(original_SMA_cold_temperature=all(r["abs_error"] <= 1e-6 for r in original_sma),
         all_temperature_primary_initial_values=all(r["abs_error"] <= 1e-6 for r in primary_temperatures),
         new_cold_extensive_mass=new_mass["within_strict_comparison"], new_mixed_body_temperature=new_temp["abs_error"] <= 1e-6,
@@ -315,13 +370,20 @@ def analyze(root, output):
     if stop == 20:
         checks.update(mechanism_checks(diagnostics, balance, bridge, pressure))
     selected = all(checks.values())
+    diagnostic = bounded_initial["pass_"] and all(v for k, v in checks.items() if k not in STRICT_INITIAL_CHECKS)
     result = dict(schema="heatdrive_ecc_common_expansion_cold_review_v1", root=str(root), stop_time_s=stop,
         runner_source_sha256=execution["runner_source_sha256"], design_sha256=execution["design_sha256"],
         analysis_source_sha256=sha256(Path(__file__)), input_sha256=dependencies,
         checks=checks, failed_checks=[k for k, v in checks.items() if not v],
         cold_short_scope_pass=stop == .2 and selected, cold_C2_scope_pass=stop == 20 and selected,
+        bounded_diagnostic_admission_pass=stop == .2 and diagnostic,
+        bounded_diagnostic_C2_pass=stop == 20 and diagnostic,
+        bounded_initialization_review=bounded_initial,
+        strict_initial_coordinate_requirements_pass=all(checks[k] for k in STRICT_INITIAL_CHECKS),
+        long_chain_seed_eligible=False,
         topology_review=graphs, initial_coordinates=initial, full_EOS_comparisons=EOS,
         numerical_consistency_profile=numerical,
+        actual_execution_numerics=actual_numerics,
         local_mass_energy=local, expanded_state_definitions=definitions,
         modeled_thermal_balance=balance, mechanical_latent_bridge=bridge,
         corrected_expanded_energy_residual_J=corrected, pressure_faces=pressure,
@@ -340,6 +402,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", type=Path, required=True);p.add_argument("--output", type=Path, required=True)
     a = p.parse_args();r = analyze(a.root.resolve(), a.output.resolve())
-    print(json.dumps({k: r[k] for k in ("stop_time_s", "cold_short_scope_pass", "cold_C2_scope_pass", "failed_checks", "cycle_budgets")}))
-    if not (r["cold_short_scope_pass"] or r["cold_C2_scope_pass"]):
+    print(json.dumps({k: r[k] for k in ("stop_time_s", "cold_short_scope_pass", "cold_C2_scope_pass",
+        "bounded_diagnostic_admission_pass", "bounded_diagnostic_C2_pass", "long_chain_seed_eligible", "failed_checks", "cycle_budgets")}))
+    if not (r["bounded_diagnostic_admission_pass"] or r["bounded_diagnostic_C2_pass"]):
         raise SystemExit(1)

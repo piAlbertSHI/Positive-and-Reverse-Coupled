@@ -6,15 +6,17 @@ function result=Run_HeatDriveECC_CommonExpansionCold(repo,design_file,folder,dur
     assert(strcmp(design.schema,'heatdrive_ecc_common_expansion_cold_design_v1') && ...
         design.expected_storage_count==97 && strcmp(design.common_connection_face,'B') && ...
         strcmp(design.initialization_protocol,'temperature_primary_SMA_full_EOS') && ...
+        strcmp(design.execution_numerics,'persisted_global_ode3_local_BE_1ms') && ...
+        ~design.initialization_admission.authorizes_long_chain_seed && ...
         strcmp(design.numerical_consistency_profile,'local_tight') && ...
         design.compensator.auxiliary_reference_conserves_initial_wall_energy && ...
         ~design.complete_OP_imported && ~design.production_recovery_allowed);
     runner_sha=file_hash([mfilename('fullpath') '.m']);
     if duration==20
         proof=jsondecode(fileread(smoke_review));
-        assert(proof.cold_short_scope_pass && strcmp(proof.runner_source_sha256,runner_sha) && ...
+        assert(proof.bounded_diagnostic_admission_pass && strcmp(proof.runner_source_sha256,runner_sha) && ...
             strcmp(proof.design_sha256,design_sha) && ~proof.production_recovery_allowed, ...
-            'Require the source-matched physical-topology cold smoke review.');
+            'Require the source-matched bounded diagnostic review, not a long-chain seed.');
     end
     old=pwd;oldpath=path;restore=onCleanup(@() restore_environment(old,oldpath));
     mkdir(folder);addpath(repo,fullfile(repo,'verification'));
@@ -65,12 +67,10 @@ function result=Run_HeatDriveECC_CommonExpansionCold(repo,design_file,folder,dur
             char(java.io.File(isolated).getCanonicalPath())));
         set_param(model,'LoadInitialState','off','SaveState','off','SaveFinalState','off', ...
             'SaveOperatingPoint','off','StartTime','0','StopTime',num2str(duration,17),'ReturnWorkspaceOutputs','on');
-        if duration==20
-            set_param(model,'SaveState','on','StateSaveName','common_interface_states','SaveFormat','Dataset', ...
-                'LimitDataPoints','on','MaxDataPoints','40002','Decimation','1', ...
-                'SaveFinalState','on','FinalStateName','common_complete_op','SaveOperatingPoint','on', ...
-                'OperatingPointContentsChecksumMismatchMsg','error','OperatingPointInterfaceChecksumMismatchMsg','error');
-        end
+        actual_numerics=Configure_HeatDriveECC_ActualExecutionNumerics(model,options);
+        write_json(fullfile(folder,'actual_execution_numerics.json'),actual_numerics);
+        result.actual_execution_numerics_sha256=file_hash(fullfile(folder,'actual_execution_numerics.json'));
+        result.actual_numerics_source_sha256=file_hash(fullfile(repo,'verification','Configure_HeatDriveECC_ActualExecutionNumerics.m'));
         before=Export_HeatDriveECC_TLConnectivity(model);
         [contract,change]=apply_boundary(model,contract,design,before);
         [cold_public_targets,targets]=cold_targets(model,construction,design);
@@ -86,6 +86,7 @@ function result=Run_HeatDriveECC_CommonExpansionCold(repo,design_file,folder,dur
         contract.common_SMA_compensator=struct('design_sha256',design_sha,'change',change, ...
             'constant_external_load_not_sealed_gas',true,'legacy_sensor_names_not_compensator_state_measurements',true);
         contract.cold_initialization_protocol=design.initialization_protocol;
+        contract.actual_execution_numerics=actual_numerics;
         contract.tl_topology=Export_HeatDriveECC_TLConnectivity(model);
         contract.thermal_topology=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
         options.model_path=isolated;options.outputs_dir=folder;options.report_path=fullfile(folder,'diagnostic_report.txt');
@@ -103,13 +104,6 @@ function result=Run_HeatDriveECC_CommonExpansionCold(repo,design_file,folder,dur
         write_json(fullfile(folder,'boundary_change.json'),change);
         commands=command_hashes(model);write_json(fullfile(folder,'commands.json'),commands);
         save_system(model,isolated);
-        if duration==20
-            context=struct('contract',contract,'options',options,'cold_public_targets',cold_public_targets, ...
-                'source_runtime_file',runtime_file,'source_runtime_sha256',file_hash(runtime_file), ...
-                'new_model_path',isolated,'design_path',design_file,'design_sha256',design_sha);
-            context_file=fullfile(folder,'common_cold_context.mat');save(context_file,'context','-v7.3');
-            result.context_path=context_file;result.context_sha256=file_hash(context_file);
-        end
         result.model_path=isolated;result.model_sha256=file_hash(isolated);
         result.cold_targets_sha256=file_hash(fullfile(folder,'cold_public_targets.json'));
         result.commands_sha256=file_hash(fullfile(folder,'commands.json'));
@@ -119,18 +113,13 @@ function result=Run_HeatDriveECC_CommonExpansionCold(repo,design_file,folder,dur
         wall=tic;cpu=cputime;output=sim(input.setModelParameter('CaptureErrors','on'));
         result.wall_seconds=toc(wall);result.cpu_seconds=cputime-cpu;
         assert(isempty(output.ErrorMessage),'Physical boundary cold run failed: %s',output.ErrorMessage);
-        if duration==20
-            diagnostic_operating_point=output.common_complete_op;
-            assert(isa(diagnostic_operating_point,'Simulink.op.ModelOperatingPoint') && ...
-                diagnostic_operating_point.snapshotTime==20);
-            production_recovery_allowed=false; %#ok<NASGU>
-            point_file=fullfile(folder,'latest_complete_operating_point.mat');
-            save(point_file,'diagnostic_operating_point','production_recovery_allowed','-v7.3');
-            result.checkpoint_saved=true;result.OP_path=point_file;result.OP_sha256=file_hash(point_file);
-            result.OP_logged_state_group_count=diagnostic_operating_point.loggedStates.numElements;
-            result.OP_strict_checksum_policy='error/error';result.OP_not_yet_qualified_for_continuation=true;
-            clear diagnostic_operating_point
-        end
+        result.actual_execution_numerics_after=struct('Solver',get_param(model,'Solver'), ...
+            'SolverType',get_param(model,'SolverType'),'FixedStep',get_param(model,'FixedStep'), ...
+            'SimulationMode',get_param(model,'SimulationMode'),'RelTol',get_param(model,'RelTol'), ...
+            'AbsTol',get_param(model,'AbsTol'));
+        assert(isequal(actual_numerics.after,result.actual_execution_numerics_after));
+        result.SimulationInput_model_parameter_overrides={'CaptureErrors=on'};
+        result.long_chain_seed_eligible=false;
         result.CV_packet=Capture_HeatDriveECC_CoupledCVPacket(output,model,options,contract,folder);
         verify(protected,protected_sha);verify(runtime.saved_runtime_model_path,runtime.saved_runtime_model_sha256);
         result.protected_model_sha256=protected_sha;result.execution_complete=true;
