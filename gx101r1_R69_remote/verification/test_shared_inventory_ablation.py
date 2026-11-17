@@ -9,7 +9,7 @@ import numpy as np
 
 from Analyze_HeatDriveECC_SharedInventoryAblation import (
     CHAMBERS, MAP_FIELDS, check_graphs, check_storage_parameters,
-    initial_check, pressure_faces, same_options)
+    initial_check, matched_initial_states, metadata_equal, pressure_faces, same_options)
 
 
 class InventoryAblationTests(unittest.TestCase):
@@ -71,6 +71,16 @@ class InventoryAblationTests(unittest.TestCase):
             row["mask_parameters"].update({key: 1. for key in MAP_FIELDS})
         return a, b
 
+    def test_same_nan_placeholders_are_not_false_physical_differences(self):
+        a = dict(active=[3., 4.], unused=dict(Cp1=float("nan")))
+        b = dict(active=[3., 4.], unused=dict(Cp1=float("nan")))
+        self.assertTrue(metadata_equal(a, b))
+        b["unused"]["Cp1"] = 2.
+        self.assertFalse(metadata_equal(a, b))
+        b["unused"]["Cp1"] = float("nan")
+        b["active"][1] = 5.
+        self.assertFalse(metadata_equal(a, b))
+
     def test_storage_map_is_not_permission_to_change_volume(self):
         a, b = self.storage()
         check_storage_parameters(a, b)
@@ -97,6 +107,28 @@ class InventoryAblationTests(unittest.TestCase):
         self.assertFalse(initial_check(.001+1e-8, target)["selected_initial_match"])
         with self.assertRaises(ValueError):
             initial_check(float("nan"), target)
+
+    def test_existing_target_reader_retains_nonbase_energy_and_pressure_units(self):
+        from Analyze_HeatDriveECC_SharedInventoryAblation import initial_target_value
+        time = np.array([0., .001])
+        data = dict(time=time, native={})
+        for name, stored, requested, value, expected in (("u_I", "kJ/kg", "kJ/kg", 25., 25.),
+                ("p_I", "Pa", "MPa", 850000., .85), ("level", "m", "m", .1, .1)):
+            data["native"]["p", name] = dict(time_s=time, unit=stored, values=np.full((2, 1), value))
+            target = dict(block_path="p", state_name=name, unit=requested)
+            self.assertEqual(initial_target_value(data, target), expected)
+
+    def test_actual_state_matching_does_not_demand_exact_dependent_pressure(self):
+        rows = [dict(path="p/T_I", unit="K", priority="Low", actual=300.),
+                dict(path="p/stored_energy", unit="J", priority="High", actual=700.),
+                dict(path="p/p_I", unit="MPa", priority="Low", actual=.85)]
+        left = dict(initial_coordinates=rows)
+        right = copy.deepcopy(left)
+        right["initial_coordinates"][0]["actual"] += 1e-8
+        right["initial_coordinates"][2]["actual"] += 1e-7
+        self.assertTrue(matched_initial_states(left, right)["independent_state_and_temperature_match_pass"])
+        right["initial_coordinates"][1]["actual"] += .01
+        self.assertFalse(matched_initial_states(left, right)["independent_state_and_temperature_match_pass"])
 
     def pressure_fixture(self):
         time = np.array([0., .001])

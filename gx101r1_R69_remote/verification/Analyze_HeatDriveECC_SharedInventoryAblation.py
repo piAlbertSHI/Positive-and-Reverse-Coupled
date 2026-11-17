@@ -8,6 +8,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import subprocess
 
@@ -17,7 +18,7 @@ from scipy.io import loadmat
 from Analyze_HeatDriveECC_CoupledCVBalance import (
     storage, sources, balance_window, mechanical_bridge, engineering_pumps,
     exchanger_metrics, energy_tables, native_value, signal)
-from Analyze_HeatDriveECC_EndpointInventoryProbe import cycle_diagnostics
+from Analyze_HeatDriveECC_EndpointInventoryProbe import cycle_diagnostics, initial_target_value
 from Analyze_HeatDriveECC_SharedEndpointWarmup import matlab_metadata
 from Audit_HeatDriveECC_ColdChamberRejection import edges
 from Audit_HeatDriveECC_ColdCoordinateSmoke import compare_initial, ledger
@@ -38,12 +39,24 @@ def read(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
+def metadata_equal(a, b):
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(metadata_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(metadata_equal(x, y) for x, y in zip(a, b))
+    # Unused legacy parameter slots contain NaN. Equality of those slots is
+    # construction identity only, never evidence that a material law is valid.
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+        return True
+    return a == b
+
+
 def same_options(a, b):
     a, b = copy.deepcopy(a), copy.deepcopy(b)
     for obj in (a, b):
         for name in ("model_path", "outputs_dir", "report_path"):
             obj.pop(name)
-    if a != b:
+    if not metadata_equal(a, b):
         raise ValueError("Physical, numerical or controller options changed")
 
 
@@ -84,7 +97,7 @@ def check_storage_parameters(a, b):
                 new["mask_parameters"].pop(name)
             for name in ("source_file", "reference_block"):
                 old.pop(name);new.pop(name)
-        if old != new:
+        if not metadata_equal(old, new):
             raise ValueError("A storage parameter outside the inventory map changed: "+path)
 
 
@@ -145,6 +158,27 @@ def initial_check(actual, target):
                 selected_initial_match=abs(actual-target["value"]) <= physical_limit)
 
 
+def matched_initial_states(left, right):
+    a, b = ({r["path"]: r for r in case["initial_coordinates"]} for case in (left, right))
+    if a.keys() != b.keys():
+        raise ValueError("Different cold coordinate coverage")
+    rows = []
+    for path in a:
+        x, y = a[path], b[path]
+        if x["unit"] != y["unit"] or x["priority"] != y["priority"]:
+            raise ValueError("Changed initial target unit/priority")
+        checked = compare_initial(x["actual"], y["actual"])
+        selected = x["priority"] == "High" or x["unit"] == "K"
+        limit = 1e-6 if x["unit"] == "K" else checked["limit"]
+        rows.append(dict(path=path, unit=x["unit"], priority=x["priority"], **checked,
+            selected_independent_state_or_temperature=selected, selected_limit=limit,
+            selected_match_pass=bool(abs(x["actual"]-y["actual"]) <= limit) if selected else None))
+    return dict(coordinates=rows,
+        independent_state_and_temperature_match_pass=all(r["selected_match_pass"] for r in rows
+                                                        if r["selected_independent_state_or_temperature"]),
+        low_pressure_and_level_are_dependent_diagnostic_values_not_independent_constraints=True)
+
+
 def analyze_case(folder, case, stop):
     if sha256(Path(case["model_path"])) != case["model_sha256"]:
         raise ValueError("Changed isolated experiment model")
@@ -195,7 +229,7 @@ def analyze_case(folder, case, stop):
         raise ValueError("Not the declared public cold initialization")
     initial = []
     for target in targets["targets"]:
-        actual = native_value(data, target["block_path"], target["state_name"], target["unit"])[0]
+        actual = initial_target_value(data, target)
         initial.append(initial_check(float(actual), target))
     components, boundary_sources = storage(data), sources(data)
     balance = balance_window(data, components, boundary_sources, 0, stop)
@@ -220,14 +254,23 @@ def analyze_case(folder, case, stop):
         if block["mask_type"] == "Endpoint Buffer":
             extended = sum((get(n, "J") for n in ("fluid_internal_energy", "environment_pv_energy",
                            "gravitational_energy", "auxiliary_energy")), np.zeros_like(energy))
-            mass_alias = m-get("rho_I", "kg/m^3")*get("volume", "m^3")
+            derived_mass_alias = m-get("rho_I", "kg/m^3")*get("volume", "m^3")
+            initial_mass = block["mask_parameters"]["initial_stored_mass"]
+            initial_mass = float(convert(initial_mass["value"], initial_mass["unit"], "kg"))
+            mass_alias = m-initial_mass-get("mass_offset", "kg")
+            mass_definition = "stored_mass = initial_stored_mass + mass_offset"
         else:
             extended = m*specific
             volume = block["mask_parameters"]["volume"]
             volume = float(convert(volume["value"], volume["unit"], "m^3"))
             mass_alias = m-get("rho_I", "kg/m^3")*volume
+            derived_mass_alias = mass_alias
+            mass_definition = "stored_mass = volume * inventory_density"
         definitions.append(dict(component=path, max_energy_alias_error_J=float(abs(energy-extended).max()),
             max_mass_alias_error_kg=float(abs(mass_alias).max()),
+            tested_mass_state_definition=mass_definition,
+            derived_M_minus_rhoV_max_abs_kg=float(abs(derived_mass_alias).max()),
+            derived_buffer_volume_identity_is_not_the_mass_conservation_ledger=True,
             pass_=bool(abs(energy-extended).max() <= 1e-8 and abs(mass_alias).max() <= 1e-15)))
         if block["mask_type"] == "Endpoint Chamber":
             temp, pressure = get("T_I", "K"), get("p_I", "Pa")
@@ -251,8 +294,10 @@ def analyze_case(folder, case, stop):
                 budgets.append(dict(component=path.rsplit("/", 1)[-1], kind=block["mask_type"],
                     cycle=int(time[end]/10), mass_change_kg=float(m[end]-m[offset]),
                     energy_change_J=float(energy[end]-energy[offset])))
-    checks = dict(public_high_targets=all(r["within_strict_comparison"] for r in initial if r["priority"] == "High"),
-        all_initial_temperatures=all(r["selected_initial_match"] for r in initial if r["unit"] == "K"),
+    sma_initial = [r for r in initial if r["unit"] == "K" and r["path"].startswith("SMA/HoldPipe_")]
+    if len(sma_initial) != 21:
+        raise ValueError("Incomplete original SMA cold-temperature scope")
+    checks = dict(original_SMA_cold_temperature_1e6_gate=all(r["selected_initial_match"] for r in sma_initial),
         original_local_mass_energy_equations=all(r["mass_closure_pass"] and r["energy_closure_pass"] for r in local),
         declared_inventory_density_definitions=all(r["pass_"] for r in density_checks),
         explicit_inventory_state_definitions=all(r["pass_"] for r in definitions),
@@ -266,6 +311,9 @@ def analyze_case(folder, case, stop):
     if stop == 20:
         checks.update(subset_checks(diagnostics, balance, bridge, all(r["pass_"] for r in pressure)))
     return dict(law=case["law"], checks=checks, selected_checks_pass=all(checks.values()),
+        all_requested_high_targets_numerically_exact=all(r["within_strict_comparison"] for r in initial
+                                                       if r["priority"] == "High"),
+        initial_target_deviation_is_retained_not_claimed_zero=True,
         initial_coordinates=initial, local_mass_energy=local, density_definitions=density_checks,
         explicit_state_definitions=definitions, pump_pressure_faces=pressure,
         corrected_endpoint_energy_residual_J=corrected, cycle_diagnostics=diagnostics,
@@ -288,14 +336,16 @@ def analyze(root, output):
     verify_provenance(root, manifest)
     cases = [analyze_case(root/case["law"], case, stop) for case in manifest["cases"]]
     same_options(cases[0][2], cases[1][2])
-    if (cases[0][1]["settings_tables"] != cases[1][1]["settings_tables"]
-            or cases[0][5] != cases[1][5]
+    if (not metadata_equal(cases[0][1]["settings_tables"], cases[1][1]["settings_tables"])
+            or not metadata_equal(cases[0][5], cases[1][5])
             or read(root/"full_EOS/commands.json") != read(root/"pressure_only/commands.json")):
         raise ValueError("Fluid tables, declared initial coordinates or command arrays differ")
     changes = check_graphs(cases[0][3], cases[1][3])
     check_graphs(cases[0][4], cases[1][4], thermal=True)
     check_storage_parameters(cases[0][1], cases[1][1])
     summaries = [case[0] for case in cases]
+    initial_pair = matched_initial_states(*summaries)
+    pair_pass = initial_pair["independent_state_and_temperature_match_pass"]
     comparison = []
     if stop == 20:
         for name in ("SHEXFluidBuffer", "SMAHotFluidBuffer", "ColdFluidBuffer", "HotFluidBuffer"):
@@ -304,13 +354,15 @@ def analyze(root, output):
             comparison.append(dict(component=name, C2_baseline_mass_change_kg=values[0],
                 C2_pressure_only_mass_change_kg=values[1],
                 C2_mass_change_ratio=values[1]/values[0] if abs(values[0]) > 1e-15 else None))
-    record = dict(schema="heatdrive_ecc_shared_inventory_ablation_review_v1", stop_time_s=stop,
+    record = dict(schema="heatdrive_ecc_shared_inventory_ablation_review_v2", stop_time_s=stop,
         runner_source_sha256=manifest["runner_source_sha256"], source_manifest_sha256=sha256(root/"inventory_ablation_execution.json"),
         analysis_source_sha256=sha256(Path(__file__)), changed_component_paths=changes,
         declared_initial_coordinates_and_commands_identical=True, fluid_property_tables_identical=True,
-        cases=summaries, cycle_comparison=comparison,
-        smoke_initialization_and_local_equations_pass=stop == .2 and all(c["selected_checks_pass"] for c in summaries),
-        C2_selected_mechanism_and_equation_subset_pass=stop == 20 and all(c["selected_checks_pass"] for c in summaries),
+        cases=summaries, actual_cold_pair=initial_pair, cycle_comparison=comparison,
+        smoke_initialization_and_local_equations_pass=stop == .2 and pair_pass and all(c["selected_checks_pass"] for c in summaries),
+        C2_selected_mechanism_and_equation_subset_pass=stop == 20 and pair_pass and all(c["selected_checks_pass"] for c in summaries),
+        audit_scope_correction="Actual independent states and temperatures must match between arms; requested high/low targets are retained separately, not falsely treated as exact solver constraints",
+        target_initialization_reference="https://www.mathworks.com/help/simscape/ug/block-level-variable-initialization.html",
         full_material_or_physical_EOS_equivalence_claim=False, periodic_steady_state=False,
         production_recovery_allowed=False, outer_solve_eligible=False, table4_reproduction_claim=False,
         primary_paper_all_ambient_initialization_not_tested=True,
@@ -328,5 +380,5 @@ if __name__ == "__main__":
     print(json.dumps({"stop_time_s": r["stop_time_s"], "smoke_pass": r["smoke_initialization_and_local_equations_pass"],
         "C2_subset_pass": r["C2_selected_mechanism_and_equation_subset_pass"], "comparison": r["cycle_comparison"],
         "failed_checks": {case["law"]: [name for name, passed in case["checks"].items() if not passed] for case in r["cases"]}}))
-    if not all(c["selected_checks_pass"] for c in r["cases"]):
+    if not (r["smoke_initialization_and_local_equations_pass"] or r["C2_selected_mechanism_and_equation_subset_pass"]):
         raise SystemExit(1)
