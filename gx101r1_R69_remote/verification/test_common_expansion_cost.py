@@ -1,0 +1,67 @@
+"""Cost attribution cannot silently alter physical blocks, wires or controls."""
+import copy
+from pathlib import Path
+import tempfile
+import unittest
+import zipfile
+
+from Review_HeatDriveECC_CommonExpansionCost import physical_xml_signature, compare_options, check_numerics
+
+
+class CommonExpansionCostTests(unittest.TestCase):
+    def model(self,path,area="1",tolerance="0.001",line="1#out:1",solver="ode3"):
+        with zipfile.ZipFile(path,"w") as archive:
+            archive.writestr("simulink/systems/system_root.xml",'<System><Block Name="Solver&#10;Configuration"><P Name="ResidualTolerance">'+tolerance+'</P><P Name="UseLocalSolver">on</P></Block><Block Name="Pipe"><P Name="area">'+area+'</P></Block><Line><P Name="Src">'+line+'</P></Line></System>')
+            archive.writestr("simulink/configSet0.xml",'<Config><P Name="SolverName">'+solver+'</P></Config>')
+
+    def test_only_registered_solver_fields_are_removed_from_physical_signature(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a,b=Path(folder)/"a.slx",Path(folder)/"b.slx"
+            self.model(a);baseline=physical_xml_signature(a)
+            self.model(b,tolerance="1e-12",solver="ode23t")
+            self.assertEqual(baseline,physical_xml_signature(b))
+            self.model(b,area="2")
+            self.assertNotEqual(baseline,physical_xml_signature(b))
+            self.model(b,line="2#out:1")
+            self.assertNotEqual(baseline,physical_xml_signature(b))
+
+    def test_only_registered_options_change(self):
+        a=dict(model_path="old",outputs_dir="old",report_path="old",physical=dict(area=1.),simulation=dict(solver="ode3",mode="accelerator",fixed_step_s=.001))
+        b=copy.deepcopy(a);b["simulation"]["mode"]="normal";b["simulation"]["solver"]="ode23t"
+        compare_options(a,b,"ode23t")
+        b["physical"]["area"]=2
+        with self.assertRaises(ValueError):
+            compare_options(a,b,"ode23t")
+        b=copy.deepcopy(a);b["simulation"]["mode"]="normal";b["simulation"]["fixed_step_s"] = .01
+        with self.assertRaises(ValueError):
+            compare_options(a,b,"ode3")
+
+    def test_actual_and_persisted_solver_and_local_step_must_agree(self):
+        after=dict(global_Solver="ode3",global_SolverType="Fixed-step",global_SimulationMode="normal",UseLocalSolver="on",
+            LocalSolverChoice="NE_BACKWARD_EULER_ADVANCER",LocalSolverSampleTime=".001",DoFixedCost="off",
+            ConsistencyTolSource="LOCAL",ConsistencyAbsTol="1e-12",ConsistencyRelTol="1e-9",ResidualTolerance="1e-12")
+        row=dict(profile=dict(name="ode3_tight",solver="ode3",consistency="local_tight"),actual_numerics_before=after,actual_numerics_after=copy.deepcopy(after))
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"model.slx";self.model(path)
+            check_numerics(row,path)
+            bad=copy.deepcopy(row);bad["actual_numerics_after"]["LocalSolverSampleTime"]=".01"
+            with self.assertRaises(ValueError):
+                check_numerics(bad,path)
+            self.model(path,solver="ode23t")
+            with self.assertRaises(ValueError):
+                check_numerics(row,path)
+
+    def test_new_producer_does_not_load_or_save_diagnostic_complete_state(self):
+        text=(Path(__file__).parent/"Profile_HeatDriveECC_CommonExpansionCost.m").read_text(encoding="utf-8")
+        self.assertIn("'SaveState','off'",text)
+        self.assertIn("'LoadInitialState','off'",text)
+        self.assertIn("'SaveOperatingPoint','off'",text)
+        self.assertIn("'cold_public_targets',point",text)
+        self.assertNotIn("setInitialState(",text)
+        self.assertNotIn("latest_complete_operating_point",text)
+        self.assertIn("timing.ExecutionElapsedWallTime",text)
+        self.assertIn("runtime.loaded_project_sources",text)
+
+
+if __name__=="__main__":
+    unittest.main()
