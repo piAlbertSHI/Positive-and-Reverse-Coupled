@@ -117,26 +117,8 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
         wall=tic;out=sim(input);run.sim_wall_s=toc(wall);
         run.stop_event=out.SimulationMetadata.ExecutionInfo.StopEvent;
         run.physical_simulation_completed=strcmp(run.stop_event,'ReachedStopTime') && isempty(out.ErrorMessage);
-        run.capture_errors={};run.packets=struct();
-        if ismember('simlog',out.who)
-            for name={'drive','workspace','sources','storage'}
-                try
-                    switch name{1}
-                        case 'drive',traces=drive_traces(out.simlog,model,rate_limited);
-                        case 'workspace',traces=public_outputs(out,model,spec.workspace_signals);
-                        case 'sources'
-                            [traces,boundary]=source_traces(out.simlog,tl,thermal);
-                            boundary_file=fullfile(folder,'boundary_registry.json');write_json(boundary_file,boundary);
-                            run.boundary=struct('path',boundary_file,'sha256',file_hash(boundary_file));
-                        case 'storage',traces=storage_traces(out.simlog,model,run.control_volumes,run.retained_public_targets);
-                    end
-                    run.packets.(name{1})=write_packet(folder,name{1},traces);
-                    clear traces
-                catch capture
-                    run.capture_errors{end+1}=struct('group',name{1},'error',getReport(capture,'extended','hyperlinks','off'));
-                end
-            end
-        end
+        [run.packets,run.boundary,run.capture_errors]=Capture_HeatDriveECC_SECyclePackets( ...
+            out,model,spec,run,tl,thermal,folder);
         assert(run.physical_simulation_completed,'Native solver terminated before the registered stop: %s',out.ErrorMessage);
         assert(isempty(run.capture_errors) && numel(fieldnames(run.packets))==4,'Retained native evidence is incomplete.');
         verify(case2.model_path,case2.model_sha256);verify(protected,protected_sha);
@@ -309,68 +291,6 @@ function r=write_topologies(folder,tl,thermal)
     a=fullfile(folder,'CV_tl_topology.json');b=fullfile(folder,'CV_thermal_topology.json');
     write_json(a,tl);write_json(b,thermal);
     r=struct('tl_path',a,'tl_sha256',file_hash(a),'thermal_path',b,'thermal_sha256',file_hash(b));
-end
-function traces=storage_traces(log,model,c,targets)
-    raw=Extract_HeatDriveECC_NativeStorageTraces(log,model,false,c.endpoint_chamber_paths,c.endpoint_buffer_paths,c);
-    leaves={'T','Q','T_I','p_I','rho_I','u_I','h_I','stored_mass','stored_energy','volume','mass','Q_H'};
-    target_fields=unique({targets.state_name});
-    traces=raw(cellfun(@(r)ismember(r.state_name,leaves) || ismember(r.state_name,target_fields) || ...
-        startsWith(r.state_name,{'Phi_','mdot_'}),raw));
-end
-function [traces,registry]=source_traces(log,tl,thermal)
-    blocks=[tl.blocks(:);thermal.blocks(:)];seen={};items={};traces={};
-    types={'foundation.thermal_liquid.sources.pressure_source', ...
-        'foundation.thermal.sources.temperature','foundation.thermal.sources.controlled_heat_flow'};
-    for i=1:numel(blocks)
-        b=blocks{i};path=b.block_path;
-        if ~ismember(b.source_file,types) || ismember(path,seen),continue;end
-        seen{end+1}=path; %#ok<AGROW>
-        params=struct();names={'Q'};
-        if strcmp(b.source_file,types{1})
-            params.power_spec=get_param(path,'power_spec');names={'power','q_A','Phi_A','Phi_B','mdot_A','mdot_B'};
-        end
-        items{end+1}=struct('block_path',path,'source_file',b.source_file,'parameters',params); %#ok<AGROW>
-        traces=[traces,node_traces(log,path,names)]; %#ok<AGROW>
-    end
-    assert(numel(items)==47 && sum(cellfun(@(b)strcmp(b.source_file,types{1}),items))==1);
-    registry=struct('source_count',numel(items),'blocks',{items});
-end
-function traces=drive_traces(log,model,rate_limited)
-    piston={'x','v','effort'};
-    names={'p_','T_','volume_','cylinder_','elastic_volume_','rho_','u_','stored_mass_', ...
-        'mass_offset_','stored_energy_','mdot_','Phi_','Q_','work_','face_rho_','elastic_energy_','fluid_energy_','auxiliary_energy_'};
-    if rate_limited,names=[names,{'wall_offset_','spring_pressure_','wall_rate_','damping_power_'}];end
-    for side={'A','B'},piston=[piston,cellfun(@(n)[n side{1}],names,'UniformOutput',false)];end %#ok<AGROW>
-    openings=arrayfun(@(k)sprintf('opening%d',k),1:6,'UniformOutput',false);
-    traces=[node_traces(log,[model '/SE_CompliantSharedPiston'],piston), ...
-        node_traces(log,[model '/SE_SharedMechanicalDrive'],[{'f','v','requested_speed'},openings])];
-end
-function r=node_traces(log,path,names)
-    node=simscape.logging.findNode(log,path);assert(~isempty(node),'Missing native node: %s',path);
-    r=cell(1,numel(names));
-    for k=1:numel(names)
-        name=names{k};[t,y,unit]=Read_HeatDriveECC_NativeSeries(node.child(name));
-        r{k}=trace(path,name,unit,t,y);
-    end
-end
-function traces=public_outputs(out,model,names)
-    traces=cell(1,numel(names));
-    for k=1:numel(names)
-        name=names{k};x=out.get(name);
-        if isa(x,'timeseries'),t=x.Time;y=x.Data;else,t=x.time;y=x.signals.values;end
-        y=squeeze(double(y));
-        if isvector(y),y=y(:);elseif size(y,1)~=numel(t) && size(y,2)==numel(t),y=y.';end
-        traces{k}=trace(model,name,'model-signal',t,y);
-    end
-end
-function r=trace(path,name,unit,t,y)
-    assert(~isempty(t) && size(y,1)==numel(t) && all(isfinite(y),'all'),'Missing or malformed %s/%s',path,name);
-    r=struct('block_path',path,'state_name',name,'unit',unit,'time_s',t(:),'values',y,'channel_count',size(y,2));
-end
-function r=write_packet(folder,name,traces)
-    packet=Pack_HeatDriveECC_TraceColumns(traces); %#ok<NASGU>
-    path=fullfile(folder,[name '_observations.mat']);assert(~isfile(path));save(path,'packet','-v7');
-    r=struct('path',path,'sha256',file_hash(path),'columns',numel(traces));
 end
 function x=read_verified(path,d),verify(path,d);x=jsondecode(fileread(path));end
 function verify(path,d),assert(strcmp(file_hash(path),d),'Changed input: %s',path);end
