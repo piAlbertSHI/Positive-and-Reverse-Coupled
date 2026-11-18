@@ -1,0 +1,142 @@
+component compliant_piston
+% Independent liquid stocks with a common stroke and passive elastic walls.
+nodes
+    A  = foundation.thermal_liquid.thermal_liquid;
+    B  = foundation.thermal_liquid.thermal_liquid;
+    HA = foundation.thermal.thermal;
+    HB = foundation.thermal.thermal;
+    C  = foundation.mechanical.translational.translational;
+    R  = foundation.mechanical.translational.translational;
+end
+
+parameters
+    piston_area = {1e-4,'m^2'};
+    dead_volume = {2.7e-6,'m^3'};
+    stroke      = {0.046,'m'};
+    port_area   = {7.14e-6,'m^2'};
+    x_start     = {0,'m'};
+    p_start_A   = {850993,'Pa'};
+    p_start_B   = {850981,'Pa'};
+    T_start_A   = {276.95,'K'};
+    T_start_B   = {303.15,'K'};
+    charge_volume_A = {88e-6,'m^3'};
+    charge_volume_B = {93e-6,'m^3'};
+    compliance_A = {8e-13,'m^3/Pa'};
+    compliance_B = {1.1e-12,'m^3/Pa'};
+    auxiliary_C_A = {3.758,'J/K'};
+    auxiliary_C_B = {3.802,'J/K'};
+    reference_mass_A = {.10124,'kg'};
+    reference_mass_B = {.10002,'kg'};
+end
+
+variables
+    x = {value = x_start, priority = priority.high};
+    p_A = {value = p_start_A, priority = priority.high};
+    p_B = {value = p_start_B, priority = priority.high};
+    T_A = {value = T_start_A, priority = priority.high};
+    T_B = {value = T_start_B, priority = priority.high};
+    mass_offset_A = {0,'kg'};
+    mass_offset_B = {0,'kg'};
+    stored_energy_A = {8000,'J'};
+    stored_energy_B = {18000,'J'};
+end
+
+variables (Access = protected)
+    effort = {0,'N'};
+    mdot_A = {0,'kg/s'};
+    mdot_B = {0,'kg/s'};
+    Phi_A  = {0,'W'};
+    Phi_B  = {0,'W'};
+    Q_A    = {0,'W'};
+    Q_B    = {0,'W'};
+end
+
+annotations
+    [A,HA] : Side = left;
+    [B,HB] : Side = right;
+    C : Side = bottom;
+    R : Side = top;
+    [p_A,p_B,T_A,T_B] : ExternalAccess = observe;
+end
+
+branches
+    effort : R.f -> C.f;
+    mdot_A : A.mdot -> *;
+    mdot_B : B.mdot -> *;
+    Phi_A : A.Phi -> *;
+    Phi_B : B.Phi -> *;
+    Q_A : HA.Q -> *;
+    Q_B : HB.Q -> *;
+end
+
+intermediates (Access = private)
+    v = R.v-C.v;
+    cylinder_A = dead_volume+piston_area*(stroke-x);
+    cylinder_B = dead_volume+piston_area*x;
+    elastic_volume_A = charge_volume_A+compliance_A*(p_A-p_start_A);
+    elastic_volume_B = charge_volume_B+compliance_B*(p_B-p_start_B);
+    volume_A = cylinder_A+elastic_volume_A;
+    volume_B = cylinder_B+elastic_volume_B;
+    rho_A = tablelookup(A.T_TLU,A.p_TLU,A.rho_TLU,T_A,p_A,interpolation=linear,extrapolation=linear);
+    rho_B = tablelookup(B.T_TLU,B.p_TLU,B.rho_TLU,T_B,p_B,interpolation=linear,extrapolation=linear);
+    u_A = tablelookup(A.T_TLU,A.p_TLU,A.u_TLU,T_A,p_A,interpolation=linear,extrapolation=linear);
+    u_B = tablelookup(B.T_TLU,B.p_TLU,B.u_TLU,T_B,p_B,interpolation=linear,extrapolation=linear);
+    stored_mass_A = reference_mass_A+mass_offset_A;
+    stored_mass_B = reference_mass_B+mass_offset_B;
+    fluid_energy_A = stored_mass_A*u_A;
+    fluid_energy_B = stored_mass_B*u_B;
+    % The preload is included in the elastic store: dE_elastic=p*dV_elastic.
+    elastic_energy_A = 0.5*compliance_A*p_A^2;
+    elastic_energy_B = 0.5*compliance_B*p_B^2;
+    auxiliary_energy_A = auxiliary_C_A*(T_A-T_start_A);
+    auxiliary_energy_B = auxiliary_C_B*(T_B-T_start_B);
+    work_A = p_A*piston_area*v;
+    work_B = -p_B*piston_area*v;
+end
+
+equations
+    assert(piston_area > 0 && port_area > 0 && stroke > 0 && dead_volume > 0)
+    assert(compliance_A > 0 && compliance_B > 0 && auxiliary_C_A >= 0 && auxiliary_C_B >= 0)
+    assert(cylinder_A > 0 && cylinder_B > 0 && elastic_volume_A > 0 && elastic_volume_B > 0)
+    assert(p_A >= A.p_min && p_A <= A.p_max && p_B >= B.p_min && p_B <= B.p_max)
+    assert(T_A >= A.T_min && T_A <= A.T_max && T_B >= B.T_min && T_B <= B.T_max)
+    der(x) == v;
+    A.p == p_A;
+    B.p == p_B;
+    HA.T == T_A;
+    HB.T == T_B;
+    effort == piston_area*(p_A-p_B);
+    stored_mass_A == rho_A*volume_A;
+    stored_mass_B == rho_B*volume_B;
+    stored_energy_A == fluid_energy_A+elastic_energy_A+auxiliary_energy_A;
+    stored_energy_B == fluid_energy_B+elastic_energy_B+auxiliary_energy_B;
+    der(mass_offset_A) == mdot_A;
+    der(mass_offset_B) == mdot_B;
+    der(stored_energy_A) == Phi_A+Q_A+work_A;
+    der(stored_energy_B) == Phi_B+Q_B+work_B;
+end
+
+components (ExternalAccess = none)
+    convection_A = foundation.thermal_liquid.port_convection(flow_area=port_area,length_scale=sqrt(4*port_area/pi));
+    convection_B = foundation.thermal_liquid.port_convection(flow_area=port_area,length_scale=sqrt(4*port_area/pi));
+end
+
+connections
+    connect(A,convection_A.port)
+    connect(B,convection_B.port)
+end
+
+intermediates (Access = private)
+    face_rho_A = convection_A.rho;
+    face_rho_B = convection_B.rho;
+end
+
+equations
+    convection_A.mdot == mdot_A;
+    convection_B.mdot == mdot_B;
+    convection_A.Phi == Phi_A;
+    convection_B.Phi == Phi_B;
+    convection_A.u_I == u_A;
+    convection_B.u_I == u_B;
+end
+end
