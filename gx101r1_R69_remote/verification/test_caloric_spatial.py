@@ -9,7 +9,7 @@ from HeatDriveECC_CaloricCycleObservation import CycleObserver, Trace, metric_in
 from HeatDriveECC_ProgrammedReservoir import CompiledCaloric, ReservoirProgram
 from Reference_HeatDriveECC_ConservativeTransport import advective_faces
 from Run_HeatDriveECC_CaloricSpatialStudy import (C101, PLAN, PythonEvaluator, cold_face_residual,
-    manufactured_state, require_budgets, rhs_errors, signed_mass_error, spatial_contract)
+    manufactured_state, require_budgets, rhs_errors, signed_mass_error, spatial_contract, verify_arm_history)
 from Run_HeatDriveECC_CurrentCaloric import reconstruct
 from Run_HeatDriveECC_MechanicalMatrix import read
 from Run_HeatDriveECC_ProgrammedCycle import independently_initialized, programmed_cycle
@@ -78,6 +78,17 @@ class SpatialCaloricTests(unittest.TestCase):
         self.assertEqual(signed_mass_error(m, data, 0., y), 0.)
         expected[1, s] += [2e-15, -2e-15]
         self.assertGreater(signed_mass_error(m, data, 0., y), 1e-15)
+
+    def test_recovery_requires_complete_unbroken_original_journal(self):
+        rows = [dict(cycle=i, time_s=10.*i, actual_start_time_s=10.*(i-1),
+            all_stage_state_and_low_parts_continuous=True, actual_signed_buffer_mass_max_error_kg=0.,
+            independent_saved_budget={'saved_phase_bounds_pass': True}) for i in (1, 2, 3)]
+        verify_arm_history(rows, 3, 10.)
+        with self.assertRaises(ValueError): verify_arm_history(rows[:2], 3, 10.)
+        rows[1]['time_s'] = 21.
+        with self.assertRaises(ValueError): verify_arm_history(rows, 3, 10.)
+        rows[1]['time_s'] = 20.; rows[1]['independent_saved_budget']['saved_phase_bounds_pass'] = False
+        with self.assertRaises(ValueError): verify_arm_history(rows, 3, 10.)
 
     @unittest.skipUnless('SE21_CALORIC_TEST_DLL' in os.environ, 'requires the built spatial x64 evaluator')
     def test_registered_compiled_grids_match_independent_gradients_and_reversals(self):

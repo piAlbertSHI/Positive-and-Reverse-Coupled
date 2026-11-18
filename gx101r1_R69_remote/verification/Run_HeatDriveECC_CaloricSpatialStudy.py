@@ -25,6 +25,7 @@ from Run_HeatDriveECC_ReservoirBracket import (C101, ROOT, EXTRA_SOURCES, aggreg
 
 
 PLAN = Path(__file__).with_name('caloric_spatial_plan_20261118.json')
+RECOVERY = Path(__file__).with_name('caloric_spatial_recovery_20261118.json')
 C186 = ROOT/'outputs_storage_audit/programmed_reservoir_20261118/C186_thermal_near_zero_freeze.json'
 RHS_NAMES = ('rhs_energy_W', 'rhs_phase_per_s', 'rhs_mass_kg_s')
 
@@ -187,22 +188,92 @@ def signed_mass_error(model, data, start, prior):
     return float(np.max(abs(data['diagnostic_coordinates_NOT_OP'][:, s]-expected)))
 
 
-def arm(output, model, dll, build_sha, plan, plan_sha, provenance, qualify):
+def verify_arm_history(rows, count, period):
+    if len(rows) != count or any(row['cycle'] != i or row['time_s'] != i*period
+            or row['actual_start_time_s'] != (i-1)*period
+            or not row['all_stage_state_and_low_parts_continuous']
+            or not row['independent_saved_budget']['saved_phase_bounds_pass']
+            or row['actual_signed_buffer_mass_max_error_kg'] > 1e-15 for i, row in enumerate(rows, 1)):
+        raise ValueError('Original complete-cycle journal is incomplete or failed a numerical budget')
+
+
+def load_interrupted_spatial(models, plan, plan_sha, build_sha, provenance):
+    seal = read(RECOVERY); root = Path(seal['source'])
+    pre = verified(root/'preflight.json', seal['preflight_sha256'])
+    obsolete = {Path(__file__).name, RECOVERY.name}
+    if (pre['execution_commit'] != seal['source_commit'] or pre['runtime'] != provenance['runtime']
+            or pre['plan_sha256'] != plan_sha or pre['build_sha256'] != build_sha
+            or any(pre['source_sha256'].get(k) != v for k, v in provenance['source_sha256'].items() if k not in obsolete)
+            or (root/'spatial_execution.json').exists() or list(root.glob('FAILED*.json'))):
+        raise ValueError('Recovery requires the same successful preflight, exact physical/numerical code and interrupted source')
+    completed, restart, record = {}, {}, {}
+    for label in ('completed_arm', 'recover_arm'):
+        spec = seal[label]; name = spec['name']; path = root/name; model = models[name]
+        ident = verified(path/'arm_contract.json', spec['contract_sha256'])
+        if (ident['source_sha256'] != pre['source_sha256'] or ident['execution_commit'] != pre['execution_commit']
+                or ident['compiled_build_sha256'] != build_sha or ident['plan_sha256'] != plan_sha
+                or not ident['fresh_C0_no_warm_state_import'] or ident['production_recovery_allowed']
+                or verified(path/'cold_contract.json', ident['cold_contract_sha256']) != model.c
+                or list(path.glob('FAILED*.json')) or list(path.glob('REJECTED*.json')) or list(path.glob('*.pending'))):
+            raise ValueError('Wrong arm identity, failure disposition or pending publication')
+        journal = path/'cycles.jsonl'
+        if sha256(journal) != spec['journal_sha256']: raise ValueError('Arm journal hash changed')
+        rows = [json.loads(line) for line in journal.read_text(encoding='utf-8').splitlines()]
+        verify_arm_history(rows, spec['cycles'], sum(model.c['stage_durations_s']))
+        cp = rows[-1]['latest_checkpoint']; expected_path = path/'latest_cycle_checkpoint.npz'
+        if Path(cp['path']).resolve() != expected_path.resolve() or cp['sha256'] != spec['checkpoint_sha256']:
+            raise ValueError('Journal and approved checkpoint identity differ')
+        state, metadata = read_checkpoint(expected_path, model, spec['contract_sha256'], cp['sha256'])
+        if (state['completed_cycles'] != spec['cycles'] or state['time_s'] != rows[-1]['time_s']
+                or metadata['origin'] != dict(role='same_arm_only_NOT_OP', arm=name, plan_sha256=plan_sha)
+                or state['accepted_steps'] != sum(r['local_accepted_steps'] for r in rows)
+                or state['RHS_evaluations'] != sum(r['local_RHS_calls'] for r in rows)):
+            raise ValueError('Original checkpoint does not agree with the accepted-cycle history')
+        if label == 'completed_arm':
+            done = verified(path/'arm_execution.json', spec['execution_sha256'])
+            reference = verified(path/'independent_C1_comparison.json', spec['independent_C1_sha256'])
+            require_budgets(reference['errors'], plan['qualification'])
+            n = plan['metric_cycles']; tail = rows[-n:]
+            if (done['latest_checkpoint'] != cp or done['last_cycle'] != rows[-1]
+                    or done['independent_first_cycle_qualification'] != reference or not done['thermal_periodic_ten_cycle_subset']
+                    or not all(thermal_pair_pass(r['sampled_drift'], r['phase_interpolant_comparison']) for r in tail)
+                    or done['metric_window']['cycles'] != [tail[0]['cycle'], tail[-1]['cycle']]):
+                raise ValueError('Original independent finest-grid comparison is not complete')
+            for file in (reference['reference_observation'], reference['compiled_observation'], done['bounded_observations']):
+                if sha256(Path(file['path'])) != file['sha256']: raise ValueError('Finest-grid evidence changed')
+            with np.load(done['bounded_observations']['path'], allow_pickle=False) as saved:
+                np.testing.assert_array_equal(saved['diagnostic_coordinates_NOT_OP'][-1], state['state'])
+            completed[name] = done
+        else:
+            if (path/'arm_execution.json').exists() or rows[-1]['consecutive_passing_thermal_pairs'] != 0:
+                raise ValueError('Do not restart an already completed or differently scoped arm')
+            restart[name] = (state, cp)
+        record[name] = dict(**spec, checkpoint=cp, original_actual_cycle=state['completed_cycles'],
+            exact_contract_and_complete_state_verified=True)
+    return completed, restart, dict(**seal, verified_arms=record, recovery_plan_sha256=sha256(RECOVERY),
+        no_reset_or_warm_mapping=True, new_pair_observation_starts_without_prior_dense_trace=True)
+
+
+def arm(output, model, dll, build_sha, plan, plan_sha, provenance, qualify, recovery=None):
     output.mkdir()
     contract = output/'cold_contract.json'; write(contract, model.c)
     program = ReservoirProgram(0., 10., plan['fixed_Tc_K'], plan['fixed_Tc_K'], model.bus_capacity[2])
     identity = output/'arm_contract.json'
+    source = None if recovery is None else recovery[1]
     write(identity, dict(**provenance, cold_contract_sha256=sha256(contract), plan_sha256=plan_sha,
-        compiled_build_sha256=build_sha, fresh_C0_no_warm_state_import=True, production_recovery_allowed=False))
+        compiled_build_sha256=build_sha, fresh_C0_no_warm_state_import=recovery is None,
+        same_arm_inherited_checkpoint=source, production_recovery_allowed=False))
     contract_sha = sha256(identity)
-    kernel, state = CompiledCaloric(model, dll), independently_initialized(model)
+    kernel = CompiledCaloric(model, dll)
+    state = independently_initialized(model) if recovery is None else recovery[0]
+    entry = state['time_s']; entry_cycle = state['completed_cycles']
     latest, comparison, previous = None, None, None
     rows, rolling = [], []
-    stage_ends = [(0., 1, state['state'])]; endpoints = {0.: state['state']}
+    stage_ends = [(entry, 4 if entry else 1, state['state'])]; endpoints = {entry: state['state']}
     start_wall = time.perf_counter(); streak = 0; periodic = False
     try:
         with (output/'cycles.jsonl').open('x', encoding='utf-8') as journal:
-            for i in range(1, plan['max_completed_cycles_per_arm']+1):
+            for i in range(entry_cycle+1, plan['max_completed_cycles_per_arm']+1):
                 advanced, raw, trace, row = programmed_cycle(model, kernel, program, state, plan['nominal_SE_cp_J_kgK'])
                 if i == 1 and qualify:
                     comparison = certify_reference(output, model, program, state, raw, trace, row, plan)
@@ -220,8 +291,10 @@ def arm(output, model, dll, build_sha, plan, plan_sha, provenance, qualify):
                 ends = [(float(t), int(j), y.copy()) for t, j, y in zip(raw['time_s'], raw['completed_stage'], raw['diagnostic_coordinates_NOT_OP'])
                     if t-row['time_s'] in (-6.5, -5., -1.5, 0.)]
                 if len(ends) != 4: raise ValueError('Expected four actual stage endpoints')
+                origin = dict(role='same_arm_only_NOT_OP', arm=output.name, plan_sha256=plan_sha)
+                if source: origin['same_arm_recovery_checkpoint_sha256'] = source['sha256']
                 latest = write_checkpoint(output/'latest_cycle_checkpoint.npz', model, contract_sha, advanced,
-                    dict(role='same_arm_only_NOT_OP', arm=output.name, plan_sha256=plan_sha), latest['sha256'] if latest else None)
+                    origin, latest['sha256'] if latest else None)
                 row['latest_checkpoint'] = latest
                 journal.write(json.dumps(row, allow_nan=False)+'\n'); journal.flush()
                 state = advanced; endpoints[state['time_s']] = state['state']
@@ -240,6 +313,7 @@ def arm(output, model, dll, build_sha, plan, plan_sha, provenance, qualify):
         window = aggregate(model, program, rows[-plan['metric_cycles']:], endpoints) if periodic else None
         result = dict(collection_complete=True, cells=model.n, advection_order=model.c['advection_order'],
             completed_cycles=state['completed_cycles'], time_s=state['time_s'], last_cycle=rows[-1],
+            entry_cycle=entry_cycle, new_cycles_this_process=len(rows), same_arm_inherited_checkpoint=source,
             cold_contract_sha256=sha256(contract), arm_contract_sha256=contract_sha, metric_window=window,
             thermal_periodic_ten_cycle_subset=periodic, independent_first_cycle_qualification=comparison,
             checkpoint_actual_roundtrip=True, latest_checkpoint=latest, bounded_observations=saved,
@@ -256,9 +330,9 @@ def arm(output, model, dll, build_sha, plan, plan_sha, provenance, qualify):
         raise
 
 
-def run(output, build_path, build_sha):
+def run(output, build_path, build_sha, recover_r1=False):
     provenance = execution_provenance(extra=(*EXTRA_SOURCES, Path(__file__).name, PLAN.name,
-        'Run_HeatDriveECC_ReservoirBracket.py', 'Prepare_HeatDriveECC_CaloricBoundaryPoint.py'))
+        'Run_HeatDriveECC_ReservoirBracket.py', 'Prepare_HeatDriveECC_CaloricBoundaryPoint.py', RECOVERY.name))
     plan = read(PLAN); plan_sha = sha256(PLAN)
     freeze = verified(C186, plan['C186_freeze_sha256'])
     if plan['fixed_Tc_K'] != freeze['fixed_hold_programmes']['C186']['cold_reservoir_K']:
@@ -272,11 +346,16 @@ def run(output, build_path, build_sha):
     output.mkdir()
     start = time.perf_counter(); completed = {}; failures = {}
     try:
+        recovery, restart = None, {}
+        if recover_r1:
+            completed, restart, recovery = load_interrupted_spatial(models, plan, plan_sha, build_sha, provenance)
+            write(output/'C48_recovery_clearance.json', recovery)
         proof = preflight(plan, base, models, dll, freeze)
         write(output/'preflight.json', dict(**provenance, plan_sha256=plan_sha, build_sha256=build_sha, **proof))
         for name, model in models.items():
+            if name in completed: continue
             try:
-                completed[name] = arm(output/name, model, dll, build_sha, plan, plan_sha, provenance, name == 'mc84')
+                completed[name] = arm(output/name, model, dll, build_sha, plan, plan_sha, provenance, name == 'mc84', restart.get(name))
             except Exception as error:
                 failures[name] = str(error)
                 if name == 'mc84' and not (output/name/'independent_C1_comparison.json').is_file():
@@ -290,7 +369,9 @@ def run(output, build_path, build_sha):
         build_sha256=build_sha, compiled_dll_sha256=b['dll_sha256'], fixed_Tc_K=plan['fixed_Tc_K'],
         all_arms_thermal_periodic=not failures and all(r['thermal_periodic_ten_cycle_subset'] for r in completed.values()),
         arms=completed, failures=failures, physical_boundary_and_constitutive_law_changed_between_arms=False,
-        imported_any_OP_or_prior_state=False, engineering_pressure_pump_and_Table4_qualified=False,
+        imported_any_OP_or_other_arm_state=False, resumed_exact_same_arm_state=bool(restart),
+        recovery_clearance_sha256=sha256(output/'C48_recovery_clearance.json') if recovery else None,
+        engineering_pressure_pump_and_Table4_qualified=False,
         full_goal_completed=False, wall_seconds=time.perf_counter()-start)
     destination = output/'spatial_execution.json'; write(destination, result)
     print(json.dumps(dict(path=str(destination), sha256=sha256(destination),
@@ -304,5 +385,6 @@ if __name__ == '__main__':
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--build', type=Path, required=True)
     parser.add_argument('--build-sha256', required=True)
+    parser.add_argument('--recover-r1', action='store_true')
     options = parser.parse_args()
-    raise SystemExit(run(options.output, options.build, options.build_sha256))
+    raise SystemExit(run(options.output, options.build, options.build_sha256, options.recover_r1))
