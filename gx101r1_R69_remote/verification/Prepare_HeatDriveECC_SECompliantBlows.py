@@ -115,8 +115,37 @@ def prepare(output):
                max_sweep_mL=1e6*area*stroke, output_sha256=sha256(output)))
 
 
+def explicit_start(rejected, digest, output):
+    from Review_HeatDriveECC_SECompliantBlows import PLAN_SHA, predicted_cold_energies
+
+    plan = verified(AUDIT/'SE_compliant_blows_20261118/preregistered_plan.json',PLAN_SHA)
+    review = verified(rejected,digest)
+    if (review['plan_sha256'] != PLAN_SHA or review['both_local_stage_probes_admitted']
+            or [c['stage'] for c in review['cases']] != [2,4]):
+        raise ValueError('Require the recorded initialization rejection')
+    defaults = np.asarray([[s['initial']['total_energy_J']['actual'] for s in r['side_ledgers']]
+                           for r in review['cases']])
+    np.testing.assert_allclose(defaults,np.broadcast_to([8000.,18000.],defaults.shape),atol=1e-5,rtol=0.)
+    record = dict(schema='ecc_SE_explicit_extensive_cold_init_and_blocked_witness_v1',
+        geometry_plan_sha256=PLAN_SHA, predecessor_rejected_review_sha256=digest,
+        initial_total_energy_J=predicted_cold_energies(plan).tolist(),
+        default_energy_readback_previous_J=defaults.tolist(),
+        primary_targets='Only the two mass offsets, the two finite total energy stores and shaft position are high priority.',
+        temperature_pressure_solved_by_same_EOS=True, independent_stocks_initialized_from_public_thermodynamic_coordinates=True,
+        original_active_motion_unchanged=True, blocked_request_window_in_stage_s=[.020,.045],
+        blocked_request_ramp_s=.005, blocked_request_fraction_of_nominal_speed=.1,
+        no_state_transfer=True, full_cycle_gate_released=False, Table4_eligible=False)
+    write(output,record)
+    print(dict(energies_J=record['initial_total_energy_J'],spec_sha256=sha256(output)))
+
+
 if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--from-rejected-review',type=Path)
+    p.add_argument('--rejected-review-sha256')
     args = p.parse_args()
-    prepare(args.output)
+    if args.from_rejected_review:
+        explicit_start(args.from_rejected_review,args.rejected_review_sha256,args.output)
+    else:
+        prepare(args.output)

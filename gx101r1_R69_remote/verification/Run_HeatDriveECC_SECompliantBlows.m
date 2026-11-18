@@ -1,10 +1,14 @@
-function result=Run_HeatDriveECC_SECompliantBlows(repo,plan_path,plan_sha,folder)
+function result=Run_HeatDriveECC_SECompliantBlows(repo,plan_path,plan_sha,init_path,init_sha,folder)
 % Two independent cold active-stage probes of the actual native coupled topology.
     assert(~isfolder(folder),'Require a fresh output root.');
     verify(plan_path,plan_sha);plan=jsondecode(fileread(plan_path));
     assert(strcmp(plan.schema,'ecc_native_SE_passive_compliant_blows_v1') && ...
         isequal([plan.cases.stage],[2 4]) && plan.step_s==.001 && ...
         ~plan.production_recovery_allowed && ~plan.long_chain_seed_eligible);
+    verify(init_path,init_sha);init=jsondecode(fileread(init_path));
+    assert(strcmp(init.schema,'ecc_SE_explicit_extensive_cold_init_and_blocked_witness_v1') && ...
+        strcmp(init.geometry_plan_sha256,plan_sha) && init.no_state_transfer && ...
+        ~init.full_cycle_gate_released && init.original_active_motion_unchanged);
     v=fullfile(repo,'verification');addpath(repo,v);
     assert(plan.model_installed_valve_open_min==.999 && plan.other_route_max==.001);
     [status,head]=system(sprintf('git -C "%s" rev-parse HEAD',repo));assert(status==0);
@@ -20,7 +24,8 @@ function result=Run_HeatDriveECC_SECompliantBlows(repo,plan_path,plan_sha,folder
     ssc=fullfile(v,'simscape_SE_compliant_piston','+ecc_se_compliance','compliant_piston.ssc');
     drive_src=fullfile(fileparts(ssc),'interlocked_drive.ssc');
     result=struct('schema','ecc_native_SE_passive_compliant_execution_v1','execution_commit',strtrim(head), ...
-        'plan_sha256',plan_sha,'producer_sha256',file_hash([mfilename('fullpath') '.m']), ...
+        'plan_sha256',plan_sha,'explicit_initialization_path',init_path,'explicit_initialization_sha256',init_sha, ...
+        'producer_sha256',file_hash([mfilename('fullpath') '.m']), ...
         'protected_model_sha256',protected_hash,'piston_sha256',file_hash(ssc), ...
         'valve_interlock_sha256',file_hash(drive_src), ...
         'cases',{{}},'collection_complete',false,'failure','','matlab_version',version, ...
@@ -61,7 +66,7 @@ function result=Run_HeatDriveECC_SECompliantBlows(repo,plan_path,plan_sha,folder
         load_system('fl_lib');load_system('nesl_utility');
         for trial=plan.cases(:).'
             case_folder=fullfile(folder,sprintf('stage%d',trial.stage));mkdir(case_folder);
-            row=run_case(model,frozen,case_folder,selected{1},drives{1},targets.targets,options,plan,trial);
+            row=run_case(model,frozen,case_folder,selected{1},drives{1},targets.targets,options,plan,init,trial);
             result.cases{end+1}=row;
             if ~row.complete
                 result.failure=row.failure;break
@@ -79,7 +84,7 @@ function result=Run_HeatDriveECC_SECompliantBlows(repo,plan_path,plan_sha,folder
     assert(result.collection_complete,'HeatDriveECC:SECompliantBilateralBlowsIncomplete','%s',result.failure);
 end
 
-function row=run_case(model,frozen,folder,source_block,drive_block,original_targets,options,plan,trial)
+function row=run_case(model,frozen,folder,source_block,drive_block,original_targets,options,plan,init,trial)
     row=struct('stage',trial.stage,'start_s',trial.start_s,'stop_s',trial.stop_s,'wall_s',0., ...
         'complete',false,'failure','','cold_public_initialization_not_restart',true);
     wall=tic;
@@ -92,7 +97,7 @@ function row=run_case(model,frozen,folder,source_block,drive_block,original_targ
         scratch='ecc_SE_compliant_stage_map';assert(~bdIsLoaded(scratch));new_system(scratch);
         scratch_cleanup=onCleanup(@() close_system(scratch,0));
         x=[model '/SE_CompliantSharedPiston'];add_block(source_block,x,'Position',[520 420 645 505]);
-        configure_inventory(x,plan,trial);
+        configure_inventory(x,plan,init,trial);
         change=replace_endpoint_actuators(model,x,scratch,plan,original_wires,folder);
         change.valve_signal_witness=install_drive(model,x,drive_block,scratch);
         write_json(fullfile(folder,'native_wire_change.json'),change);
@@ -100,9 +105,10 @@ function row=run_case(model,frozen,folder,source_block,drive_block,original_targ
         clear scratch_cleanup
         [point,kept]=cold_targets(original_targets,plan);
         write_json(fullfile(folder,'public_target_subset.json'),struct('kept',{kept}, ...
-            'explicit_piston_start',trial,'no_private_simscape_state',true));
+            'explicit_piston_start',trial,'new_initial_total_energy_J',init.initial_total_energy_J, ...
+            'no_private_simscape_state',true));
         row.targets_sha256=file_hash(fullfile(folder,'public_target_subset.json'));
-        ts=motion(trial,plan);
+        ts=motion(trial,plan,init);
         assignin('base','cold_public_targets',point);
         assignin('base','SE_compliant_requested_velocity',ts);
         options.model_path=file;options.outputs_dir=folder;
@@ -143,13 +149,13 @@ function row=run_case(model,frozen,folder,source_block,drive_block,original_targ
     row.total_s=toc(wall);write_json(fullfile(folder,'stage_execution.json'),row);
 end
 
-function configure_inventory(path,plan,trial)
+function configure_inventory(path,plan,init,trial)
     parameters={'piston_area','dead_volume','stroke','port_area','x_start'};
     values=[plan.piston_area_m2,plan.cylinder_dead_volume_m3,plan.physical_maximum_stroke_m,plan.port_area_m2,trial.x_start_m];
     for k=1:numel(parameters),set_param(path,parameters{k},number(values(k)));end
     values=[plan.initial_pressure_Pa(:),plan.initial_temperature_K(:),trial.charged_compliance_volume_m3(:), ...
-        plan.compliance_m3_Pa(:),plan.old_auxiliary_capacity_J_K(:),plan.initial_mass_kg(:)];
-    names={'p_start_','T_start_','charge_volume_','compliance_','auxiliary_C_','reference_mass_'};
+        plan.compliance_m3_Pa(:),plan.old_auxiliary_capacity_J_K(:),plan.initial_mass_kg(:),init.initial_total_energy_J(:)];
+    names={'p_start_','T_start_','charge_volume_','compliance_','auxiliary_C_','reference_mass_','energy_start_'};
     for i=1:2
         side=char('A'+i-1);
         for j=1:numel(names),set_param(path,[names{j} side],number(values(i,j)));end
@@ -300,14 +306,19 @@ function [point,kept]=cold_targets(original,plan)
     for r=kept(:).',point=set(point,r.path,simscape.op.Target(r.value,r.unit,r.priority));end
     assert(~hasPrivateData(point));
 end
-function ts=motion(trial,plan)
+function ts=motion(trial,plan,init)
     grid=(0:round(trial.stop_s/plan.step_s))'*plan.step_s;
     a=grid-trial.start_s-plan.request_window_in_stage_s(1);
     b=trial.start_s+plan.request_window_in_stage_s(2)-grid;
     velocity=trial.direction*plan.request_speed_m_s*max(0,min(1,min(a,b)/plan.request_ramp_s));
     r=grid>=trial.start_s;
     assert(abs(sum(velocity(r))*plan.step_s-trial.direction*plan.request_travel_m)<1e-12);
-    ts=timeseries(velocity,grid);
+    challenge=init.blocked_request_window_in_stage_s;
+    assert(challenge(1)>0 && challenge(2)<plan.request_window_in_stage_s(1));
+    q=min(grid-trial.start_s-challenge(1),trial.start_s+challenge(2)-grid);
+    blocked=trial.direction*plan.request_speed_m_s*init.blocked_request_fraction_of_nominal_speed* ...
+        max(0,min(1,q/init.blocked_request_ramp_s));
+    ts=timeseries(velocity+blocked,grid);
 end
 
 function traces=read_measurements(out,model)

@@ -27,18 +27,20 @@ parameters
     auxiliary_C_B = {3.802,'J/K'};
     reference_mass_A = {.10124,'kg'};
     reference_mass_B = {.10002,'kg'};
+    energy_start_A = {7783,'J'};
+    energy_start_B = {17106,'J'};
 end
 
 variables
     x = {value = x_start, priority = priority.high};
-    p_A = {value = p_start_A, priority = priority.high};
-    p_B = {value = p_start_B, priority = priority.high};
-    T_A = {value = T_start_A, priority = priority.high};
-    T_B = {value = T_start_B, priority = priority.high};
-    mass_offset_A = {0,'kg'};
-    mass_offset_B = {0,'kg'};
-    stored_energy_A = {8000,'J'};
-    stored_energy_B = {18000,'J'};
+    p_A = {value = p_start_A, priority = priority.none};
+    p_B = {value = p_start_B, priority = priority.none};
+    T_A = {value = T_start_A, priority = priority.none};
+    T_B = {value = T_start_B, priority = priority.none};
+    mass_offset_A = {value = {0,'kg'}, priority = priority.high};
+    mass_offset_B = {value = {0,'kg'}, priority = priority.high};
+    stored_energy_A = {value = energy_start_A, priority = priority.high};
+    stored_energy_B = {value = energy_start_B, priority = priority.high};
 end
 
 variables (Access = protected)
@@ -56,7 +58,7 @@ annotations
     [B,HB] : Side = right;
     C : Side = bottom;
     R : Side = top;
-    [x,p_A,p_B,T_A,T_B] : ExternalAccess = observe;
+    [x,p_A,p_B,T_A,T_B,stored_energy_A,stored_energy_B] : ExternalAccess = observe;
 end
 
 branches

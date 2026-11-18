@@ -43,7 +43,7 @@ def interlocked_speed(request, openings, high, low):
     return np.where(allowed_forward|allowed_reverse,request,0.)
 
 
-def analyze_case(case, trial, plan, validation, temperature_budget):
+def analyze_case(case, trial, plan, validation, temperature_budget, init):
     for key in ('model','packet'):
         if sha256(Path(case[key+'_path'])) != case[key+'_sha256']:
             raise ValueError(f'Changed native {key}')
@@ -72,6 +72,16 @@ def analyze_case(case, trial, plan, validation, temperature_budget):
     openings = np.column_stack([get(DRIVE,f'opening{i}','1') for i in range(1,7)])
     expected = interlocked_speed(req,openings,plan['model_installed_valve_open_min'],plan['other_route_max'])
     blocked = (expected==0.) & (abs(req)>1e-12)
+    challenge_verified = False
+    if init:
+        low, high = init['blocked_request_window_in_stage_s']
+        ramp = init['blocked_request_ramp_s']
+        on = (relative>low+1e-12)&(relative<high-1e-12)
+        intended = (trial['direction']*plan['request_speed_m_s']*init['blocked_request_fraction_of_nominal_speed']
+                    *np.clip(np.minimum(relative-low,high-relative)/ramp,0.,1.))
+        challenge_verified = bool(np.count_nonzero(on)>=2 and np.array_equal(on,blocked)
+            and np.all(abs(req[on]-intended[on])<=1e-12) and np.all(abs(v[on])<=1e-12)
+            and np.all(openings[on,:]<=plan['other_route_max']))
     max_v_error = float(abs(v-expected).max())
     drive_error = float(abs(v-drive_v).max())
     travel_error = float(abs((x[-1]-x[0])-trial['direction']*plan['request_travel_m']))
@@ -152,9 +162,10 @@ def analyze_case(case, trial, plan, validation, temperature_budget):
     shaft_residual = float(abs(shaft-aa['work']-bb['work']).max())
     force_residual = max(float(abs(f+drive_f).max()),float(abs(f-area*(aa['p']-bb['p'])).max()))
     mechanical = dict(actual_drive_energy_J=integrated(shaft),peak_effort_N=float(abs(drive_f).max()),
-        observed_advance_m=float(x[-1]-x[0]),full_delay_joint_velocity_error_m_s=max(max_v_error,drive_error),
+        observed_advance_m=float(x[-1]-x[0]),physical_interlock_velocity_error_m_s=max(max_v_error,drive_error),
         motion_integral_error_m=position_error,requested_travel_error_m=travel_error,
         blocked_nonzero_request_samples=int(blocked.sum()),observed_blocked_speed_max_m_s=float(abs(v[blocked]).max()) if blocked.any() else None,
+        independently_registered_closed_valve_challenge_pass=challenge_verified,
         combined_power_residual_W=shaft_residual,force_residual_N=force_residual,
         mechanics_pass=max(max_v_error,drive_error)<=1e-11 and max(position_error,travel_error)<=1e-9
                        and shaft_residual<=1e-8 and force_residual<=1e-8)
@@ -179,6 +190,12 @@ def run(execution, digest, plan_path, output):
     plan = verified(plan_path,PLAN_SHA)
     if e['plan_sha256']!=PLAN_SHA or not e['collection_complete'] or [c['stage'] for c in e['cases']]!=[2,4]:
         raise ValueError('Require both separately completed active-phase cases')
+    init = None
+    if 'explicit_initialization_sha256' in e:
+        init = verified(Path(e['explicit_initialization_path']),e['explicit_initialization_sha256'])
+        if init['geometry_plan_sha256']!=PLAN_SHA or not init['no_state_transfer']:
+            raise ValueError('Initial state proof does not refer to the same two cold stocks')
+        np.testing.assert_array_equal(init['initial_total_energy_J'],predicted_cold_energies(plan))
     src = Path(plan['source_root'])
     options_path = src/'CV_options.mat'
     if sha256(options_path)!=plan['source_options_sha256']:
@@ -186,11 +203,12 @@ def run(execution, digest, plan_path, output):
     val = loadmat(options_path,simplify_cells=True,variable_names=['options'])['options']['validation']
     baseline = verified(src/'common_expansion_execution.json',plan['source_execution_sha256'])
     thermal_budget = verified(Path(baseline['design_file']),baseline['design_sha256'])['initialization_admission']
-    results = [analyze_case(c,r,plan,val,thermal_budget['temperature_budget_K']) for c,r in zip(e['cases'],plan['cases'])]
+    results = [analyze_case(c,r,plan,val,thermal_budget['temperature_budget_K'],init)
+               for c,r in zip(e['cases'],plan['cases'])]
     records = [r for r,_ in results]
     admit = all(r['flow']['native_SE_settled_flow_gate'] and r['mechanical']['mechanics_pass'] and
                 r['local_initial_mass_and_temperature_admission'] and r['pressure_volume_domain_pass'] and
-                r['local_energy_mass_ledgers_pass'] and r['mechanical']['blocked_nonzero_request_samples']>0
+                r['local_energy_mass_ledgers_pass'] and r['mechanical']['independently_registered_closed_valve_challenge_pass']
                 for r in records)
     output.mkdir(parents=True)
     table = output/'stage_observation.csv'
@@ -201,6 +219,7 @@ def run(execution, digest, plan_path, output):
         for r,(t,x,v,req,o,m,other,watt,pa,pb) in results:
             w.writerows(zip(np.full(t.shape,r['stage']),t,x,v,req,*o.T,m,other,watt,pa,pb))
     record = dict(schema=VERSION,execution_sha256=digest,plan_sha256=PLAN_SHA,cases=records,
+        explicit_initialization_sha256=e.get('explicit_initialization_sha256'),
         both_local_stage_probes_admitted=admit,full_device_cycle_computed=False,complete_phase_and_energy_gates_evaluated=False,
         periodic=False,outer_solve_eligible=False,restart_eligible=False,Table4_eligible=False,
         observation_csv_sha256=sha256(table),audit_sha256=sha256(Path(__file__)))
