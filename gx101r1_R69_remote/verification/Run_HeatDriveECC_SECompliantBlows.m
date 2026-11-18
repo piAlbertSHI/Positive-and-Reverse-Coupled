@@ -225,16 +225,22 @@ function [block,source,target,sinks]=converter_source(destination,scratch)
     p=Map_HeatDriveECC_PhysicalPortHandles(destination,scratch);
     signal=p(~cellfun(@(x)strcmp(x.domain,'foundation.thermal_liquid.thermal_liquid'),p));
     assert(isscalar(signal),'Expected the unique physical-signal input of %s.',destination);
-    target=signal{1}.handle;wire=get_param(target,'Line');assert(wire>0);
-    parent=get_param(wire,'LineParent');
-    while parent>0,wire=parent;parent=get_param(wire,'LineParent');end
-    source=get_param(wire,'SrcPortHandle');assert(isscalar(source) && source>0);
+    r=signal{1};target=r.handle;
+    % Physical-signal wires do not promise a conventional SrcPortHandle.
+    candidates=peers(destination,[r.side num2str(r.index)]);
+    is_converter=arrayfun(@(x)contains(get_param(get_param(x,'Parent'),'ReferenceBlock'), ...
+        'Simulink-PS',IgnoreCase=true),candidates);
+    source=candidates(is_converter);assert(isscalar(source),'Expected one typed PS converter: %s.',destination);
     block=get_param(source,'Parent');
-    assert(contains(get_param(block,'ReferenceBlock'),'Simulink-PS',IgnoreCase=true));
     handles=get_param(block,'PortHandles');assert(isequal(handles.RConn,source));
-    ports=get_param(block,'PortConnectivity');p=ports(strcmp({ports.Type},'RConn1'));
-    assert(isscalar(p));sinks=p.DstPort(:);
-    assert(ismember(target,sinks),'Cannot prove the downstream typed signal branch.');
+    sinks=peers(block,'RConn1');
+    assert(isequal(sort([source;sinks]),sort([target;candidates])), ...
+        'Native physical-signal neighbors disagree on the connected net.');
+end
+function dst=peers(block,type)
+    ports=get_param(block,'PortConnectivity');p=ports(strcmp({ports.Type},type));
+    assert(isscalar(p));dst=p.DstPort(:);
+    assert(all(dst>0) && numel(unique(dst))==numel(dst));
 end
 
 function taps=install_drive(model,piston,scratch)
