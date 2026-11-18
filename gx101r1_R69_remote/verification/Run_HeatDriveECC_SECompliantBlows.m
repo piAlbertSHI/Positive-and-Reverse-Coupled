@@ -152,6 +152,7 @@ end
 
 function change=replace_endpoint_actuators(model,piston,scratch,plan)
     before=Export_HeatDriveECC_TLConnectivity(model);[keys,labels]=nets(before);
+    [~,hydraulic]=nets(before,true);
     expected=partition(keys,labels);new={};terminal=cell(1,2);sinks=cell(1,2);targets=zeros(1,2);
     for k=1:2
         [terminal{k},~,targets(k),sinks{k}]=converter_source(plan.old_wire_plan(k).old_ideal_pressure_source,scratch);
@@ -172,8 +173,12 @@ function change=replace_endpoint_actuators(model,piston,scratch,plan)
         assert(numel(unique([wire_groups{:}]))==sum(cellfun(@numel,wire_groups)));
         old_buffer=setdiff(keys(wire_groups{1}),old_keys);
         joined=setdiff(keys([wire_groups{2:3}]),old_keys);
-        assert(isequal(sort(old_buffer(:)),sort(item.storage_wire_survivors(:))) && ...
-            isequal(sort(joined(:)),sort(item.inlet_and_junction_wires_to_join_if_pressure_source_removed(:))));
+        id=arrayfun(@(j)find(strcmp(keys,old_keys{j})),1:3);
+        bridge_survivors=setdiff(keys(hydraulic==hydraulic(id(1))),old_keys);
+        bridge_inlets=setdiff(keys(ismember(hydraulic,hydraulic(id(2:3)))),old_keys);
+        assert(isequal(sort(bridge_survivors(:)),sort(item.storage_wire_survivors(:))) && ...
+            isequal(sort(bridge_inlets(:)),sort(item.inlet_and_junction_wires_to_join_if_pressure_source_removed(:))), ...
+            'The sealed bridge differs from the live hierarchy-aware native graph: %s.',a);
         for group=wire_groups
             idx=group{1};expected=setdiff(expected,{strjoin(sort(keys(idx)),'|')});
             detach_net(before.vertices(idx));
@@ -191,15 +196,22 @@ function change=replace_endpoint_actuators(model,piston,scratch,plan)
     [after_keys,after_labels]=nets(raw);
     assert(isequal(sort([expected(:);new(:)]),sort(partition(after_keys,after_labels))), ...
         'Unexpected change to the retained real TL wire partition.');
-    change=struct('unchanged_all_other_TL_groups',true,'replaced_nets',{new}, ...
+    assert(isequal(hierarchy_pairs(before),hierarchy_pairs(raw)),'Do not rewire the internal subsystem bridge.');
+    change=struct('unchanged_all_other_TL_groups',true,'unchanged_hierarchy_bridges',true,'replaced_nets',{new}, ...
         'retired_pressure_command_converters',{unique(terminal)},'actual_piston_geometry',piston, ...
         'no_ideal_SE_pressure_source_remaining_at_old_positions',true);
 end
 
-function [keys,labels]=nets(raw)
+function [keys,labels]=nets(raw,hierarchy)
+    if nargin<2,hierarchy=false;end
     keys=cellfun(@(x)x.key,raw.vertices,'UniformOutput',false);
-    edges=raw.edges(cellfun(@(x)strcmp(x.kind,'physical_wire_net'),raw.edges));
+    edges=raw.edges(cellfun(@(x)hierarchy || strcmp(x.kind,'physical_wire_net'),raw.edges));
     labels=conncomp(graph(cellfun(@(x)x.a,edges),cellfun(@(x)x.b,edges),[],numel(keys)));
+end
+function pairs=hierarchy_pairs(raw)
+    edges=raw.edges(cellfun(@(e)strcmp(e.kind,'hierarchy_connector'),raw.edges));
+    pairs=sort(cellfun(@(e)strjoin(sort({raw.vertices{e.a}.key,raw.vertices{e.b}.key}),'|'), ...
+        edges,'UniformOutput',false));
 end
 function groups=partition(keys,labels)
     groups=arrayfun(@(i)strjoin(sort(keys(labels==i)),'|'),unique(labels),'UniformOutput',false);
