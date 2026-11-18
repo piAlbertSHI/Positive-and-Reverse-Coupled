@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 
 from Screen_HeatDriveECC_SEFullStroke import (
-    Exchange, cone_solve, conductance_shape, phase_valves, screen_limits,
+    Exchange, cone_solve, conductance_shape, mixed_flow, phase_valves, screen_limits,
 )
 
 
@@ -43,6 +43,13 @@ class SEFullStrokeTests(unittest.TestCase):
             (np.empty((0,2)),[]),[(np.tile([1.,-1.],(3,1)),np.zeros(3),np.sqrt(3)/3)],[(0.,1.),(0.,1.)])
         self.assertEqual(r['cone_status'],'Solved')
         np.testing.assert_allclose(x,[2/3,1/3],atol=5e-8,rtol=0.)
+
+    def test_mixed_loss_reconstructs_pressure_and_correct_derivative(self):
+        R=7e7;K=4e9;head=np.array([-210e3,0.,54e3]);eps=np.array([.04,.001,.04])
+        q,d=mixed_flow(head,R,K)
+        np.testing.assert_allclose(R*q+K*abs(q)*q,head,atol=1e-10,rtol=0.)
+        np.testing.assert_allclose((mixed_flow(head+eps,R,K)[0]-mixed_flow(head-eps,R,K)[0])/(2*eps),d,rtol=1e-8)
+        np.testing.assert_allclose(mixed_flow(head,R,0.)[0],head/R,atol=1e-15,rtol=0.)
 
     def test_screening_reserves_do_not_widen_the_native_gate(self):
         plan={'design_corridor_Pa':[.60e6,4e6]}

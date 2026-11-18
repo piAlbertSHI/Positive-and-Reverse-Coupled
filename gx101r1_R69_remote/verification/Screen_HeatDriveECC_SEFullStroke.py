@@ -38,6 +38,11 @@ def conductance_shape(dp,exponent):
     return dp*square**((exponent-1.)/2.),square**((exponent-3.)/2.)*(regularizer**2+exponent*dp*dp)
 
 
+def mixed_flow(dp,R,K):
+    root=np.sqrt(R*R+4.*K*abs(dp))
+    return 2.*dp/(R+root),1./root
+
+
 def actual_openings(data):
     return np.column_stack([scalar(data,DRIVE,f'opening{i}','1') for i in range(1,7)])
 
@@ -75,7 +80,7 @@ def valve_clock_record(data,dt):
 class Exchange:
     """Two stocks share mass only through a passive calibrated series pressure loss."""
 
-    def __init__(self,plan,data,tau,exponent,synchronous=False,conductance_factor=1.,preload_Pa=0.):
+    def __init__(self,plan,data,tau,exponent,synchronous=False,conductance_factor=1.,preload_Pa=0.,bed_head=None):
         self.t=data['time'];self.dt=plan['step_s'];validate_grid(self.t,0,10,self.dt)
         self.tau=tau;self.exponent=exponent
         self.p=pair(data,'p','Pa');self.mass=pair(data,'stored_mass','kg')
@@ -110,6 +115,7 @@ class Exchange:
             self.p_start=self.p_start+preload_Pa
             self.base=self.mass[0]/table(np.column_stack((T[0],self.initial_pressure)))-self.wall_zero
         self.leak=np.copy(self.q)
+        self.bed_law=None
         if synchronous:
             # Transfer only the measured fully open loss law; do not divide by nearly-zero onset flow.
             old=self.conductance.copy();self.conductance[:]=0.;self.leak[:]=0.
@@ -122,6 +128,29 @@ class Exchange:
                 rate=np.interp(self.t,time,conductance)
                 self.conductance+=command**(2.*exponent)*rate
             self.active=self.conductance>0.
+        if bed_head is not None:
+            if not synchronous or conductance_factor!=1. or bed_head.shape!=self.q.shape or bed_head.min()<=0.:
+                raise ValueError('Require matched phase-synchronous laminar-center route with no arbitrary conductance multiplier')
+            R=bed_head.copy();K=np.zeros_like(R);opens=actual_openings(data)
+            side=(opens[:,0]>=.999,opens[:,3]>=.999);q=abs(self.q);remainder=abs(dp)-bed_head*q
+            _,profiles=phase_valves(self.t)
+            for (_,a,sign),command,full in zip(STAGES,profiles,side):
+                use=(self.t>=a)&(self.t<=a+1.5)&(self.q*sign>3e-4)&full
+                if np.sum(use)<900 or np.any(remainder[use]<=0.):
+                    raise ValueError('Measured fully open active residual is not positive')
+                enabled=command>1e-7
+                value=np.interp(self.t[enabled],self.t[use],remainder[use]/q[use]**(1./exponent))/command[enabled]**2
+                if exponent==1.:R[enabled]+=value
+                else:K[enabled]=value
+            self.bed_law=(R,K)
+
+    def exchange_rate(self,k,dp):
+        if not self.active[k]:
+            return self.leak[k],0.
+        if self.bed_law is not None:
+            R,K=self.bed_law;return mixed_flow(dp,R[k],K[k])
+        shape,grad=conductance_shape(dp,self.exponent);g=self.conductance[k]
+        return g*shape,g*grad
 
     def fluid(self,p,k):
         idx=np.clip(np.searchsorted(self.grid,p)-1,0,len(self.grid)-2)
@@ -147,10 +176,9 @@ class Exchange:
             for _ in range(15):
                 r,slope=self.fluid(candidate,k)
                 off=self.b*self.C*(candidate-self.p_start);volume=fixed+off;mass=r*volume
-                delta=candidate[0]-candidate[1];shape,grad=conductance_shape(delta,self.exponent)
-                flux=self.conductance[k]*shape if self.active[k] else self.leak[k]
+                flux,grad=self.exchange_rate(k,candidate[0]-candidate[1])
                 f_a=mass[0]-prior[0]+self.dt*flux;f_b=mass[1]-prior[1]-self.dt*flux
-                d=slope*volume+r*self.b*self.C;g=self.dt*self.conductance[k]*grad
+                d=slope*volume+r*self.b*self.C;g=self.dt*grad
                 if max(abs(f_a),abs(f_b))<4e-15:
                     break
                 candidate-=self.solve_pair(d,g,f_a,f_b)
@@ -343,7 +371,8 @@ def continue_stroke(exchanges,paths,origin,plan,basis,cap,reserve,count=10,trust
         rows=[]
         for e,q in zip(exchanges,paths):
             force=e.area*(q['p'][:,0]-q['p'][:,1]);power=force*(v@knots/1000.)
-            rows.append(dict(exponent=e.exponent,pressure_Pa=[float(q['p'].min()),float(q['p'].max())],
+            rows.append(dict(exponent=e.exponent,resistance_model='laminar_SE_bed_plus_residual' if e.bed_law is not None else 'series_proxy',
+                pressure_Pa=[float(q['p'].min()),float(q['p'].max())],
                 predicted_shaft_positive_J=float(e.dt*np.maximum(power[1:],0.).sum()),
                 predicted_shaft_peak_N=float(abs(force).max()),stages=[metrics(e,q,row,plan) for row in stages]))
         dose=min(q['supply_face_volume_mL'] for z in rows for q in z['stages'])
@@ -447,6 +476,7 @@ if __name__=='__main__':
     p.add_argument('--pressure-margin-kPa',type=float,default=25.);p.add_argument('--rms-design',type=float,default=.045)
     p.add_argument('--transition-limit-gps',type=float)
     p.add_argument('--trajectory-anchor',type=Path);p.add_argument('--anchor-sha256')
+    p.add_argument('--laminar-head',action='store_true')
     a=p.parse_args();plan,data,old,tau,review=inputs()
     original_clock=valve_clock_record(data,plan['step_s'])
     if not np.array_equal(actual_openings(data),actual_openings(old)):
@@ -459,8 +489,15 @@ if __name__=='__main__':
         print(result,flush=True);raise SystemExit(0)
     if a.wall=='instantaneous':data,tau=old,0.
     basis=basis_for_strokes(plan,data,a.wide,a.synchronous)
+    bed=None;head_evidence=None
+    if a.laminar_head:
+        from HeatDriveECC_SELaminarHead import laminar_head
+        if a.wall!='rate_limited' or not a.synchronous:
+            raise ValueError('Mixed head law requires its native rate-limited observations and a declared new valve clock')
+        e=verified(AUDIT/'round_storage_closeout'/'continuous_C1_execution.json',EXEC_SHA)
+        bed,head_evidence=laminar_head(e,plan,data['time'],pair(data,'mdot','kg/s')[:,1])
     ex=[Exchange(plan,data,tau,n,synchronous=a.synchronous,conductance_factor=a.conductance_factor,
-                 preload_Pa=1000.*a.preload_kPa) for n in EXPS]
+                 preload_Pa=1000.*a.preload_kPa,bed_head=bed) for n in EXPS]
     paths=[e.run(e.x.copy()) for e in ex]
     v,s,equality,accel,stages=basis
     for e,path in zip(ex,paths):
@@ -490,7 +527,7 @@ if __name__=='__main__':
                       counterfactual_common_preload_Pa=1000.*a.preload_kPa,
                       conductance_factor=a.conductance_factor,reference_execution_sha256=EXEC_SHA,
                       program_sha256=sha256(Path(__file__)),cold_initial_only=True,qualified_as_native=False,
-                      reused_motion_only_anchor_sha256=a.anchor_sha256,
+                      reused_motion_only_anchor_sha256=a.anchor_sha256,laminar_head_witness=head_evidence,
                       stages=[dict(stage=z['stage'],times_in_stage_s=z['knot_times_in_stage_s'].tolist()) for z in stages])
         if a.out:write(a.out,result)
         print({k:result[k] for k in ('common_travel_mm','last_feasible_forecasts','screening_accel_cap_m_s2')},flush=True)
