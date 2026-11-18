@@ -1,0 +1,303 @@
+"""Qualify acceleration, then test an actual same-family outlet-lift sign bracket."""
+import argparse
+from dataclasses import asdict
+import hashlib
+import json
+from pathlib import Path
+import time
+import traceback
+
+import numpy as np
+
+from Audit_HeatDriveECC_SegmentedEvidence import sha256
+from HeatDriveECC_CaloricCheckpoint import execution_provenance, read_checkpoint, write_checkpoint
+from HeatDriveECC_CaloricCycleObservation import CycleObserver, metric_integrals, phase_difference
+from HeatDriveECC_CaloricPeriodicity import observed_cycle, observed_drift
+from HeatDriveECC_ProgrammedReservoir import CompiledCaloric, ReservoirProgram
+from Run_HeatDriveECC_CaloricBoundaryPoint import thermal_pair_pass
+from Run_HeatDriveECC_CaloricCycle import simulate
+from Run_HeatDriveECC_CurrentCaloric import reconstruct
+from Run_HeatDriveECC_MechanicalMatrix import read, write
+from Run_HeatDriveECC_ProgrammedCycle import cold_endpoint, programmed_cycle
+
+
+ROOT = Path(__file__).resolve().parents[1]
+C101 = ROOT/'outputs_storage_audit/caloric_ambient_boundary_20261117'
+FREEZE = C101/'C101_thermal_reference_freeze.json'
+FREEZE_SHA = 'A18082E2D4077570E8068A63954692038ED0DC5420EB47742A9191F9EBEF968F'
+PLAN = ROOT/'outputs_storage_audit/programmed_reservoir_20261118/numerical_and_boundary_plan.json'
+EXTRA_SOURCES = (Path(__file__).name, 'HeatDriveECC_CaloricKernel.cpp', 'Build_HeatDriveECC_CaloricKernel.ps1',
+    'HeatDriveECC_ProgrammedReservoir.py', 'HeatDriveECC_CaloricCycleObservation.py', 'Run_HeatDriveECC_ProgrammedCycle.py',
+    'HeatDriveECC_CaloricPeriodicity.py', 'Run_HeatDriveECC_CaloricBoundaryPoint.py',
+    'Review_HeatDriveECC_CurrentCaloric.py', 'Run_HeatDriveECC_MechanicalMatrix.py')
+
+
+def verified(path, digest):
+    if sha256(path) != digest: raise ValueError('Evidence hash changed: '+str(path))
+    return read(path)
+
+
+def load_source():
+    f = verified(FREEZE, FREEZE_SHA)
+    if f['completed_cycles'] != 101 or f['full_goal_completed'] or f['Table4_reproduction_claim']:
+        raise ValueError('Require the frozen bounded C101 reference only')
+    model = reconstruct(verified(C101/f['contract_relative_path'], f['contract_sha256']))
+    source = C101/f['checkpoint_backup_relative_path']
+    state, _ = read_checkpoint(source, model, f['contract_sha256'], f['checkpoint_sha256'])
+    old = verified(C101/f['execution_archive_relative_path'], f['execution_sha256'])
+    if state['time_s'] != 1010. or not old['thermal_periodic_ten_cycle_subset']:
+        raise ValueError('C101 source does not have the registered clock/window')
+    for key in ('accepted_steps', 'RHS_evaluations'):
+        if state[key] != old['result'][key]: raise ValueError('The source count history changed')
+    raw = Path(f['raw_runtime_path'])
+    if sha256(raw) != f['raw_sha256']: raise ValueError('Frozen bounded C101 observation changed')
+    with np.load(raw, allow_pickle=False) as data:
+        grid = observed_cycle(model, data['time_s'], data['diagnostic_coordinates_NOT_OP'], 1010.)
+    np.testing.assert_array_equal(grid[-1], state['state'])
+    return f, model, state, old, grid
+
+
+def verify_rhs(model, kernel, grid, rise, limits):
+    groups = model.slices
+    phase = slice(groups['phase_a'].start, groups['phase_r'].stop)
+    en = np.r_[np.arange(phase.start), np.arange(phase.stop, groups['buffer_mass_change'].start),
+        np.arange(groups['buffer_mass_change'].stop, model.size)]
+    maxima = dict(energy_W=0., phase_per_s=0., mass_kg_s=0., programmed_cold_pair_W=0.)
+    for i, y in enumerate(grid):
+        for stage in (1, 2, 3, 4):
+            clock = rise.start_s+i/20.
+            plain = model.evaluate(y, stage)[0]
+            wanted = rise.evaluate_reference(model, y, stage, clock)[0]
+            actual = kernel.evaluate(y, stage, rise.rate(clock))
+            diff = abs(wanted-actual)
+            maxima['energy_W'] = max(maxima['energy_W'], float(diff[en].max()))
+            maxima['phase_per_s'] = max(maxima['phase_per_s'], float(diff[phase].max()))
+            maxima['mass_kg_s'] = max(maxima['mass_kg_s'], float(diff[groups['buffer_mass_change']].max()))
+            delta = wanted-plain
+            indices = [groups['bus_E'].start+2, groups['cold_reservoir_heat'].start]
+            maxima['programmed_cold_pair_W'] = max(maxima['programmed_cold_pair_W'], float(abs(delta[indices]-rise.rate(clock)).max()))
+            delta[indices] = 0.
+            if delta.any(): raise ValueError('Temperature program changed a non-cold-boundary derivative')
+    if any(not np.isfinite(value) or value > limits[key] for key, value in maxima.items()):
+        raise ValueError('Compiled or programmed equation parity failed: '+str(maxima))
+    return maxima
+
+
+def saved_profile(root, name, data):
+    path = root/name
+    if path.exists(): raise FileExistsError('Never replace bounded evidence')
+    np.savez_compressed(path, **data)
+    return dict(path=str(path), bytes=path.stat().st_size, sha256=sha256(path))
+
+
+def qualify(output, model, kernel, state, grid, cp, rise, plan):
+    output.mkdir()
+    comparison_budgets = plan['qualification']
+    rhs = verify_rhs(model, kernel, grid, rise, comparison_budgets['same_state_RHS_max'])
+    observer = CycleObserver(model, state['time_s']); reference_boundary = []
+    def sink(cycle, stage, left, right, dense):
+        observer.observe(stage, left, right, dense)
+    start = time.perf_counter()
+    reference, run = simulate(model, 102, .005, 1e-8, step_sink=sink, resume=state,
+        cycle_sink=lambda row: reference_boundary.append(row) or False, rolling_samples=True)
+    reference_trace = observer.finish(10.)
+    reference_metric = metric_integrals(model, reference_trace, cp, 5)
+    reference_wall = time.perf_counter()-start
+    raw_ref = saved_profile(output, 'frozen_reference_C102_NOT_OP.npz', reference)
+    constant = ReservoirProgram(rise.start_s, rise.stop_s, rise.initial_K, rise.initial_K, rise.C_J_K)
+    terminal, native, trace, observation = programmed_cycle(model, kernel, constant, state, cp)
+    raw_native = saved_profile(output, 'compiled_constant_C102_NOT_OP.npz', native)
+    grid_ref = observed_cycle(model, reference['time_s'], reference['diagnostic_coordinates_NOT_OP'], 1020.)
+    grid_new = observed_cycle(model, native['time_s'], native['diagnostic_coordinates_NOT_OP'], 1020.)
+    np.testing.assert_array_equal(grid_ref[0], grid_new[0])
+    sampled = observed_drift(model, grid_ref, grid_new); sampled.pop('sampled_thermal_periodic_subset_pass')
+    full_phase = phase_difference(reference_trace, trace)
+    metric_diff = (np.asarray(observation['integrated_metrics_Gauss5'])-reference_metric)/10.
+    np.testing.assert_array_equal(terminal['state'][model.slices['bus_E']][2], state['state'][model.slices['bus_E']][2])
+    within = (sampled['same_phase_temperature_max_K'] <= comparison_budgets['sampled_temperature_K']
+        and sampled['same_phase_mass_coordinate_max_kg'] <= 1e-15
+        and full_phase['max_phase_difference'] <= comparison_budgets['full_paired_phase_fraction']
+        and abs(metric_diff).max() <= comparison_budgets['each_averaged_metric_absolute'])
+    # Keep the independent Python source law check distinct from finite arithmetic in the compiled evaluator.
+    for stage, clock in enumerate((1011., 1014., 1016., 1019.), 1):
+        np.testing.assert_array_equal(constant.evaluate_reference(model, grid_ref[20], stage, clock)[0], model.evaluate(grid_ref[20], stage)[0])
+    report = dict(scope='Actual same C101 source, same 1010-1020 s constant programme, not sequential C103',
+        same_C101_initial_physical_and_low_parts=True, constant_reference_RHS_bitwise_equal=True,
+        compiled_trajectory_bitwise_equality_required_or_claimed=False, dynamic_reference_difference_is_only_cold_bus_and_source_ledger=True,
+        same_state_RHS_max=rhs, compared_rhs_points=len(grid)*4,
+        reference_wall_seconds=reference_wall, compiled_wall_seconds=observation['wall_seconds'],
+        complete_cycle_wall_speed_ratio=reference_wall/observation['wall_seconds'],
+        reference_local_accepted_steps=run['accepted_steps']-state['accepted_steps'],
+        compiled_local_accepted_steps=observation['local_accepted_steps'],
+        comparison=dict(sampled=sampled, full_phase=full_phase, mean_metric_differences=metric_diff.tolist()),
+        compiled=observation, reference_raw=raw_ref, compiled_raw=raw_native, passed=bool(within))
+    write(output/'constant_C102_qualification.json', report)
+    if not within: raise ValueError('Actual full C102 numerical parity failed; do not execute the programmed branch')
+    if report['complete_cycle_wall_speed_ratio'] < comparison_budgets['minimum_useful_wall_speed_ratio']:
+        raise ValueError('Full-cycle efficiency did not qualify; do not start the more expensive branches')
+    # Both calibration arms are comparisons from C101, not new recovery sources.
+    return report
+
+
+def aggregate(model, program, rows, endpoints):
+    start, stop = rows[0]['actual_start_time_s'], rows[-1]['time_s']
+    duration = stop-start
+    q = np.sum([row['integrated_metrics_Gauss5'] for row in rows], axis=0)
+    q3 = np.sum([row['integrated_metrics_Gauss3'] for row in rows], axis=0)
+    cp_window = q[2]/duration; mass_g = 1000.*model.c['solid_mass_kg']['SE']
+    cold = cold_endpoint(model, program, endpoints[start], endpoints[stop], start, stop, q[3])
+    per_cycle = [(row['integrated_metrics_Gauss5'][0]-row['integrated_metrics_Gauss5'][1])/10. for row in rows]
+    return dict(actual_window_s=[start, stop], cycles=[rows[0]['cycle'], rows[-1]['cycle']],
+        mass_basis_SE_g=mass_g, Eq9_outlet_lift_K=float((q[0]-q[1])/duration), Eq9_per_cycle_range_K=[min(per_cycle), max(per_cycle)],
+        Eq10_nominal_cp_W=float(cp_window), Eq10_SCP_W_g=float(cp_window/mass_g),
+        caloric_advective_W=float(q[3]/duration), cold_source_boundary_W=cold['external_cold_program_heat_J']/duration,
+        source_net_heat_W=cold['SHEX_net_heat_J']/duration, Gauss3_minus_5_mean=((q3-q)/duration).tolist(),
+        CHEX_endpoint_heat=cold, all_required_engineering_mechanisms_evaluated=False, strict_Table4_eligible=False)
+
+
+def branch(output, model, kernel, parent, parent_identity, program, cp, maximum, plan_sha, provenance, dll_hash):
+    output.mkdir()
+    record = dict(schema='heatdrive_ecc_explicit_temperature_program_v1', **provenance,
+        plan_sha256=plan_sha, compiled_dll_sha256=dll_hash, parent=parent_identity, cold_program=asdict(program),
+        fixed_hold_max_cycles=maximum, checkpoint_policy='Only one latest verified complete cycle of this particular programme, not a production OP',
+        explicit_time_input_no_state_or_ledger_reset=True, transient_ramp_excluded_from_periodicity_and_metrics=True,
+        production_recovery_allowed=False, all_engineering_mechanism_gates_evaluated=False, strict_Table4_eligible=False)
+    program_path = output/'program_contract.json'; write(program_path, record); contract_sha = sha256(program_path)
+    end = float(parent['time_s']); latest = None; periodic, streak = False, 0
+    state = parent; previous = None; rows, endpoint_states = [], {end: parent['state']}
+    rolling, stage_records = [], [(end, 4, parent['state'])]
+    start_wall = time.perf_counter()
+    try:
+        with (output/'cycles.jsonl').open('x', encoding='utf-8') as journal:
+            for i in range(maximum+1):
+                state, profile, trace, row = programmed_cycle(model, kernel, program, state, cp)
+                at_hold = i > 0
+                if at_hold:
+                    grid = profile['diagnostic_coordinates_NOT_OP']
+                    drift = observed_drift(model, previous[0], grid) if previous else None
+                    dense = phase_difference(previous[1], trace) if previous else None
+                    passed = thermal_pair_pass(drift, dense)
+                    streak = streak+1 if passed else 0
+                    previous = (grid, trace)
+                    row.update(sampled_drift=drift, phase_interpolant_comparison=dense,
+                        thermal_periodic_pair_pass=passed, consecutive_passing_thermal_pairs=streak)
+                else:
+                    row.update(eligible_for_held_periodicity=False, expected_cold_bus_energy_change_J=
+                        program.C_J_K*(program.target_K-program.initial_K), cold_control_volume=cold_endpoint(model, program,
+                            parent['state'], state['state'], program.start_s, program.stop_s, row['integrated_metrics_Gauss5'][3]))
+                row['fixed_hold_cycle'] = i if at_hold else None
+                endpoint_states[state['time_s']] = state['state']
+                # The cold anchor remains the initial C101-family cold state, not a new anchor at target Tc.
+                latest = write_checkpoint(output/'latest_cycle_checkpoint.npz', model, contract_sha, state,
+                    dict(role='verified_programmed_thermal_reference_only', source_plan_sha256=plan_sha,
+                        programme_contract_sha256=contract_sha, stage='fixed_hold' if at_hold else 'ramp_complete'),
+                    latest['sha256'] if latest else None)
+                row['latest_checkpoint'] = latest
+                journal.write(json.dumps(row, allow_nan=False)+'\n'); journal.flush(); rows.append(row)
+                stage_rows = [(float(t), int(j), y) for t, j, y in zip(profile['time_s'], profile['completed_stage'], profile['diagnostic_coordinates_NOT_OP'])
+                    if t-state['time_s'] in (-6.5, -5., -1.5, 0.)]
+                if len(stage_rows) != 4: raise ValueError('Expected four actual stage endpoints')
+                stage_records.extend(stage_rows)
+                rolling = (rolling+[profile])[-2:]
+                if streak >= 10:
+                    periodic = True; break
+        tail = {float(t): (float(t), int(j), y) for t, j, y in stage_records}
+        for p in rolling:
+            tail.update({float(t): (float(t), int(j), y) for t, j, y in zip(p['time_s'], p['completed_stage'], p['diagnostic_coordinates_NOT_OP'])})
+        saved = [tail[key] for key in sorted(tail)]
+        raw = saved_profile(output, 'stage_ends_and_final_two_cycles_NOT_OP.npz',
+            dict(time_s=np.asarray([x[0] for x in saved]), completed_stage=np.asarray([x[1] for x in saved]),
+                diagnostic_coordinates_NOT_OP=np.asarray([x[2] for x in saved])))
+        checked, _ = read_checkpoint(Path(latest['path']), model, contract_sha, latest['sha256'])
+        for name in ('state', 'summation_remainder'): np.testing.assert_array_equal(state[name], checked[name])
+        window = aggregate(model, program, rows[-10:], endpoint_states) if periodic else None
+        out = dict(collection_complete=True, cold_program=asdict(program), thermal_periodic_ten_cycle_subset=periodic,
+            scope='Same-model conditional thermal programme; not a native engineering outer solve',
+            program_contract_sha256=contract_sha, hold_cycles=len(rows)-1, terminal_cycle=state['completed_cycles'],
+            terminal_time_s=state['time_s'], ramp=rows[0], last_cycle=rows[-1], metric_window=window,
+            latest_checkpoint=latest, checkpoint_actual_roundtrip=True, raw=raw,
+            advanced_source_state_allowed_in_this_same_family_only=periodic,
+            full_engineering_qualification=False, Table4_reproduction_claim=False, wall_seconds=time.perf_counter()-start_wall)
+        write(output/'branch_execution.json', out)
+        if not periodic:
+            write(output/'REJECTED_NOT_PERIODIC_DO_NOT_PROPAGATE.json', dict(why='Fixed hold exceeded the registered bound before ten thermal pairs; no next trial seeded', last_verified_checkpoint=latest))
+        return out, state
+    except Exception:
+        write(output/'FAILED_PROGRAM_DO_NOT_PROPAGATE.json', dict(traceback=traceback.format_exc(),
+            last_budget_verified_checkpoint=latest, never_automatically_resume_or_interpolate=True))
+        raise
+
+
+def interior_trial(ta, old_rows, tb, newer):
+    if (not newer['thermal_periodic_ten_cycle_subset'] or len(old_rows) != 10
+            or not all(row['thermal_periodic_pair_pass'] for row in old_rows)):
+        return None
+    old = [(row['integrated_metrics_Gauss5'][0]-row['integrated_metrics_Gauss5'][1])/10. for row in old_rows]
+    new_metric = newer['metric_window']; new = new_metric['Eq9_per_cycle_range_K']; fa = float(np.mean(old)); fb = new_metric['Eq9_outlet_lift_K']
+    if not (ta < tb and min(old) > 0. and max(new) < 0.): return None
+    target = ta+(tb-ta)*fa/(fa-fb)
+    if not ta < target < tb: raise ValueError('A new trial cannot extrapolate outside verified opposite signs')
+    return dict(positive_Tc_K=ta, positive_lift_range_K=[min(old), max(old)], negative_Tc_K=tb, negative_lift_range_K=new,
+        interpolated_next_trial_K=target, from_actual_ten_C101_and_new_fixed_hold_means=True, exact_root_claim=False)
+
+
+def run(output, build, build_sha, plan_sha):
+    if output.exists(): raise FileExistsError('Never overwrite/restart an existing programme epoch')
+    plan = verified(PLAN, plan_sha)
+    if plan['schema'] != 'heatdrive_ecc_programmed_boundary_plan_v1' or plan['source_C101_freeze_sha256'] != FREEZE_SHA:
+        raise ValueError('Unregistered reservoir study plan')
+    f, model, state, old, grid = load_source()
+    provenance = execution_provenance(EXTRA_SOURCES)
+    manifest = verified(build, build_sha); dll = Path(manifest['dll'])
+    if (manifest['schema'] != 'heatdrive_ecc_caloric_msvc_build_v1'
+            or manifest['source_sha256'] != provenance['source_sha256']['HeatDriveECC_CaloricKernel.cpp']
+            or sha256(dll) != manifest['dll_sha256'] or '/fp:precise' not in manifest['flags']):
+        raise ValueError('Compiled source/build bytes not sealed')
+    kernel = CompiledCaloric(model, dll); cp = old['metric_cp_J_kgK']; tc = model.c['cold_reservoir_K']
+    rise = ReservoirProgram(state['time_s'], state['time_s']+10., tc, plan['first_trial_Tc_K'], float(model.bus_capacity[2]))
+    output.mkdir(parents=True)
+    meta = dict(schema='heatdrive_ecc_thermal_outlet_lift_bracket_v1', **provenance, plan_sha256=plan_sha,
+        source_C101_freeze_sha256=FREEZE_SHA, source_C101_checkpoint_sha256=f['checkpoint_sha256'],
+        compiled_build=manifest, compiled_build_sha256=build_sha, all_engineering_mechanism_gates_evaluated=False,
+        hold_window_separate_from_ramp=True, no_C200_import=True, strictly_qualified_outer_solve=False,
+        zero_load_endpoint_solved=False, production_recovery_allowed=False, Table4_reproduction_claim=False)
+    write(output/'preflight.json', meta)
+    start = time.perf_counter()
+    try:
+        proof = qualify(output/'qualification', model, kernel, state, grid, cp, rise, plan)
+        identity = dict(C101_checkpoint_sha256=f['checkpoint_sha256'], C101_contract_sha256=f['contract_sha256'])
+        first, terminal = branch(output/'first_trial', model, kernel, state, identity, rise, cp,
+            plan['max_first_fixed_hold_cycles'], plan_sha, provenance, manifest['dll_sha256'])
+        bracket = interior_trial(tc, old['cycle_reviews'][-10:], rise.target_K, first)
+        result, small_ok = None, False
+        if bracket is not None:
+            trial = ReservoirProgram(terminal['time_s'], terminal['time_s']+10., rise.target_K,
+                bracket['interpolated_next_trial_K'], rise.C_J_K)
+            identity = dict(program_contract_sha256=first['program_contract_sha256'], checkpoint_sha256=first['latest_checkpoint']['sha256'])
+            result, _ = branch(output/'interior_trial', model, kernel, terminal, identity, trial, cp,
+                plan['max_interior_fixed_hold_cycles'], plan_sha, provenance, manifest['dll_sha256'])
+            if result['thermal_periodic_ten_cycle_subset']:
+                small_ok = max(map(abs, result['metric_window']['Eq9_per_cycle_range_K'])) <= plan['conditional_near_zero_band_K']
+        if sha256(C101/f['checkpoint_backup_relative_path']) != f['checkpoint_sha256']:
+            raise ValueError('The frozen C101 parent bytes changed')
+        meta.update(collection_complete=True, qualification=proof, first_trial=first, actual_thermal_sign_bracket=bracket,
+            interior_trial=result, conditional_near_zero_band_K=plan['conditional_near_zero_band_K'],
+            measured_all_ten_lifts_inside_conditional_near_zero_band=small_ok, strict_zero_lift_endpoint_solved=False,
+            wall_seconds=time.perf_counter()-start)
+        path = output/'programmed_bracket_execution.json'; write(path, meta)
+        print(json.dumps(dict(output=str(output), execution_sha256=sha256(path), wall_seconds=meta['wall_seconds'],
+            same_model_constant_C102_speed_ratio=proof['complete_cycle_wall_speed_ratio'], first_Tc_K=rise.target_K,
+            first_window=first['metric_window'], first_hold_cycles=first['hold_cycles'], actual_thermal_sign_bracket=bracket,
+            interior_window=result['metric_window'] if result else None, interior_hold_cycles=result['hold_cycles'] if result else None,
+            measured_conditional_near_zero=small_ok, strict_Table4=False), allow_nan=False))
+    except Exception:
+        write(output/'FAILED_PROGRAMME_DO_NOT_PROPAGATE.json', dict(traceback=traceback.format_exc(),
+            wall_seconds=time.perf_counter()-start, no_automatic_restart=True))
+        raise
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--output', required=True, type=Path); p.add_argument('--build', required=True, type=Path)
+    p.add_argument('--build-sha256', required=True); p.add_argument('--plan-sha256', required=True)
+    a = p.parse_args(); run(a.output.resolve(), a.build.resolve(), a.build_sha256, a.plan_sha256)
