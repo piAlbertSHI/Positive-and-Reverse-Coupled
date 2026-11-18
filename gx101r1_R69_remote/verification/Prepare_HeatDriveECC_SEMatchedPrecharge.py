@@ -78,6 +78,7 @@ def build(candidate_file,digest,output):
     if len({domains[spec] for spec in buffer})!=1:
         raise ValueError('Unclear SE properties before cutover')
     domain=domains[buffer[0]];shell=[];pipe=[]
+    targets={(row['block_path'],row['state_name']):row for row in case['retained_public_targets']}
     for old in case['retained_public_targets']:
         path=old['block_path'];n=old['state_name']
         if domains.get(path)!=domain or n!='u_I':
@@ -87,11 +88,16 @@ def build(candidate_file,digest,output):
             raise ValueError('Unexpected incoming EOS coordinate signature')
         k=lambda leaf,unit:stock_series(raw,path,leaf,unit,t)[0]
         T=k('T_I','K');p0=k('p_I','Pa');pnew=p0+p_shift;u0=k('u_I','J/kg')
-        lookup=table['u']([[T,p0],[T,pnew]])
+        nominal=targets[path,'T_I']
+        if nominal['unit']!='K':
+            raise ValueError('Require original nominal cold temperature in Kelvin')
+        # Do not apply the previous solver's first-frame temperature error twice.
+        lookup=table['u']([[T,p0],[nominal['value'],pnew]])
         if abs(u0-lookup[0])>1e-6:
             raise ValueError('Previously recorded native u does not agree with the frozen EOS')
         target_row=dict(old);target_row['value']=float(lookup[1]/1000.)
-        pipe.append(dict(block_path=path,original=old,new_energy_target=target_row,initial_temperature_held_K=float(T),
+        pipe.append(dict(block_path=path,original=old,new_energy_target=target_row,
+            initial_temperature_held_K=float(nominal['value']),old_temperature_observed_K=float(T),
             initial_pressure_proposal_Pa=float(pnew),old_pressure_observed_Pa=float(p0),
             old_u_agreement_J_kg=float(abs(u0-lookup[0])),
             thermodynamic_shift_delta_u_J_kg=float(lookup[1]-lookup[0]),
@@ -109,7 +115,7 @@ def build(candidate_file,digest,output):
         public_initialization_only=True,private_Operating_Point_loaded=False,
         compiled_initialization_verified=False,native_valve_and_motion_installation_verified=False,
         native_C1_admission=False,periodic_or_performance_qualified=False,
-        note='EOS-consistent coordinates for a bounded new cold preflight; high-priority native equality and actual valves still need measurement.')
+        note='EOS target uses original declared T, not a previous solver offset; native first-frame and actual valve values still need measurement.')
     write(output,record)
     print(dict(cold_spec_sha256=sha256(output),pistons=[{k:r[k] for k in ('side','pressure_Pa','charge_volume_m3','extensive_energy_target_J')} for r in pistons],
                matched_SE_pipe_EOS_targets=len(pipe),retained_public_coordinates=len(shell),compiled_preflight_only=True))
