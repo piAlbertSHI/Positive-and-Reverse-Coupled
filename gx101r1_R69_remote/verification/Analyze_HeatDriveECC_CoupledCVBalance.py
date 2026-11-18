@@ -172,7 +172,7 @@ def storage(data):
     return rows
 
 
-def sources(data):
+def sources(data, *, expected_roles=None):
     nets=wire_nets(data['thermal'])
     reference_paths={b['block_path'] for b in data['thermal']['blocks'] if b['source_file']=='foundation.thermal.elements.reference'}
     reference_ports={v['key'] for v in data['thermal']['vertices'] if v['block_path'] in reference_paths}
@@ -193,15 +193,17 @@ def sources(data):
             elif '/SMA/Subsystem2/' in path or '/SE/Subsystem2/' in path:role='constitutive_to_thermal_solver_NOT_device_external_heat'
             else:role='external_controlled_load'
         rows.append(dict(path=path,kind=kind,sign=sign,rule=rule,role=role,power=sign*values))
-    if len(rows)!=49 or len({r['path'] for r in rows})!=49:raise ValueError('Source coverage differs')
-    expected=Counter({'external_fixed_temperature':3,'external_controlled_load':1,
-            'constitutive_to_thermal_solver_NOT_device_external_heat':42,'native_pressure_source_thermal_input':3})
-    if 'prescribed_SE_transport' in data['contract']:
+    expected=Counter(expected_roles) if expected_roles is not None else Counter({
+        'external_fixed_temperature':3,'external_controlled_load':1,
+        'constitutive_to_thermal_solver_NOT_device_external_heat':42,'native_pressure_source_thermal_input':3})
+    if expected_roles is None and 'prescribed_SE_transport' in data['contract']:
         declared={r['block_path'] for r in data['contract']['prescribed_SE_transport']['replacements']}
         actual={r['path'] for r in rows if r['role']=='native_flow_source_thermal_input'}
         if len(declared)!=2 or actual!=declared:
             raise ValueError('The two flow-source boundaries must match the explicit transport contract')
         expected['native_pressure_source_thermal_input']=1;expected['native_flow_source_thermal_input']=2
+    if len(rows)!=len({r['path'] for r in rows}) or len(rows)!=sum(expected.values()):
+        raise ValueError('Source coverage differs')
     if Counter(r['role'] for r in rows)!=expected:
         raise ValueError('Unclassified thermal source ownership')
     return rows
@@ -252,7 +254,7 @@ def balance_window(data,components,boundary,start,stop):
                 full_device_first_law_verified=False,constitutive_heat_is_not_external_system_heat=True)
 
 
-def engineering_pumps(data,start,stop):
+def engineering_pumps(data,start,stop, *, expected_count=3):
     time=data['time'];a,b=window_indices(time,start,stop);dt=np.diff(time)[a:b];rows=[]
     for source in data['boundary']['blocks']:
         if source['source_file'] not in ('foundation.thermal_liquid.sources.pressure_source','foundation.thermal_liquid.sources.flow_rate_source'):continue
@@ -269,7 +271,7 @@ def engineering_pumps(data,start,stop):
                          hydraulic_work_positive_J=float(np.dot(dt,np.maximum(work_rate[a+1:b+1],0))),
                          native_source_thermal_energy_J=float(np.dot(dt,native[a+1:b+1])),
                          electrical_efficiency_or_dissipation_heat_injection_assumed=False))
-    if len(rows)!=3:raise ValueError('Incomplete engineering pump boundary')
+    if len(rows)!=expected_count:raise ValueError('Incomplete engineering pump boundary')
     return rows
 
 
