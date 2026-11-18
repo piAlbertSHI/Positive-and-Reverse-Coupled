@@ -286,13 +286,19 @@ function taps=install_drive(model,piston,scratch)
     taps=cell(1,6);
     for k=1:6
         leaf=sprintf('SE_PhysicalValve%d_PS',k);tap=[prefix leaf];
+        witness=[prefix sprintf('SE_PhysicalValve%d_Unity',k)];
         [converter,port,actual_valve,consumers]=converter_source([prefix valves{k}],scratch);
         assert(strcmp(get_param(converter,'Unit'),'1') && isequal(actual_valve,consumers));
+        % Simscape prohibits directly joining two converter blocks.
+        add_block('fl_lib/Physical Signals/Functions/PS Gain',witness,'gain','1','gain_unit','1');
+        assert(strcmp(get_param(witness,'SourceFile'),'foundation.signal.functions.gain'));
+        add_line(model,port,named_port(witness,'I',scratch),'autorouting','on');
         add_block('nesl_utility/PS-Simulink Converter',tap,'Unit','1');
-        p=get_param(tap,'PortHandles');assert(isscalar(p.LConn));add_line(model,port,p.LConn,'autorouting','on');
+        p=get_param(tap,'PortHandles');assert(isscalar(p.LConn));
+        add_line(model,named_port(witness,'O',scratch),p.LConn,'autorouting','on');
         add_line(model,[leaf '/1'],sprintf('SE_PhysicalValveInterlock/%d',k+1));
         add_line(model,[leaf '/1'],sprintf('SE_ActualCommandWitness/%d',k+2));
-        taps{k}=struct('valve',valves{k},'physical_signal_from',converter,'observation_tap',tap);
+        taps{k}=struct('valve',valves{k},'physical_signal_from',converter,'unity_gain_block',witness,'observation_tap',tap);
     end
     add_block('nesl_utility/Simulink-PS Converter',[prefix 'SE_ActualVelocityPS'],'Unit','m/s','FilteringAndDerivatives','zero');
     add_line(model,'SE_PhysicalValveInterlock/1','SE_ActualVelocityPS/1');
