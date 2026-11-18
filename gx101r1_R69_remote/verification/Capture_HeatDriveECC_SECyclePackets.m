@@ -26,6 +26,8 @@ function [packets,boundary,errors]=Capture_HeatDriveECC_SECyclePackets(out,model
 end
 
 function traces=storage_traces(log,model,c,targets)
+    % jsondecode returns column vectors; the unchanged inventory audit expects rows.
+    c.type_names=c.type_names(:).';c.type_counts=c.type_counts(:).';
     raw=Extract_HeatDriveECC_NativeStorageTraces(log,model,false,c.endpoint_chamber_paths,c.endpoint_buffer_paths,c);
     leaves={'T','Q','T_I','p_I','rho_I','u_I','h_I','stored_mass','stored_energy','volume','mass','Q_H'};
     target_fields=unique({targets.state_name});

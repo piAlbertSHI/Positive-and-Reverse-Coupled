@@ -37,6 +37,7 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         tl=read_verified(reference.topologies.tl_path,reference.topologies.tl_sha256);
         thermal=read_verified(reference.topologies.thermal_path,reference.topologies.thermal_sha256);
         point=load_inputs(repo,spec,reference);
+        addpath(fileparts(run.model_path),'-begin');
         [~,model]=fileparts(run.model_path);assert(~bdIsLoaded(model));load_system(run.model_path);
         cleanup_model=onCleanup(@() close_system(model,0));
         assert(strcmpi(get_param(model,'FileName'),char(java.io.File(run.model_path).getCanonicalPath())) && ...
@@ -63,14 +64,17 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         timer=tic;out=sim(input);run.sim_wall_s=toc(timer);
         run.stop_event=out.SimulationMetadata.ExecutionInfo.StopEvent;
         run.physical_simulation_completed=strcmp(run.stop_event,'ReachedStopTime') && isempty(out.ErrorMessage);
+        run.snapshot_error='';
+        if ~restore && run.physical_simulation_completed
+            [run.candidate,run.snapshot_error]=save_candidate(out,folder,model,snapshot,run);
+        end
         [run.packets,run.boundary,run.capture_errors]=Capture_HeatDriveECC_SECyclePackets(out,model,spec,reference,tl,thermal,folder);
         assert(run.physical_simulation_completed,'Probe stopped early: %s',out.ErrorMessage);
+        assert(isempty(run.snapshot_error),'Incomplete candidate state evidence: %s',run.snapshot_error);
         assert(isempty(run.capture_errors) && numel(fieldnames(run.packets))==4,'Incomplete native probe capture.');
         if restore
             assert(isequaln(op.loggedStates,before),'Public view of incoming OP changed.');
             verify(src.operating_point_path,src.operating_point_sha256);
-        else
-            run.candidate=save_candidate(out,folder,model,snapshot,run);
         end
         verify(run.model_path,run.model_sha256);verify(protected,reference.protected_model_sha256);
         run.collection_complete=true;
@@ -144,25 +148,30 @@ function horizons=command_witness(model,frozen)
     assert(isequaln(orderfields(horizons),orderfields(frozen)),'A command started late, ended early, or changed identity.');
 end
 
-function record=save_candidate(out,folder,model,snapshot,run)
-    operating_point=out.get('quarantine_final'); %#ok<NASGU>
-    assert(isa(operating_point,'Simulink.op.ModelOperatingPoint') && operating_point.snapshotTime==snapshot);
-    o=Extract_HeatDriveECC_ObservedStates(operating_point.loggedStates,10,1);
-    keys={'ECC_Constitutive21_StateDelay','ECC_Constitutive21_SE_TempDelay','ECC_Constitutive21_SMA_TempDelay','SMAPressurePI_Integrator'};
-    expected=[210 21 21 1];memory=struct();
-    for k=1:numel(keys)
-        name=keys{k};row=o.states(cellfun(@(x)strcmp(x.block_path,[model '/' name]),o.states));
-        assert(isscalar(row) && row{1}.channel_count==expected(k),'OP is missing named memory %s',name);
-        data=row{1}.values(end,:);
-        memory.(name)=struct('width',numel(data),'min',min(data),'max',max(data));
+function [record,err]=save_candidate(out,folder,model,snapshot,run)
+    record=struct();err='';
+    try
+        operating_point=out.get('quarantine_final'); %#ok<NASGU>
+        assert(isa(operating_point,'Simulink.op.ModelOperatingPoint') && operating_point.snapshotTime==snapshot);
+        metadata=struct('global_time_s',snapshot,'model_sha256',run.model_sha256, ...
+            'registration_sha256',run.registration_sha256,'process_pid',run.process_pid,'production_recovery_allowed',false); %#ok<NASGU>
+        file=fullfile(folder,'QUARANTINE_native_prefix_operating_point.mat');
+        assert(~isfile(file));save(file,'operating_point','metadata','-v7.3');
+        record=struct('path',file,'sha256',file_hash(file),'snapshot_s',snapshot,'production_recovery_allowed',false);
+        o=Extract_HeatDriveECC_ObservedStates(operating_point.loggedStates,10,1);
+        keys={'ECC_Constitutive21_StateDelay','ECC_Constitutive21_SE_TempDelay','ECC_Constitutive21_SMA_TempDelay','SMAPressurePI_Integrator'};
+        expected=[210 21 21 1];memory=struct();
+        for k=1:numel(keys)
+            name=keys{k};row=o.states(cellfun(@(x)strcmp(x.block_path,[model '/' name]),o.states));
+            assert(isscalar(row) && row{1}.channel_count==expected(k),'OP is missing named memory %s',name);
+            data=row{1}.values(end,:);
+            memory.(name)=struct('width',numel(data),'min',min(data),'max',max(data));
+        end
+        assert(o.logged_state_group_count==73 && abs(memory.SMAPressurePI_Integrator.max)>0);
+        record.public_state_group_count=o.logged_state_group_count;record.named_memory=memory;
+    catch problem
+        err=getReport(problem,'extended','hyperlinks','off');
     end
-    assert(o.logged_state_group_count==73 && abs(memory.SMAPressurePI_Integrator.max)>0);
-    metadata=struct('global_time_s',snapshot,'model_sha256',run.model_sha256, ...
-        'registration_sha256',run.registration_sha256,'process_pid',run.process_pid,'production_recovery_allowed',false); %#ok<NASGU>
-    file=fullfile(folder,'QUARANTINE_native_prefix_operating_point.mat');
-    assert(~isfile(file));save(file,'operating_point','metadata','-v7.3');
-    record=struct('path',file,'sha256',file_hash(file),'public_state_group_count',o.logged_state_group_count, ...
-        'named_memory',memory,'snapshot_s',snapshot,'production_recovery_allowed',false);
 end
 
 function [op,src]=admitted_prefix(path,digest,run,s,snapshot)
