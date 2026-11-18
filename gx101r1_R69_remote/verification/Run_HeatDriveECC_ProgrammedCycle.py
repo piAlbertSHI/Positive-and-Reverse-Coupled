@@ -12,6 +12,46 @@ from Review_HeatDriveECC_CurrentCaloric import independent_energy
 from Run_HeatDriveECC_CaloricBoundaryPoint import saved_budget
 
 
+class InterpolatedPhaseError(ValueError):
+    def __init__(self, evidence):
+        super().__init__('The sampled BS3 interpolant left the original phase interval')
+        self.evidence = evidence
+
+
+def observation_step(solver, sample, phase, shorten_on_violation):
+    candidate = sample is not None and sample-solver.t <= solver.max_step
+    if candidate:
+        # The proposed step is not yet published to any observer or checkpoint.
+        fields = ('t', 'y', 't_old', 'y_old', 'f', 'h_abs', 'h_previous', 'compensation', 'status')
+        before = {name: getattr(solver, name) for name in fields}
+    message = solver.step()
+    if solver.status == 'failed': raise RuntimeError(str(message))
+    dense = solver.dense_output()
+    if not candidate or not sample < solver.t: return dense, None
+    phase_values = dense(sample)[phase]
+    index = int(np.argmax(np.maximum(-phase_values, phase_values-1.)))
+    value = float(phase_values[index])
+    if -1e-10 <= value <= 1+1e-10: return dense, None
+    event = dict(sample_s=float(sample), attempted_left_s=before['t'], attempted_right_s=solver.t,
+        zero_based_combined_phase_index=index, interpolated_phase=value,
+        attempted_left_phase=float(before['y'][phase][index]), attempted_right_phase=float(solver.y[phase][index]),
+        attempted_stage_rates_per_s=solver.K[:, phase][:, index].tolist())
+    if not shorten_on_violation: raise InterpolatedPhaseError(event)
+    for name, prior in before.items(): setattr(solver, name, prior)
+    stage_end = solver.t_bound; solver.t_bound = sample
+    try:
+        message = solver.step()
+    finally:
+        solver.t_bound = stage_end
+    if solver.status == 'failed': raise RuntimeError(str(message))
+    if solver.status == 'finished' and solver.t < stage_end: solver.status = 'running'
+    if not before['t'] < solver.t <= sample:
+        raise ValueError('Shortened BS3 proposal did not advance to or toward its actual observation bound')
+    event.update(shortened_accepted_right_s=solver.t, actual_sample_state_landed=bool(solver.t == sample),
+        no_interpolated_state_published=True, retained_RHS_count_includes_abandoned_proposal=True)
+    return solver.dense_output(), event
+
+
 class AcceptedBudgets:
     def __init__(self, model, resume, program):
         self.s = s = model.slices
@@ -47,7 +87,7 @@ class AcceptedBudgets:
         self.max_program_error = max(self.max_program_error, error)
 
 
-def programmed_cycle(model, kernel, program, resume, cp):
+def programmed_cycle(model, kernel, program, resume, cp, *, shorten_on_violation=True):
     """One actual cycle with BS3 settings and remainders unchanged; no state projection."""
     validate_state(model, resume)
     c, s = model.c, model.slices
@@ -62,7 +102,7 @@ def programmed_cycle(model, kernel, program, resume, cp):
     kernel.evaluate(y, 4, program.rate(start)); budget.observe(start, y, kernel.audit)
     observer = CycleObserver(model, start); clocks = [start]; rows = [y.copy()]; stages = [4]
     accepted, evaluations = resume['accepted_steps'], resume['RHS_evaluations']
-    stage_continuity = []
+    stage_continuity = []; phase = slice(s['phase_a'].start, s['phase_r'].stop); shortened = []
     for stage, span in enumerate(c['stage_durations_s'], 1):
         end = start+span; source = y.copy(); source_low = remainder.copy()
         solver = CompensatedBS3(lambda t, value: kernel.evaluate(value, stage, program.rate(t)),
@@ -73,11 +113,16 @@ def programmed_cycle(model, kernel, program, resume, cp):
         samples = start+.05*np.arange(1, int(round(span/.05)))
         sample = 0
         while solver.status == 'running':
-            left = solver.t; message = solver.step()
-            if solver.status == 'failed': raise RuntimeError(str(message))
+            left = solver.t; requested_sample = samples[sample] if sample < len(samples) else None
+            try:
+                dense, event = observation_step(solver, requested_sample, phase, shorten_on_violation)
+            except InterpolatedPhaseError as error:
+                error.evidence.update(cycle=resume['completed_cycles']+1, stage=stage)
+                raise
+            if event is not None: shortened.append(dict(stage=stage, **event))
             # BS3 ends on its accepted candidate RHS (the cached diagnostic is for that same state).
             budget.observe(solver.t, solver.y, kernel.audit)
-            dense = solver.dense_output(); observer.observe(stage, left, solver.t, dense)
+            observer.observe(stage, left, solver.t, dense)
             accepted += 1
             while sample < len(samples) and samples[sample] <= solver.t:
                 value = solver.y.copy() if samples[sample] == solver.t else dense(samples[sample])
@@ -99,6 +144,7 @@ def programmed_cycle(model, kernel, program, resume, cp):
     result = dict(cycle=terminal['completed_cycles'], time_s=start, actual_start_time_s=float(resume['time_s']),
         local_accepted_steps=accepted-resume['accepted_steps'], local_RHS_calls=evaluations-resume['RHS_evaluations'],
         initial_physical_and_low_parts_preserved=inherited_bits, all_stage_state_and_low_parts_continuous=all(stage_continuity),
+        shortened_observation_step_count=len(shortened), first_shortened_observation_step=shortened[0] if shortened else None,
         cold_program=asdict(program), max_accepted_cold_program_error_J=budget.max_program_error,
         independent_saved_budget=saved_budget(model, grid, budget.cold_energy),
         original_numerical_residuals=budget.peak.copy(),

@@ -11,7 +11,7 @@ from Reference_HeatDriveECC_CompensatedBS3 import CompensatedBS3
 from Run_HeatDriveECC_ReservoirBracket import C101, interior_trial, mass_clock_comparison
 from Run_HeatDriveECC_CurrentCaloric import reconstruct
 from Run_HeatDriveECC_MechanicalMatrix import read
-from Run_HeatDriveECC_ProgrammedCycle import cold_endpoint
+from Run_HeatDriveECC_ProgrammedCycle import InterpolatedPhaseError, cold_endpoint, observation_step
 
 
 class ReservoirProgrammeTests(unittest.TestCase):
@@ -84,6 +84,28 @@ class ReservoirProgrammeTests(unittest.TestCase):
         self.assertAlmostEqual(peak['max_phase_difference'], .25, places=14)
         self.assertAlmostEqual(peak['peak']['relative_time_s'], .5, places=14)
         self.assertEqual(peak['compared_duration_s'], 1.)
+
+    def test_observation_proposal_at_phase_onset_lands_without_clipping(self):
+        start, sample, right = 1140.8499775170683, 1140.85, 1140.8500009477593
+        source = np.array([1., 17.]); remainder = np.array([0., 1e-15])
+        def rate(t, y): return np.array([-.0017 if t > 1140.8500008 else -0., .1])
+        def build():
+            return CompensatedBS3(rate, start, source, 1141., first_step=right-start,
+                compensation=remainder, rtol=1e-8, atol=1e-10, max_step=.005)
+        with self.assertRaises(InterpolatedPhaseError): observation_step(build(), sample, slice(0, 1), False)
+        solver = build()
+        _, event = observation_step(solver, sample, slice(0, 1), True)
+        self.assertEqual(solver.t, sample)
+        self.assertEqual(solver.t_bound, 1141.)
+        self.assertEqual(solver.status, 'running')
+        self.assertGreater(event['interpolated_phase'], 1.+1e-10)
+        self.assertTrue(event['actual_sample_state_landed'])
+        np.testing.assert_array_equal(solver.y_old, source)
+        expected = CompensatedBS3(rate, start, source, sample, first_step=sample-start,
+            compensation=remainder, rtol=1e-8, atol=1e-10, max_step=.005)
+        expected.step()
+        np.testing.assert_array_equal(solver.y, expected.y)
+        np.testing.assert_array_equal(solver.compensation, expected.compensation)
 
     def test_batched_metrics_match_scalar_integrands(self):
         model = self.model; y = model.initial_state(); observer = CycleObserver(model, 1010.)

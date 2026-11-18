@@ -19,7 +19,7 @@ from Run_HeatDriveECC_CaloricBoundaryPoint import saved_budget, thermal_pair_pas
 from Run_HeatDriveECC_CaloricCycle import simulate
 from Run_HeatDriveECC_CurrentCaloric import reconstruct
 from Run_HeatDriveECC_MechanicalMatrix import read, write
-from Run_HeatDriveECC_ProgrammedCycle import cold_endpoint, programmed_cycle
+from Run_HeatDriveECC_ProgrammedCycle import InterpolatedPhaseError, cold_endpoint, programmed_cycle
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +32,14 @@ ORIGINAL_C102_SHA = {
     'preflight.json': 'A0F78A824E5E8D19E3B0039427D62AB31FF9D840FAE9F593337976B9D6F12CCD',
     'qualification/constant_C102_qualification.json': 'F35D8E22B34B3B4B5EBD9309B925F68C11075DE3BF8920E5E191DF6F49114100',
     'FAILED_PROGRAMME_DO_NOT_PROPAGATE.json': '60457C3E8B5750B43969CCDBD6B70907359E771A9E8143C7BC4FFAAEF73428A0'}
+INTERRUPTED = ORIGINAL_C102.with_name('se21_programmed_reservoir_bracket_20261118_r2')
+INTERRUPTED_SHA = {
+    'preflight.json': 'C9F0FED7C5DB10602AB02F3756840CC63ACB4BE4EC8D6A08161C40B8C4B5727D',
+    'qualification/constant_C102_clock_scope_review.json': '9DA652BA43A49C0B235B6F0F32DBAB68019616E54247BF1D76CD813E53A053C1',
+    'first_trial/program_contract.json': 'AE590F515B4F08DA6AF6BEA7AF156076E414F0845B58012770D10A420A36CD7E',
+    'first_trial/cycles.jsonl': '9E3C6A022F90144ED11AA08A777123DE3A4B136C3AEAA813A65268E7D169A8DB',
+    'first_trial/FAILED_PROGRAM_DO_NOT_PROPAGATE.json': '69ADE13F0395836482B239A2368D922DE78906819073D2E6A6DC1E94629B3C78',
+    'FAILED_PROGRAMME_DO_NOT_PROPAGATE.json': 'E43F46D996B4B1712BE9FF9DFADBA832663AE4E137254EBC05A3FB55CF3EF400'}
 EXTRA_SOURCES = (Path(__file__).name, 'HeatDriveECC_CaloricKernel.cpp', 'Build_HeatDriveECC_CaloricKernel.ps1',
     'HeatDriveECC_ProgrammedReservoir.py', 'HeatDriveECC_CaloricCycleObservation.py', 'Run_HeatDriveECC_ProgrammedCycle.py',
     'HeatDriveECC_CaloricPeriodicity.py', 'Run_HeatDriveECC_CaloricBoundaryPoint.py',
@@ -182,10 +190,10 @@ def reuse_C102(output, model, state, plan, build_sha, plan_sha, provenance):
     # This only clears the diagnosed cross-observer clock comparison; no state from r1 is a seed.
     old = {key: verified(ORIGINAL_C102/key, digest) for key, digest in ORIGINAL_C102_SHA.items()}
     pre = old['preflight.json']; report = old['qualification/constant_C102_qualification.json'].copy()
-    runner = Path(__file__).name
+    unchanged_backend = set(provenance['source_sha256'])-{Path(__file__).name, 'Run_HeatDriveECC_ProgrammedCycle.py'}
     if (pre['source_C101_freeze_sha256'] != FREEZE_SHA or pre['compiled_build_sha256'] != build_sha
             or pre['plan_sha256'] != plan_sha or pre['runtime'] != provenance['runtime'] or report['passed']
-            or any(pre['source_sha256'][name] != sha for name, sha in provenance['source_sha256'].items() if name != runner)
+            or any(pre['source_sha256'][name] != provenance['source_sha256'][name] for name in unchanged_backend)
             or 'Actual full C102 numerical parity failed' not in old['FAILED_PROGRAMME_DO_NOT_PROPAGATE.json']['traceback']
             or (ORIGINAL_C102/'first_trial').exists()):
         raise ValueError('No exact calibration-only failure evidence for this build and frozen state')
@@ -217,6 +225,55 @@ def reuse_C102(output, model, state, plan, build_sha, plan_sha, provenance):
     return report
 
 
+def load_interrupted_hold(output, model, kernel, rise, plan_sha, build_sha, provenance, cp):
+    sources = {}
+    for name, digest in INTERRUPTED_SHA.items():
+        path = INTERRUPTED/name
+        if sha256(path) != digest: raise ValueError('Changed specific interrupted hold evidence')
+        sources[name] = ([json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+            if path.suffix == '.jsonl' else read(path))
+    pre, rows = sources['preflight.json'], sources['first_trial/cycles.jsonl']
+    contract, failure = sources['first_trial/program_contract.json'], sources['first_trial/FAILED_PROGRAM_DO_NOT_PROPAGATE.json']
+    unchanged_backend = set(provenance['source_sha256'])-{Path(__file__).name, 'Run_HeatDriveECC_ProgrammedCycle.py'}
+    checkpoint = failure['last_budget_verified_checkpoint']
+    if (pre['plan_sha256'] != plan_sha or pre['compiled_build_sha256'] != build_sha or pre['runtime'] != provenance['runtime']
+            or not sources['qualification/constant_C102_clock_scope_review.json']['passed']
+            or any(pre['source_sha256'][k] != provenance['source_sha256'][k] for k in unchanged_backend)
+            or 'model.unpack(value)' not in failure['traceback'] or 'Phase left its physical interval' not in failure['traceback']
+            or contract['cold_program'] != asdict(rise) or contract['plan_sha256'] != plan_sha
+            or checkpoint != rows[-1]['latest_checkpoint'] or checkpoint['completed_cycles'] != 114
+            or [row['cycle'] for row in rows] != list(range(102, 115)) or rows[-1]['fixed_hold_cycle'] != 12
+            or any(not row['independent_saved_budget']['saved_phase_bounds_pass'] for row in rows)
+            or Path(checkpoint['path']).resolve() != (INTERRUPTED/'first_trial/latest_cycle_checkpoint.npz').resolve()):
+        raise ValueError('Only the last complete C114 state of this specific observational interruption is eligible')
+    contract_sha = INTERRUPTED_SHA['first_trial/program_contract.json']
+    state, ancestor = read_checkpoint(Path(checkpoint['path']), model, contract_sha, checkpoint['sha256'])
+    if ancestor['origin']['stage'] != 'fixed_hold' or state['time_s'] != 1140.:
+        raise ValueError('Wrong predecessor programme or complete-cycle clock')
+    # Stop the deterministic replay at the original bad observation; do not propagate that partial attempt.
+    try:
+        programmed_cycle(model, kernel, rise, state, cp, shorten_on_violation=False)
+    except InterpolatedPhaseError as error:
+        event = error.evidence
+        if (event['cycle'] != 115 or event['stage'] != 1 or event['sample_s'] != 1140.85
+                or event['zero_based_combined_phase_index'] != 20 or event['interpolated_phase'] <= 1+1e-10
+                or event['attempted_left_phase'] != 1 or event['attempted_right_phase'] != 1):
+            raise ValueError('The specific interpolation-only failure was not reproduced') from error
+    else:
+        raise ValueError('Could not reproduce the specific interpolation-only failure')
+    disposition = dict(schema='heatdrive_ecc_C114_interpolant_recovery_v1',
+        original_evidence_root=str(INTERRUPTED), evidence_sha256=INTERRUPTED_SHA,
+        inherited_complete_checkpoint=checkpoint, reproduced_unpublished_event=event,
+        completed_fixed_hold_cycles=12, failed_C115_partial_state_used=False,
+        all_150_state_coordinates_and_all_remainders_unchanged_at_entry=True,
+        physical_parameters_or_original_budgets_changed=False,
+        recovery_rule='Only if a provisional interpolant violates the original phase domain at a requested clock, abandon that unpublished step and shorten the same BS3 proposal to the observation. Neither phase values nor thermo-physical state are clipped.',
+        held_periodic_streak_restarts_without_replaying_ramp_or_completed_C114=True)
+    write(output/'C114_recovery_clearance.json', disposition)
+    return state, dict(prior_fixed_hold_count=12, ramp=rows[0], predecessor=checkpoint,
+        recovery_clearance_sha256=sha256(output/'C114_recovery_clearance.json'))
+
+
 def aggregate(model, program, rows, endpoints):
     start, stop = rows[0]['actual_start_time_s'], rows[-1]['time_s']
     duration = stop-start
@@ -233,11 +290,12 @@ def aggregate(model, program, rows, endpoints):
         CHEX_endpoint_heat=cold, all_required_engineering_mechanisms_evaluated=False, strict_Table4_eligible=False)
 
 
-def branch(output, model, kernel, parent, parent_identity, program, cp, maximum, plan_sha, provenance, dll_hash):
+def branch(output, model, kernel, parent, parent_identity, program, cp, maximum, plan_sha, provenance, dll_hash, recovery=None):
     output.mkdir()
     record = dict(schema='heatdrive_ecc_explicit_temperature_program_v1', **provenance,
         plan_sha256=plan_sha, compiled_dll_sha256=dll_hash, parent=parent_identity, cold_program=asdict(program),
         fixed_hold_max_cycles=maximum, checkpoint_policy='Only one latest verified complete cycle of this particular programme, not a production OP',
+        conditional_conservative_observation_step_landing=True, recovery_from_already_held_complete_cycle=recovery,
         explicit_time_input_no_state_or_ledger_reset=True, transient_ramp_excluded_from_periodicity_and_metrics=True,
         production_recovery_allowed=False, all_engineering_mechanism_gates_evaluated=False, strict_Table4_eligible=False)
     program_path = output/'program_contract.json'; write(program_path, record); contract_sha = sha256(program_path)
@@ -247,7 +305,8 @@ def branch(output, model, kernel, parent, parent_identity, program, cp, maximum,
     start_wall = time.perf_counter()
     try:
         with (output/'cycles.jsonl').open('x', encoding='utf-8') as journal:
-            for i in range(maximum+1):
+            start_index = 0 if recovery is None else recovery['prior_fixed_hold_count']+1
+            for i in range(start_index, maximum+1):
                 state, profile, trace, row = programmed_cycle(model, kernel, program, state, cp)
                 at_hold = i > 0
                 if at_hold:
@@ -291,8 +350,11 @@ def branch(output, model, kernel, parent, parent_identity, program, cp, maximum,
         window = aggregate(model, program, rows[-10:], endpoint_states) if periodic else None
         out = dict(collection_complete=True, cold_program=asdict(program), thermal_periodic_ten_cycle_subset=periodic,
             scope='Same-model conditional thermal programme; not a native engineering outer solve',
-            program_contract_sha256=contract_sha, hold_cycles=len(rows)-1, terminal_cycle=state['completed_cycles'],
-            terminal_time_s=state['time_s'], ramp=rows[0], last_cycle=rows[-1], metric_window=window,
+            program_contract_sha256=contract_sha, hold_cycles=rows[-1]['fixed_hold_cycle'], terminal_cycle=state['completed_cycles'],
+            terminal_time_s=state['time_s'], ramp=rows[0] if recovery is None else recovery['ramp'],
+            new_cycles_this_process=len(rows), recovered_from=recovery,
+            discarded_provisional_observation_steps=sum(row['shortened_observation_step_count'] for row in rows),
+            last_cycle=rows[-1], metric_window=window,
             latest_checkpoint=latest, checkpoint_actual_roundtrip=True, raw=raw,
             advanced_source_state_allowed_in_this_same_family_only=periodic,
             full_engineering_qualification=False, Table4_reproduction_claim=False, wall_seconds=time.perf_counter()-start_wall)
@@ -319,8 +381,9 @@ def interior_trial(ta, old_rows, tb, newer):
         interpolated_next_trial_K=target, from_actual_ten_C101_and_new_fixed_hold_means=True, exact_root_claim=False)
 
 
-def run(output, build, build_sha, plan_sha, completed_C102=False):
+def run(output, build, build_sha, plan_sha, completed_C102=False, recover_C114=False):
     if output.exists(): raise FileExistsError('Never overwrite/restart an existing programme epoch')
+    if recover_C114 and not completed_C102: raise ValueError('Do not recompute qualification for a sealed C114 recovery')
     plan = verified(PLAN, plan_sha)
     if plan['schema'] != 'heatdrive_ecc_programmed_boundary_plan_v1' or plan['source_C101_freeze_sha256'] != FREEZE_SHA:
         raise ValueError('Unregistered reservoir study plan')
@@ -345,8 +408,12 @@ def run(output, build, build_sha, plan_sha, completed_C102=False):
         proof = (reuse_C102(output/'qualification', model, state, plan, build_sha, plan_sha, provenance) if completed_C102
                  else qualify(output/'qualification', model, kernel, state, grid, cp, rise, plan))
         identity = dict(C101_checkpoint_sha256=f['checkpoint_sha256'], C101_contract_sha256=f['contract_sha256'])
+        recovery = None
+        if recover_C114:
+            state, recovery = load_interrupted_hold(output, model, kernel, rise, plan_sha, build_sha, provenance, cp)
+            identity['C114_checkpoint_sha256'] = recovery['predecessor']['sha256']
         first, terminal = branch(output/'first_trial', model, kernel, state, identity, rise, cp,
-            plan['max_first_fixed_hold_cycles'], plan_sha, provenance, manifest['dll_sha256'])
+            plan['max_first_fixed_hold_cycles'], plan_sha, provenance, manifest['dll_sha256'], recovery)
         bracket = interior_trial(tc, old['cycle_reviews'][-10:], rise.target_K, first)
         result, small_ok = None, False
         if bracket is not None:
@@ -380,4 +447,5 @@ if __name__ == '__main__':
     p.add_argument('--output', required=True, type=Path); p.add_argument('--build', required=True, type=Path)
     p.add_argument('--build-sha256', required=True); p.add_argument('--plan-sha256', required=True)
     p.add_argument('--reuse-completed-C102', action='store_true', help='Use the sealed C102 observations after resolving the clock comparison')
-    a = p.parse_args(); run(a.output.resolve(), a.build.resolve(), a.build_sha256, a.plan_sha256, a.reuse_completed_C102)
+    p.add_argument('--recover-C114', action='store_true', help='Recover only the identified observation-only interrupted fixed hold')
+    a = p.parse_args(); run(a.output.resolve(), a.build.resolve(), a.build_sha256, a.plan_sha256, a.reuse_completed_C102, a.recover_C114)
