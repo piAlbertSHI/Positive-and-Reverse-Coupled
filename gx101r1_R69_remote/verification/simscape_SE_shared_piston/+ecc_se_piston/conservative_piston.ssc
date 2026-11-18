@@ -1,12 +1,12 @@
 component conservative_piston
 % Shared rigid SE piston with two extensive thermal-liquid inventories.
 nodes
-    A  = foundation.thermal_liquid.thermal_liquid;          % A:left
-    B  = foundation.thermal_liquid.thermal_liquid;          % B:right
-    HA = foundation.thermal.thermal;                       % HA:left
-    HB = foundation.thermal.thermal;                       % HB:right
-    C  = foundation.mechanical.translational.translational; % C:bottom
-    R  = foundation.mechanical.translational.translational; % R:top
+    A  = foundation.thermal_liquid.thermal_liquid;
+    B  = foundation.thermal_liquid.thermal_liquid;
+    HA = foundation.thermal.thermal;
+    HB = foundation.thermal.thermal;
+    C  = foundation.mechanical.translational.translational;
+    R  = foundation.mechanical.translational.translational;
 end
 
 parameters
@@ -39,6 +39,14 @@ variables (Access = protected)
     Phi_B  = {0,'W'};
     Q_A    = {0,'W'};
     Q_B    = {0,'W'};
+end
+
+annotations
+    [A,HA] : Side = left;
+    [B,HB] : Side = right;
+    C : Side = bottom;
+    R : Side = top;
+    [p_A,p_B,T_A,T_B] : ExternalAccess = observe;
 end
 
 branches
