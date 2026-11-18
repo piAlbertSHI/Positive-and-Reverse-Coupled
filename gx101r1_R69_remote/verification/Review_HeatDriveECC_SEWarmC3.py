@@ -1,0 +1,246 @@
+"""Assess one new native warm cycle without promoting a transient to steady state."""
+import argparse
+from math import fsum
+from pathlib import Path
+
+import numpy as np
+from scipy.io import loadmat
+
+from Audit_HeatDriveECC_SegmentedEvidence import sha256
+from HeatDriveECC_TraceColumns import load
+from Review_HeatDriveECC_SECompliantCycle import DRIVE, evaluate_cycle, scalar
+from Review_HeatDriveECC_SEPrechargedC2 import observed_drift, split_cycles
+from Review_HeatDriveECC_SEPrechargedRestoreProbe import (
+    DT, GROUPS, REPO, _candidate, _registration, check_execution, checked_slice, compare_packet, load_native_reference,
+)
+from Review_HeatDriveECC_SEWarmBridge import (
+    BRIDGE, EXEC_SCHEMA, REVIEW_SCHEMA, WARM, WARM_OP, all_bitwise, check_moving_gate, checked_source,
+    scalar as packet_scalar, warm_registration,
+)
+from Run_HeatDriveECC_MechanicalMatrix import write
+from Run_HeatDriveECC_ReservoirBracket import verified
+
+
+OVERLAP = (10400,20000)
+NEW = (20000,30000)
+EVENTS = (13500,15000,18500)
+COMMANDS = ('SE_compliant_requested_velocity', *(f'SE_PhaseSynchronousValve_{i}' for i in range(1,7)))
+OP_NAME = 'QUARANTINE_native_C3_operating_point.mat'
+READBACK_SCHEMA = 'ecc_se_native_c3_readback_v1'
+
+
+def read_inputs(registration, digest):
+    s = verified(registration,digest)
+    if (s['schema'] != 'ecc_se_native_c3_probe_v1' or s['production_recovery_allowed'] or
+            tuple(s['overlap_ticks']) != OVERLAP or tuple(s['new_cycle_ticks']) != NEW):
+        raise ValueError('Only the registered C2 overlap and one new native cycle are allowed')
+    ws = s['warm_registration_sha256']
+    warm = warm_registration(REPO/s['warm_registration_relative_path'],ws)
+    base = _registration(REPO/warm['moving_registration_relative_path'],warm['moving_registration_sha256'])
+    reference = load_native_reference(base,full=True)
+    ref,d = reference[:2]
+    pfile = REPO/s['bridge_review_relative_path']
+    ps = s['bridge_review_sha256']
+    p = verified(pfile,ps)
+    w = verified(REPO/s['warm_restore_review_relative_path'],s['warm_restore_review_sha256'])
+    for r,arm,window,gate in ((p,'bridge',BRIDGE,'warm_candidate_admitted_to_probe'),
+                              (w,'warm_restore',WARM,'bounded_warm_restart_verified')):
+        if (r['schema'] != REVIEW_SCHEMA or r['arm'] != arm or r['absolute_ticks'] != list(window) or
+                r['registration_sha256'] != ws or r['reference_execution_sha256'] != base['reference_execution_sha256'] or
+                r['production_recovery_allowed'] or not r['separate_MATLAB_process'] or not r[gate] or
+                not r['all_named_values_exact'] or not all_bitwise(r['packet_comparisons'])):
+            raise ValueError('Unqualified bridge or independent warm replay')
+    parent_file = Path(p['execution_path'])
+    parent = verified(parent_file,p['execution_sha256'])
+    warm_run = verified(Path(w['execution_path']),w['execution_sha256'])
+    check_execution(parent,base,ref,d,ws,*BRIDGE,EXEC_SCHEMA,True)
+    check_execution(warm_run,base,ref,d,ws,*WARM,EXEC_SCHEMA,True)
+    check_moving_gate(warm,base,ref,d,parent)
+    op_hash = _candidate(parent,parent_file,WARM[0]*DT,WARM_OP)
+    checked_source(warm_run,warm_run['source'],pfile,ps,p,parent,op_hash,WARM[0])
+    if w['source_operating_point_sha256'] != op_hash:
+        raise ValueError('Warm witness verified a different OP')
+    prior = verified(REPO/s['cycle2_review_relative_path'],s['cycle2_review_sha256'])
+    if not (prior['observed_scope_pass'] and prior['matched_precharge_and_phase_program']['diagnostic_capacity_conditions_met']):
+        raise ValueError('Frozen C2 flow reference failed its own audit')
+    return s,base,reference,(pfile,ps,p,parent,op_hash),w,prior
+
+
+def validate_command_array(a):
+    prefix,extended = a['prefix_values'],a['extended_values']
+    checked_slice(a['prefix_time_s'],0,NEW[0])
+    checked_slice(a['extended_time_s'],0,NEW[1])
+    if (tuple(a['names']) != COMMANDS or prefix.shape != (20001,7) or extended.shape != (30001,7) or
+            prefix.dtype != np.float64 or extended.dtype != np.float64 or not np.isfinite(extended).all() or
+            not np.array_equal(a['prefix_time_s'].view(np.uint64),a['extended_time_s'][:20001].view(np.uint64)) or
+            not np.array_equal(prefix.view(np.uint64),extended[:20001].view(np.uint64)) or
+            not np.all(extended[::10000] == 0) or
+            any(not np.array_equal(extended[i+1:i+10001].view(np.uint64),prefix[1:10001].view(np.uint64))
+                for i in (10000,20000))):
+        raise ValueError('The seven commands were not extended by an exact copy of the first cycle')
+    return prefix
+
+
+def command_evidence(e,execution,ref,d):
+    old = ref['two_cycle_program']['existing_input_horizons_s']
+    if e['prior_absolute_command_horizons_s'] != old or any(old[n] != [0,20] for n in COMMANDS):
+        raise ValueError('C2 command horizons changed before extension')
+    extended = dict(old,**{n:[0,30] for n in COMMANDS})
+    if any(start > 0 or stop < 30 for start,stop in extended.values()):
+        raise ValueError('A command is not defined on the full continuation')
+    r = e['command_extension']
+    path = Path(r['path'])
+    if (path.resolve() != execution.resolve().parent/'SE_command_extension_witness.mat' or
+            sha256(path) != r['sha256'] or tuple(r['modified_commands']) != COMMANDS or
+            (r['prefix_tick_count'],r['extended_tick_count']) != (20001,30001) or
+            not r['unchanged_prefix_and_periodic_tail_checked']):
+        raise ValueError('Missing command witness')
+    prefix = validate_command_array(loadmat(path,simplify_cells=True))
+    measured = np.column_stack([scalar(d,DRIVE,'requested_speed','m/s'),
+                                *(scalar(d,DRIVE,f'opening{i}','1') for i in range(1,7))])
+    error = abs(prefix-measured).max(axis=0)
+    if np.any(error > np.array([1e-10]+[1e-8]*6)):
+        raise ValueError('Command witness disagrees with observed C2 actuation')
+    return extended, dict(r,original_C2_drive_max_abs_error_by_command=dict(zip(COMMANDS,error.tolist())))
+
+
+def trace_window(packet, first, last, *, origin, end, clock):
+    rows = {}
+    for key,r in packet.items():
+        if not np.array_equal(r['time_s'],clock) or r['values'].shape[0] != end-origin+1:
+            raise ValueError(f'Trace not on the complete native clock: {key}')
+        sl = slice(first-origin,last-origin+1)
+        rows[key] = dict(r,time_s=clock[sl],values=r['values'][sl])
+    return rows
+
+
+def observations(e,d,execution):
+    if set(e['packets']) != set(GROUPS):
+        raise ValueError('Missing an observation group')
+    comparisons = {}
+    actual = dict(d)
+    local = np.arange(10001)*DT
+    actual['time'] = local
+    after = 0
+    clock = None
+    for group,count in GROUPS.items():
+        item = e['packets'][group]
+        path = Path(item['path'])
+        if item['columns'] != count or sha256(path) != item['sha256'] or path.resolve().parent != execution.resolve().parent:
+            raise ValueError('Missing exact native observation payload: '+group)
+        packet = load(path)
+        dest = 'native' if group == 'storage' else group
+        reference = d[dest]
+        if len(packet) != count or packet.keys() != reference.keys() or any(
+                r['unit'] != reference[k]['unit'] or r['values'].shape[1] != reference[k]['values'].shape[1]
+                for k,r in packet.items()):
+            raise ValueError('Changed observed channel identity, width or unit: '+group)
+        if clock is None:
+            clock = next(iter(packet.values()))['time_s']
+            checked_slice(clock,OVERLAP[0],NEW[1])
+        args = dict(origin=OVERLAP[0],end=NEW[1],clock=clock)
+        overlap = trace_window(packet,*OVERLAP,**args)
+        comparisons[group] = compare_packet(reference,overlap,*OVERLAP,EVENTS)
+        window = trace_window(packet,*NEW,**args)
+        actual[dest] = {k:dict(r,time_s=local) for k,r in window.items()}
+        after += sum(r['values'].size for r in window.values())
+    return comparisons, actual, after
+
+
+def control_volumes(record):
+    data = record['native_balance']
+    metric = record['transient_EQ9_EQ10']
+    energy = record['energy_boundaries']
+    channels = {v['pipe']:k.upper()+'_fluid' for k,v in metric['channels'].items()}
+    groups = {}
+    for r in data['components']:
+        block,kind = r['block_path'],r['mask_type']
+        if kind == 'Pipe (TL)':
+            name = channels.get(block,'other_liquid_pipes')
+            if '/HoldPipe_' in block:
+                name = block.split('/')[1]+'_bed_liquid_pipes'
+        elif kind == 'Thermal Mass':
+            name = block.split('/')[1]+'_sensible_solid' if '/Subsystem2/NodeMass_' in block else 'HEX_sink_and_load_solids'
+        elif kind in ('Endpoint Buffer','Endpoint Chamber','Compliant piston stock'):
+            name = {'Endpoint Buffer':'SMA_common_buffer','Endpoint Chamber':'SMA_connecting_chambers',
+                    'Compliant piston stock':'SE_piston_liquid_and_elastic_stocks'}[kind]
+        else:
+            raise ValueError('Unclassified inventory: '+block)
+        groups.setdefault(name,[]).append(r)
+    if len({r['block_path'] for r in data['components']}) != 97 or any(
+            len(groups.get(name,())) != count for name,count in {
+                **dict.fromkeys(channels.values(),1),'SMA_bed_liquid_pipes':21,'SE_bed_liquid_pipes':21,
+                'SMA_sensible_solid':21,'SE_sensible_solid':21,'SMA_common_buffer':1,
+                'SMA_connecting_chambers':2,'SE_piston_liquid_and_elastic_stocks':2,'HEX_sink_and_load_solids':4,
+            }.items()):
+        raise ValueError('Inventory partition does not cover the same compiled control volumes')
+    columns = ('BE_port_mass_kg','endpoint_mass_change_kg','BE_port_energy_J','endpoint_energy_change_J')
+    return dict(absolute_window_s=[20,30], positive_sign='inward port transfer or increase in stored inventory',
+                inventory_rows={k:dict(components=[r['block_path'] for r in rows],
+                    **{n:fsum(r[n] for r in rows) for n in columns}) for k,rows in sorted(groups.items())},
+                CHEX_sensor=dict(work_equivalent_J=10*metric['all_cycle_CHEX_sensor_W'],
+                                 is_interface_heat_not_an_additional_source=True,
+                                 native_wall_disagreement_max_W=metric['CHEX_sensor_minus_native_wall_max_abs_W']),
+                SMA_pump=dict(signed_hydraulic_work_J=energy['supplemental_SMA_hydraulic_signed_work_J'],
+                              counted_as_native_thermal_input_J=energy['native_SMA_source_thermal_input_J']),
+                SE_piston_actuator=dict(signed_mechanical_work_into_stocks_J=energy['actual_SE_shaft_signed_work_J']),
+                chemical_storage_change_J=energy['solid_chemical_inventory_change_J'],
+                combined_external_thermal_J=energy['external_thermal_sources_only_J'],
+                expanded_thermal_residual_J=energy['conserved_expanded_thermal_endpoint_residual_J'],
+                complete_drive_and_system_COP_qualified=False)
+
+
+def review(registration,digest,execution,execution_sha,output):
+    s,base,reference,source,w,prior = read_inputs(registration,digest)
+    ref,d,plan,init,design,liquid = reference
+    e = verified(execution,execution_sha)
+    if e['arm'] != 'cycle3' or e['snapshot_error']:
+        raise ValueError('Require the completed C3 producer')
+    horizons,command = command_evidence(e,execution,ref,d)
+    check_execution(e,base,ref,d,digest,OVERLAP[0],NEW[1],'ecc_se_native_c3_execution_v1',True,command_horizons=horizons)
+    pfile,ps,p,parent,op_hash = source
+    checked_source(e,e['source'],pfile,ps,p,parent,op_hash,WARM[0])
+    if (e['process_pid'] == w['process_pid'] or e['warm_gate'] != dict(review_sha256=s['warm_restore_review_sha256'],
+            execution_sha256=w['execution_sha256'],same_source_point_sha256=op_hash)):
+        raise ValueError('The actual C3 process did not use the independently checked warm source')
+    packets,actual,new_values = observations(e,d,execution)
+    candidate = _candidate(e,execution,30,OP_NAME,require_nonzero_pi=False)
+    pi = float(packet_scalar(actual['workspace'],'cv_PI_sma_state','model-signal')[-1])
+    memory = e['candidate']['named_memory']['SMAPressurePI_Integrator']
+    record,_ = evaluate_cycle(ref,actual,plan,init,design,liquid,cold_start=False,
+                              expected_hex_routes=prior['transient_EQ9_EQ10']['channels'])
+    metric = record['transient_EQ9_EQ10']
+    metric['start_s'],metric['stop_s'] = 20,30
+    drift = observed_drift(split_cycles(d)[1],actual,endpoint_seconds=(20,30))
+    exact = all_bitwise(packets)
+    gates = {**record['check_results'],
+             'pressure_dose_and_full_blow_design':record['matched_precharge_and_phase_program']['diagnostic_capacity_conditions_met'],
+             'C2_overlap_exact':exact,'terminal_SMA_PI_matches_actual_state':memory['min'] == memory['max'] == pi}
+    failed = [k for k,v in gates.items() if not v]
+    result = dict(schema=READBACK_SCHEMA, registration_sha256=digest, execution_sha256=execution_sha,
+        execution_path=str(execution.resolve()), reviewer_sha256=sha256(Path(__file__)), process_pid=e['process_pid'],
+        reference_execution_sha256=base['reference_execution_sha256'], reference_cycle_review_sha256=s['cycle2_review_sha256'],
+        source_operating_point_sha256=op_hash, candidate_sha256=candidate, terminal_actual_SMA_PI=pi,
+        overlap_ticks=list(OVERLAP), new_cycle_ticks=list(NEW), command_extension=command, no_interpolation=True,
+        packet_comparisons=packets, overlap_scalar_values=sum(p['scalar_values'] for p in packets.values()),
+        new_cycle_scalar_values=new_values, overlap_bitwise_exact=exact, observed_mechanism_and_design=record,
+        control_volume_ledger=control_volumes(record), same_phase_C2_to_C3_drift=drift,
+        diagnostic_gate_results=gates, failed_diagnostic_gates=failed, rejected_diagnostic=bool(failed),
+        endpoint_eligible_for_bounded_followon_audit=not failed, production_recovery_allowed=False,
+        periodic_steady_state=False, table4_eligible=False)
+    write(output,result)
+    return result
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('registration','execution','output'):
+        parser.add_argument('--'+name,type=Path,required=True)
+    parser.add_argument('--registration-sha256',required=True)
+    parser.add_argument('--execution-sha256',required=True)
+    a = parser.parse_args()
+    result = review(a.registration,a.registration_sha256,a.execution,a.execution_sha256,a.output)
+    print({k:result[k] for k in ('overlap_scalar_values','new_cycle_scalar_values','overlap_bitwise_exact',
+          'failed_diagnostic_gates','endpoint_eligible_for_bounded_followon_audit')})
+    if result['rejected_diagnostic']:
+        raise SystemExit(2)

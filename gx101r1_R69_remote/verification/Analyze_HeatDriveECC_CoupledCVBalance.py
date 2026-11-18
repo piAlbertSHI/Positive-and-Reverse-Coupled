@@ -329,18 +329,26 @@ def mechanical_bridge(data,boundary,start,stop):
                 material_law_or_full_device_validation_granted=False)
 
 
-def exchanger_metrics(data,start,stop):
+def exchanger_metrics(data,start,stop,*,expected_routes=None):
     time=data['time'];options=data['options'];cycle,stage,elapsed=stage_coordinates(time,options)
     idx=(time>=start)&(time<=stop);duration=stop-start
     average=lambda x:float(np.trapezoid(np.asarray(x)[idx],time[idx])/duration)
     channels={};records=data['contract']['hex_channel_records']
+    if expected_routes is not None and set(expected_routes)!={r['tag'] for r in records}:
+        raise ValueError('Frozen exchanger route coverage differs from the compiled channels')
     se_guard=options['validation']['se_settled_guard_s']+options['simulation']['fixed_step_s']
     for r in records:
         tag=r['tag'];path=r['block_path'];m=native_value(data,path,'mdot_A','kg/s')
         s=2 if tag=='hhex_se' else 4 if tag=='chex' else 1 if tag=='shex' else 3
         guard=1. if tag in ('shex','hhex_sma') else se_guard
         active=(stage==s)&(elapsed>=guard)
-        out_face,in_face=oriented_faces(m,active)
+        if expected_routes is None:
+            out_face,in_face=oriented_faces(m,active)
+        else:
+            route=expected_routes[tag]
+            out_face,in_face=(route[f'intended_{face}_face'].lower() for face in ('outlet','inlet'))
+            if route['pipe']!=path or {out_face,in_face}!={'a','b'}:
+                raise ValueError(f'Frozen exchanger route is not bound to the observed ports: {tag}')
         T={f:signal(data,'cv_'+tag+'_'+f+'_T_K')[:,0] for f in ('a','b')}
         channels[tag]=dict(path=path,mdot_A=m,temperature=T,outlet=out_face,inlet=in_face,guard=guard,
                            native_port_energy=native_sum(data['native'],path,'Phi_','W'),wall=native_value(data,path,'Q_H','W'))
@@ -359,7 +367,8 @@ def exchanger_metrics(data,start,stop):
         mask=idx&(stage==(2 if tag=='hhex_se' else 4 if tag=='chex' else 1 if tag=='shex' else 3))&(elapsed>=c['guard'])
         intended=1 if c['outlet']=='b' else -1
         observed[tag]=dict(pipe=c['path'],positive_mdot_A_means='A inlet, B outlet',intended_outlet_face=c['outlet'].upper(),
-                           intended_inlet_face=c['inlet'].upper(),settled_route_direction_pass=bool(np.all(intended*c['mdot_A'][mask]>0)),
+                           intended_inlet_face=c['inlet'].upper(),
+                           settled_route_direction_pass=bool(mask.any() and np.all(intended*c['mdot_A'][mask]>0)),
                            settled_guard_s=c['guard'],
                            mass_flow_A_min_max_kg_s=[float(c['mdot_A'][idx].min()),float(c['mdot_A'][idx].max())])
     aliases={}
@@ -372,7 +381,9 @@ def exchanger_metrics(data,start,stop):
                 quadrature='trapezoid on actually recorded 1 ms samples; both endpoints retained',
                 paper_requirement='Qian2019 p885 Eq9/Eq10: TEN cycles after cyclic steady state',
                 is_paper_ten_steady_cycle_window=False,performance_qualified=False,
-                outlet_convention='actual settled route fixes geometric downstream face; face retained during no-flow intervals, NOT an inferred advective outlet',
+                outlet_convention=('frozen independently observed topology fixes geometric downstream face'
+                                   if expected_routes is not None else 'actual settled route fixes geometric downstream face')
+                                  + '; face retained during no-flow intervals, NOT an inferred advective outlet',
                 channels=observed,declared_glycol_cp_J_kgK=cp,active_SE_solid_mass_kg=actual,
                 historical_probe_vs_actual_face_max_abs_K=aliases,
                 historical_probe_comparison_scope='entire same-run record, not just this window',

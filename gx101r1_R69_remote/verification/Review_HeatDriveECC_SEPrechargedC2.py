@@ -67,7 +67,7 @@ def temperatures(data):
     return np.column_stack(full), names, legacy, legacy_names
 
 
-def observed_drift(first, second):
+def observed_drift(first, second, *, endpoint_seconds=(10,20)):
     t = first['time']; v = first['options']['validation']
     a, labels, old_a, old_names = temperatures(first)
     b, labels_b, old_b, old_names_b = temperatures(second)
@@ -102,16 +102,17 @@ def observed_drift(first, second):
         extra.append(dict(channel=name, unit=unit, endpoint_difference=float(after[-1]-before[-1]),
                           same_phase_maximum=float(abs(after-before).max())))
     pi = signal(second, 'cv_PI_sma_state')-signal(first, 'cv_PI_sma_state')
+    endpoint_label='t%d_t%d'%endpoint_seconds
     return dict(compare_only_one_pair=True, no_interpolation=True,
         legacy_formula_on_observed_beds_and_sink_stocks=original,
         legacy_endpoints_and_extrema_exclude_next_cycle_boundary=True, legacy_same_phase_samples=401,
         legacy_maxima_are_diagnostic_not_p99_limits=dict(temperature_K=legacy_t['maximum'], phase=phase['maximum']),
-        all_97_temperature_endpoints_exact_t10_t20_K=distribution((b-a)[-1:], labels, t[-1:]),
         all_97_temperature_same_phase_K=distribution(b-a, labels, t),
-        all_42_phase_endpoints_exact_t10_t20=distribution((xb-xa)[-1:], phase_names, t[-1:]),
         all_42_phase_same_phase=distribution(xb-xa, phase_names, t),
         additional_piston_state_drift=extra, observed_SMA_PI_same_phase_maximum=float(abs(pi).max()),
-        minimum_cycles_for_production_check=10, native_periodic_steady_state_qualified=False)
+        minimum_cycles_for_production_check=10, native_periodic_steady_state_qualified=False, **{
+            f'all_97_temperature_endpoints_exact_{endpoint_label}_K':distribution((b-a)[-1:], labels, t[-1:]),
+            f'all_42_phase_endpoints_exact_{endpoint_label}':distribution((xb-xa)[-1:], phase_names, t[-1:])})
 
 
 def compare_prefix(reference, measured):

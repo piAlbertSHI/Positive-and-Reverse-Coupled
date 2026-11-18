@@ -1,10 +1,18 @@
 function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,folder,arm,source_review,review_sha)
-% Bounded same-model disk handoffs against existing C2 samples.
-    assert(ismember(arm,{'prefix','restore','bridge','warm_restore'}) && ~isfolder(folder));
-    warm=ismember(arm,{'bridge','warm_restore'});restore=~strcmp(arm,'prefix');
+% Bounded same-model disk handoffs and one registered native successor cycle.
+    assert(ismember(arm,{'prefix','restore','bridge','warm_restore','cycle3'}) && ~isfolder(folder));
+    third=strcmp(arm,'cycle3');warm=third || ismember(arm,{'bridge','warm_restore'});restore=~strcmp(arm,'prefix');
     external=ismember(arm,{'restore','warm_restore'});
     assert((external && nargin==7) || (~external && nargin==5));
     s=read_verified(registration,digest);
+    warm_digest=digest;
+    if third
+        c3=s;
+        assert(strcmp(c3.schema,'ecc_se_native_c3_probe_v1') && ~c3.production_recovery_allowed && ...
+            isequal(c3.overlap_ticks(:).',[10400 20000]) && isequal(c3.new_cycle_ticks(:).',[20000 30000]));
+        warm_digest=c3.warm_registration_sha256;
+        s=read_verified(fullfile(repo,c3.warm_registration_relative_path),warm_digest);
+    end
     base=s;schema='ecc_se_moving_restore_execution_v1';capture_file='';
     source=struct('readback_schema','ecc_se_moving_restore_readback_v1','arm','prefix', ...
         'execution_schema',schema,'registration_sha256',digest,'gate','short_probe_input_only', ...
@@ -22,8 +30,14 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         else
             ticks=s.warm_restore_window_ticks(:).';
             source=struct('readback_schema','ecc_se_warm_bridge_readback_v1','arm','bridge', ...
-                'execution_schema',schema,'registration_sha256',digest,'gate','warm_candidate_admitted_to_probe', ...
+                'execution_schema',schema,'registration_sha256',warm_digest,'gate','warm_candidate_admitted_to_probe', ...
                 'candidate_name','QUARANTINE_native_warm_operating_point.mat');
+            if third
+                assert(ticks(1)==c3.overlap_ticks(1));
+                ticks=[c3.overlap_ticks(1) c3.new_cycle_ticks(2)];
+                schema='ecc_se_native_c3_execution_v1';capture_file='QUARANTINE_native_C3_operating_point.mat';
+                source_review=fullfile(repo,c3.bridge_review_relative_path);review_sha=c3.bridge_review_sha256;
+            end
         end
     elseif restore
         ticks=[base.snapshot_tick base.stop_tick];
@@ -75,13 +89,19 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         numerics=Configure_HeatDriveECC_NativeConsistencyProbe(model,'inherited');
         assert(isequaln(numerics.after,reference.execution_numerics),'Frozen C2 numerics changed.');
         run.checksum_policy='error/error';
-        run.absolute_command_horizons_s=command_witness(model,reference.two_cycle_program.existing_input_horizons_s);
+        horizons=command_witness(model,reference.two_cycle_program.existing_input_horizons_s);
+        if third
+            run.prior_absolute_command_horizons_s=horizons;
+            [horizons,run.command_extension]=extend_third_cycle(horizons,folder);
+        end
+        run.absolute_command_horizons_s=command_witness(model,horizons);
         input=Simulink.SimulationInput(model).setModelParameter('CaptureErrors','on','StopTime',sprintf('%.17g',stop));
         input=input.setVariable('cold_public_targets',point).setVariable('SE_compliant_requested_velocity', ...
             evalin('base','SE_compliant_requested_velocity'));
         if restore
             [op,src]=admitted_candidate(source_review,review_sha,run,source,window(1));
             if strcmp(arm,'bridge'),run.moving_gate=verified_moving_gate(repo,s,base,src);end
+            if third,run.warm_gate=verified_warm_gate(repo,c3,s,base,src);end
             before=op.loggedStates;input=input.setInitialState(op);
             if warm,run.source=src;else,run.prefix=src;end
             run.used_complete_operating_point=true;
@@ -94,7 +114,7 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         run.physical_simulation_completed=strcmp(run.stop_event,'ReachedStopTime') && isempty(out.ErrorMessage);
         run.snapshot_error='';
         if ~isempty(capture_file) && run.physical_simulation_completed
-            [run.candidate,run.snapshot_error]=save_candidate(out,folder,model,stop,run,capture_file);
+            [run.candidate,run.snapshot_error]=save_candidate(out,folder,model,stop,run,capture_file,~third);
         end
         [run.packets,run.boundary,run.capture_errors]=Capture_HeatDriveECC_SECyclePackets(out,model,spec,reference,tl,thermal,folder);
         assert(run.physical_simulation_completed,'Probe stopped early: %s',out.ErrorMessage);
@@ -159,8 +179,35 @@ function replay_new_commands(r)
         q(:,3*k-2:3*k)=repmat(f,1,3);
     end
     u=[v q];assert(all(u(1,:)==0) && all(u(end,:)==0));
-    names=[{'SE_compliant_requested_velocity'},arrayfun(@(k)sprintf('SE_PhaseSynchronousValve_%d',k),1:6,'UniformOutput',false)];
+    names=se_command_names();
     for k=1:numel(names),assignin('base',names{k},timeseries([u(:,k);u(2:end,k)],(0:20000)'*.001));end
+end
+
+function names=se_command_names()
+    names=[{'SE_compliant_requested_velocity'},arrayfun(@(k)sprintf('SE_PhaseSynchronousValve_%d',k),1:6,'UniformOutput',false)];
+end
+
+function [horizons,evidence]=extend_third_cycle(horizons,folder)
+    names=se_command_names();
+    prefix_time_s=(0:20000)'*.001;extended_time_s=(0:30000)'*.001;
+    prefix_values=zeros(numel(prefix_time_s),numel(names));extended_values=zeros(numel(extended_time_s),numel(names));
+    for k=1:numel(names)
+        name=names{k};old=evalin('base',name);v=old.Data(:);
+        assert(isa(old,'timeseries') && isequal(old.Time(:),prefix_time_s) && numel(v)==numel(prefix_time_s) && all(isfinite(v)));
+        assert(v(1)==0 && v(10001)==0 && v(end)==0 && isequal(typecast(v(10002:end),'uint64'),typecast(v(2:10001),'uint64')));
+        extended=timeseries([v;v(2:10001)],extended_time_s);
+        assert(isequal(typecast(extended.Time(1:20001),'uint64'),typecast(old.Time(:),'uint64')) && ...
+            isequal(typecast(extended.Data(1:20001),'uint64'),typecast(v,'uint64')) && ...
+            strcmp(extended.DataInfo.Interpolation.Name,old.DataInfo.Interpolation.Name) && ...
+            strcmp(extended.TimeInfo.Units,old.TimeInfo.Units));
+        prefix_values(:,k)=v;extended_values(:,k)=extended.Data(:);
+        horizons.(name)=[0 30];assignin('base',name,extended);
+    end
+    assert(all(cellfun(@(h)h(1)<=0 && h(2)>=30,struct2cell(horizons))), 'Uncovered forcing after C2');
+    file=fullfile(folder,'SE_command_extension_witness.mat');
+    save(file,'names','prefix_time_s','prefix_values','extended_time_s','extended_values','-v7');
+    evidence=struct('path',file,'sha256',file_hash(file),'prefix_tick_count',20001,'extended_tick_count',30001, ...
+        'unchanged_prefix_and_periodic_tail_checked',true,'modified_commands',{names});
 end
 
 function horizons=command_witness(model,frozen)
@@ -176,7 +223,7 @@ function horizons=command_witness(model,frozen)
     assert(isequaln(orderfields(horizons),orderfields(frozen)),'A command started late, ended early, or changed identity.');
 end
 
-function [record,err]=save_candidate(out,folder,model,snapshot,run,basename)
+function [record,err]=save_candidate(out,folder,model,snapshot,run,basename,require_nonzero_pi)
     record=struct();err='';
     try
         operating_point=out.get('quarantine_final'); %#ok<NASGU>
@@ -193,13 +240,34 @@ function [record,err]=save_candidate(out,folder,model,snapshot,run,basename)
             name=keys{k};row=o.states(cellfun(@(x)strcmp(x.block_path,[model '/' name]),o.states));
             assert(isscalar(row) && row{1}.channel_count==expected(k),'OP is missing named memory %s',name);
             data=row{1}.values(end,:);
+            assert(all(isfinite(data)),'Nonfinite named state at %s',name);
             memory.(name)=struct('width',numel(data),'min',min(data),'max',max(data));
         end
-        assert(o.logged_state_group_count==73 && abs(memory.SMAPressurePI_Integrator.max)>0);
+        assert(o.logged_state_group_count==73 && (~require_nonzero_pi || abs(memory.SMAPressurePI_Integrator.max)>0));
         record.public_state_group_count=o.logged_state_group_count;record.named_memory=memory;
     catch problem
         err=getReport(problem,'extended','hyperlinks','off');
     end
+end
+
+function proof=verified_warm_gate(repo,c3,s,base,src)
+    r=read_verified(fullfile(repo,c3.warm_restore_review_relative_path),c3.warm_restore_review_sha256);
+    assert(strcmp(r.schema,'ecc_se_warm_bridge_readback_v1') && strcmp(r.arm,'warm_restore') && ...
+        r.bounded_warm_restart_verified && r.separate_MATLAB_process && r.all_named_values_exact && ...
+        ~r.production_recovery_allowed && isequal(r.absolute_ticks(:).',s.warm_restore_window_ticks(:).') && ...
+        strcmp(r.registration_sha256,c3.warm_registration_sha256) && ...
+        strcmp(r.reference_execution_sha256,base.reference_execution_sha256) && ...
+        strcmp(r.source_operating_point_sha256,src.operating_point_sha256));
+    counts=struct2cell(r.packet_comparisons);
+    assert(numel(counts)==4 && sum(cellfun(@(x)x.trace_keys,counts))==729 && ...
+        all(cellfun(@(x)x.trace_keys==x.bitwise_matching_trace_keys,counts)));
+    e=read_verified(r.execution_path,r.execution_sha256);
+    assert(e.collection_complete && e.used_complete_operating_point && ~e.production_recovery_allowed && ...
+        strcmp(e.source.prefix_review_sha256,src.prefix_review_sha256) && ...
+        strcmp(e.source.prefix_execution_sha256,src.prefix_execution_sha256) && ...
+        strcmp(e.source.operating_point_sha256,src.operating_point_sha256) && strcmp(e.source.operating_point_path,src.operating_point_path));
+    proof=struct('review_sha256',c3.warm_restore_review_sha256,'execution_sha256',r.execution_sha256, ...
+        'same_source_point_sha256',src.operating_point_sha256);
 end
 
 function [op,src]=admitted_candidate(path,digest,run,s,snapshot)

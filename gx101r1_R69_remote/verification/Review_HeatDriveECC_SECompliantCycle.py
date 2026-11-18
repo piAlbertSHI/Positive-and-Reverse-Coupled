@@ -439,7 +439,7 @@ def separated_budget(balance,bridge,pump,se_shaft):
         no_external_COP_or_complete_mechanical_first_law_claim=True)
 
 
-def evaluate_cycle(e,d,plan,init,design,liquid,*,cold_start):
+def evaluate_cycle(e,d,plan,init,design,liquid,*,cold_start,expected_hex_routes=None):
     t=d['time'];o=d['options'];v=o['validation']
     rows=storage(d);stock,local,new_initial,motion,power,openings,face_volume=compliant_terms(d,plan,init,cold_start=cold_start)
     sma_local=[dict(path=r['path'],**ledger(t,r['M'],r['U'],r['mdot'],r['power']))
@@ -486,7 +486,7 @@ def evaluate_cycle(e,d,plan,init,design,liquid,*,cold_start):
         mean_bed_phase_at_boundaries=phase_mean[[0,3500,5000,8500,10000]].tolist(),
         start_end_max_node_change=float(abs(x_phase[-1]-x_phase[0]).max()),
         bounds_pass=bool(((x_phase>=-1e-9)&(x_phase<=1+1e-9)).all()))
-    metric=exchanger_metrics(d,0,10)
+    metric=exchanger_metrics(d,0,10,expected_routes=expected_hex_routes)
     mass_error=abs(balance['endpoint_fluid_mass_change_kg'])
     expected_volume=plan['geometric_full_sweep_m3']
     actual_volume=motion['stage2_sweep_mL']*1e-6

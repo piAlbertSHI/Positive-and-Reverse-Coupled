@@ -85,34 +85,36 @@ def _registration(file, digest):
     return r
 
 
-def _candidate(record, execution, snapshot, name='QUARANTINE_native_prefix_operating_point.mat'):
+def _candidate(record, execution, snapshot, name='QUARANTINE_native_prefix_operating_point.mat', *, require_nonzero_pi=True):
     c = record['candidate']
     p = Path(c['path'])
     if (p.resolve().parent != execution.resolve().parent or p.name != name
             or sha256(p) != c['sha256'] or c['production_recovery_allowed'] or c['snapshot_s'] != snapshot
             or c['public_state_group_count'] != 73 or
             {k: v['width'] for k,v in c['named_memory'].items()} != MEMORY_WIDTHS or
-            c['named_memory']['SMAPressurePI_Integrator']['max'] == 0):
+            (require_nonzero_pi and c['named_memory']['SMAPressurePI_Integrator']['max'] == 0)):
         raise ValueError('Unregistered, lost, or changed moving prefix state')
     return c['sha256']
 
 
-def load_native_reference(s):
+def load_native_reference(s, *, full=False):
     reference_file = REPO/s['reference_execution_relative_path']
-    ref, d, *_ = load_cycle(reference_file, s['reference_execution_sha256'],
-                            REPO/s['reference_contract_relative_path'], two_cycle=True)
+    data = load_cycle(reference_file, s['reference_execution_sha256'],
+                      REPO/s['reference_contract_relative_path'], two_cycle=True)
     prior = verified(REPO/s['reference_review_relative_path'], s['reference_review_sha256'])
     if (prior['execution_sha256'] != s['reference_execution_sha256'] or prior['restart_eligible'] or
             not prior['both_observed_scope_pass'] or not prior['both_registered_design_envelopes_pass']):
         raise ValueError('Require the accepted C2 observation reference, not a restart authorization')
-    return ref,d
+    return data if full else data[:2]
 
 
-def check_execution(e, s, ref, d, registration_sha, start, stop, schema, restored):
+def check_execution(e, s, ref, d, registration_sha, start, stop, schema, restored, *, command_horizons=None):
+    if command_horizons is None:
+        command_horizons = ref['two_cycle_program']['existing_input_horizons_s']
     if (e['schema'] != schema or e['registration_sha256'] != registration_sha or
             e['reference_execution_sha256'] != s['reference_execution_sha256'] or e['model_sha256'] != ref['model_sha256'] or
             Path(e['model_path']).resolve() != Path(ref['model_path']).resolve() or
-            e['window_s'] != [start*DT,stop*DT] or e['absolute_command_horizons_s'] != ref['two_cycle_program']['existing_input_horizons_s'] or
+            e['window_s'] != [start*DT,stop*DT] or e['absolute_command_horizons_s'] != command_horizons or
             not e['collection_complete'] or not e['physical_simulation_completed'] or e['stop_event'] != 'ReachedStopTime' or
             e['capture_errors'] or e['checksum_policy'] != 'error/error' or e['used_complete_operating_point'] != restored or
             e['used_C200_or_C2_terminal_state'] or e['source_state_modified'] or e['production_recovery_allowed']):
