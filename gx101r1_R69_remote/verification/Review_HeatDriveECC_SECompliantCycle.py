@@ -35,6 +35,8 @@ SE_SOURCE_ROLES = {
 }
 SE_INLETS = ('mass_flow_v1_cold_inlet_kgps','mass_flow_v4_hot_inlet_kgps')
 LIQUID_WIRE = {'schema':'heatdrive_ecc_tl_connectivity_v2','domain':'foundation.thermal_liquid.thermal_liquid'}
+PRECHARGE_SPEC={'matched_precharge_path','matched_precharge_sha256','cold_preflight_s','passed_preflight_execution_path',
+                'passed_preflight_execution_sha256','passed_preflight_readback_path','passed_preflight_readback_sha256'}
 
 
 def liquid_cutover(old_groups, plan):
@@ -68,7 +70,29 @@ def check_producer(name, commit, digest):
         raise ValueError('Execution source does not match the committed producer: '+name)
 
 
-def rate_limit_contract(execution,spec,plan):
+def precharge_contract(execution,spec):
+    used=PRECHARGE_SPEC.intersection(spec)
+    if not used:
+        if 'precharge' in execution:
+            raise ValueError('Unregistered precharge installation')
+        return None
+    if used!=PRECHARGE_SPEC or spec['cold_preflight_s']!=.02:
+        raise ValueError('Only a verified and matched cold trial may authorize a fresh C1')
+    e=verified(Path(spec['passed_preflight_execution_path']),spec['passed_preflight_execution_sha256'])
+    r=verified(Path(spec['passed_preflight_readback_path']),spec['passed_preflight_readback_sha256'])
+    recipe=verified(Path(spec['matched_precharge_path']),spec['matched_precharge_sha256'])
+    if (e['window_s']!=[0,.02] or e['OP_imported_or_saved'] or e['restart_eligible']
+            or r['recipe_sha256']!=spec['matched_precharge_sha256'] or r['execution_sha256']!=spec['passed_preflight_execution_sha256']
+            or not r['readiness_for_a_single_separately_registered_native_C1'] or not all(r['gate_results'].values())
+            or not metadata_equal(e['precharge'],execution['precharge'])
+            or execution['precharge_readiness']['readback_sha256']!=spec['passed_preflight_readback_sha256']
+            or not execution['precharge_readiness']['fresh_public_cold_targets_not_a_resume']):
+        raise ValueError('Changed precharge or valve installation after cold admission')
+    check_producer('Apply_HeatDriveECC_SEMatchedPrecharge.m',execution['execution_commit'],execution['precharge']['source_sha256'])
+    return recipe
+
+
+def rate_limit_contract(execution,spec,plan,precharge):
     recorded=execution.get('rate_limited')
     if recorded is None:
         if 'rate_limit_plan_path' in spec or 'rate_limit_plan_sha256' in spec:
@@ -79,7 +103,8 @@ def rate_limit_contract(execution,spec,plan):
     baseline=verified(Path(proposal['baseline_readback_path']),proposal['baseline_readback_sha256'])
     frozen=Path(__file__).parents[1]/'outputs_storage_audit/SE_compliant_C1_20261118/preregistered_cycle.json'
     prior_spec=verified(frozen,old['contract_sha256'])
-    current_spec={k:v for k,v in spec.items() if k not in ('rate_limit_plan_path','rate_limit_plan_sha256')}
+    fields={'rate_limit_plan_path','rate_limit_plan_sha256'}|(PRECHARGE_SPEC if precharge is not None else set())
+    current_spec={k:v for k,v in spec.items() if k not in fields}
     if (not metadata_equal(prior_spec,current_spec) or not baseline['C1_observed_scope_pass']
             or baseline['execution_sha256']!=proposal['baseline_execution_sha256']
             or old['r8_source_model_sha256']!=execution['r8_source_model_sha256']
@@ -109,7 +134,8 @@ def load_cycle(execution, digest, contract_file):
     if sha256(Path(e['model_path']))!=e['model_sha256']:
         raise ValueError('Changed effective model')
     plan=verified(Path(spec['blow_plan_path']),spec['blow_plan_sha256'])
-    rate=rate_limit_contract(e,spec,plan)
+    precharge=precharge_contract(e,spec)
+    rate=rate_limit_contract(e,spec,plan,precharge)
     init=verified(Path(spec['initialization_path']),spec['initialization_sha256'])
     base=Path(plan['source_root'])
     old=verified(base/'CV_contract.json',spec['original_CV_sha256'])
@@ -131,7 +157,24 @@ def load_cycle(execution, digest, contract_file):
     if not metadata_equal(c['storage_blocks'],[r for r in old['storage_blocks'] if r['block_path'] not in buffer]):
         raise ValueError('Changed retained native CV inventory or parameters')
     cold=verified(base/'cold_public_targets.json',plan['source_targets_sha256'])
-    if not metadata_equal(e['retained_public_targets'],[r for r in cold['targets'] if r['block_path'] not in buffer]):
+    expected_targets=[r for r in cold['targets'] if r['block_path'] not in buffer]
+    if precharge is not None:
+        by_state={r['original']['path']:r for r in precharge['matched_SE_pipe_EOS_targets']}
+        for x in expected_targets:
+            pair=by_state.get(x['path'])
+            if pair is not None:
+                if not metadata_equal(x,pair['original']):
+                    raise ValueError('Nonmatching original u target')
+                x['value']=pair['new_energy_target']['value']
+        if precharge['wall_tau_s']!=rate['tau'] or precharge['preserved_geometry_fluid_area_m2']!=plan['piston_area_m2']:
+            raise ValueError('Changed registered wall or area outside matched preload')
+        plan['physical_maximum_stroke_m']=precharge['physical_stroke_limit_m']
+        plan['request_travel_m']=precharge['predicted_travel_m']
+        for a,b in (('initial_pressure_Pa','pressure_Pa'),('initial_temperature_K','temperature_K'),('initial_mass_kg','mass_kg')):
+            plan[a]=[r[b] for r in precharge['pistons']]
+        plan['cases'][0]['charged_compliance_volume_m3']=[r['charge_volume_m3'] for r in precharge['pistons']]
+        init['initial_total_energy_J']=[r['extensive_energy_target_J'] for r in precharge['pistons']]
+    if not metadata_equal(e['retained_public_targets'],expected_targets):
         raise ValueError('Changed retained cold public coordinates')
     opts=base/'CV_options.mat'
     if sha256(opts)!=plan['source_options_sha256']:
@@ -162,7 +205,7 @@ def load_cycle(execution, digest, contract_file):
     design=verified(Path(design_src['design_file']),design_src['design_sha256'])
     d=dict(model=MODEL,time=time,contract=c,options=options,tl=tl,thermal=thermal,native=packets['storage'],
         workspace=packets['workspace'],sources=packets['sources'],drive=packets['drive'],boundary=boundary,
-        assignment=ab,parameters=properties,tables={n:energy_tables(p) for n,p in properties.items()},rate_limited=rate)
+        assignment=ab,parameters=properties,tables={n:energy_tables(p) for n,p in properties.items()},rate_limited=rate,precharge=precharge)
     return e,d,plan,init,design,[sorted(g) for g in new_liquid]
 
 
@@ -305,6 +348,34 @@ def rate_comparison(rate_info,flows,local,plan,observed_pass):
         geometry_or_1_7_utilization_changed=False,periodic_or_performance_qualified=False)
 
 
+def precharge_motion_review(d,plan,body,motion,openings,face_volume,local):
+    t=d['time'];requested=np.zeros_like(t);declared=np.zeros_like(openings);volumes=[]
+    for j,profile in enumerate(body['velocity_programs']):
+        local_time=t-profile['start_s'];a=int(round(profile['start_s']/.001));b=a+1500
+        requested+=np.interp(local_time,profile['knot_local_time_s'],profile['requested_signed_velocity_m_s'],left=0.,right=0.)
+        rise,fall=body['two_openings_s']
+        command=np.clip(np.minimum(local_time/rise,(1.5-local_time)/fall),0.,1.)
+        declared[:,3*j:3*j+3]=command[:,None]
+        upstream=signal(d,SE_INLETS[j])[:,0];outward=-scalar(d,PISTON,'mdot_'+('A' if j==0 else 'B'),'kg/s')
+        uvol=-1e6*right_integral(t[a:b+1],face_volume[j][a:b+1]);goal=body['nominal_bed_void_utilization_target_mL']
+        volumes.append(dict(stage=profile['stage'],useful_supply_face_mL=uvol,whole_stage_bed_inlet_mass_g=1000.*right_integral(t[a:b+1],upstream[a:b+1]),
+            whole_stage_bed_inlet_abs_peak_g_s=float(1000.*abs(upstream[a:b+1]).max()),
+            actual_piston_port_abs_peak_g_s=float(1000.*abs(outward[a:b+1]).max()),
+            port_vs_inlet_abs_max_kg_s=float(abs(upstream[a+1:b+1]-outward[a+1:b+1]).max()),
+            useful_delivery_utilization=1.7*uvol/goal,registered_dose_mL=goal))
+    error=float(abs(declared-openings).max());speed_error=float(abs(requested-scalar(d,DRIVE,'requested_speed','m/s')).max())
+    p=[min(x['pressure_min_max_Pa'][0] for x in local),max(x['pressure_min_max_Pa'][1] for x in local)]
+    # The 5 g/s and nominal dose are engineering projection comparisons, not the old settled mechanism gate.
+    return dict(actual_max_valve_command_error=error,actual_request_error_m_s=speed_error,
+        programmed_phase_mechanism_verified=error<=1e-8 and speed_error<=1e-10,
+        observed_chamber_absolute_pressure_min_max_Pa=p,in_pressure_design_corridor=p[0]>=plan['design_corridor_Pa'][0] and p[1]<=plan['design_corridor_Pa'][1],
+        mechanical_stop_m=body['physical_stroke_limit_m'],actual_max_shaft_travel_m=motion['max_travel_m'],
+        actual_motion_inside_physical_stroke=motion['max_travel_m']<=body['physical_stroke_limit_m'],
+        whole_blow_port_and_bed_delivery=volumes,both_dose_goals_met=all(v['useful_supply_face_mL']>=goal for v in volumes),
+        diagnostic_5_g_s_full_blow_ceiling_met=all(max(v['actual_piston_port_abs_peak_g_s'],v['whole_stage_bed_inlet_abs_peak_g_s'])<=5. for v in volumes),
+        projection_not_a_new_steady_gate=True)
+
+
 def separated_budget(balance,bridge,pump,se_shaft):
     terms=balance['source_terms']
     exterior=sum(r['BE_net_input_J'] for r in terms if r['role'].startswith('external_'))
@@ -396,6 +467,10 @@ def examine(execution,digest,contract_file,output):
     if rate is not None:
         checks['two_independent_passive_wall_balances']=all(r['passive_wall_balance_pass'] and r['volume_definition_error_m3']<=1e-13
                                                           for r in local)
+    hardware=None
+    if d['precharge'] is not None:
+        hardware=precharge_motion_review(d,plan,d['precharge'],motion,openings,face_volume,local)
+        checks['real_phase_synchronous_valves_request_and_travel']=hardware['programmed_phase_mechanism_verified'] and hardware['actual_motion_inside_physical_stroke']
     output.mkdir(parents=True)
     w=output/'window_signals.csv'
     with w.open('x',encoding='utf-8',newline='') as out:
@@ -417,8 +492,12 @@ def examine(execution,digest,contract_file,output):
         geometric_stroke_contract=dict(nominal_utilization=1.7,registered_geometry_limit_mL=1e6*expected_volume,
             observed_utilization=1.7/ratio,height_multiplier_for_full_sweep=ratio,not_a_pressure_or_flow_prediction=True),
         phase_terminal_single_cycle_difference_is_not_same_phase_periodicity=True,figure_source_csv_sha256=sha256(w))
-    if rate is not None:
+    if rate is not None and hardware is None:
         record['rate_intervention_comparison']=rate_comparison(rate,flows,local,plan,all(checks.values()))
+    if hardware is not None:
+        hardware['C1_diagnostic_capacity_conditions_met']=all(checks.values()) and all(hardware[k] for k in (
+            'in_pressure_design_corridor','both_dose_goals_met','diagnostic_5_g_s_full_blow_ceiling_met'))
+        record['matched_precharge_and_phase_program']=hardware
     write(output/'continuous_C1_review.json',record)
     return record
 

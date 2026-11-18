@@ -38,11 +38,15 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
         removed=retired_buffers(plan);
         kept=original.targets(~ismember({original.targets.block_path},removed));
         assert(numel(original.targets)-numel(kept)==8 && isequal(kept(:),declared.kept(:)));
-        stop=10;preflight=isfield(spec,'matched_precharge_path');
-        if preflight
+        stop=10;changed=isfield(spec,'matched_precharge_path');preflight=false;
+        if changed
             assert(rate_limited && spec.cold_preflight_s==.020);
-            stop=spec.cold_preflight_s;
             [kept,ts,run.precharge]=Apply_HeatDriveECC_SEMatchedPrecharge(model,kept,spec,case2);
+            if isfield(spec,'passed_preflight_readback_path')
+                run.precharge_readiness=precharge_readiness(spec,run.precharge);
+            else
+                preflight=true;stop=spec.cold_preflight_s;
+            end
             run.window_s=[0 stop];
         end
         point=simscape.op.OperatingPoint;
@@ -53,7 +57,7 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
         options.model_path=file;options.outputs_dir=folder;options.report_path=fullfile(folder,'diagnostic_report.txt');
         assignin('base','EIGHTH_ROUND_OPTIONS',options);
         assignin('base','cold_public_targets',point);
-        if ~preflight,ts=continuous_command(plan,options);end
+        if ~changed,ts=continuous_command(plan,options);end
         assignin('base','SE_compliant_requested_velocity',ts);
         set_param(model,'LoadInitialState','off','SaveState','off','SaveFinalState','off', ...
             'SaveOperatingPoint','off','StartTime','0','StopTime',sprintf('%.6g',stop),'ReturnWorkspaceOutputs','on', ...
@@ -78,6 +82,8 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
             'verified_prior_stages',[review.cases.stage],'topologies',run.topologies);
         if preflight
             reg.continuity='cold preflight before first valve opening, does not complete a cycle';
+        end
+        if changed
             reg.commanded_travel_each_blow_m=run.precharge.commanded_full_program_peak_stroke_m;
         end
         write_json(fullfile(folder,'preintegration_registry.json'),reg);
@@ -122,6 +128,22 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
     fprintf('FINAL_JSON=%s\n',jsonencode(struct('physics_completed',run.physical_simulation_completed, ...
         'collection_complete',run.collection_complete,'file',result,'sha256',file_hash(result),'failure',run.failure)));
     assert(run.collection_complete,'HeatDriveECC:SEContinuousC1Incomplete','%s',run.failure);
+end
+
+function proof=precharge_readiness(s,installation)
+    r=read_verified(s.passed_preflight_readback_path,s.passed_preflight_readback_sha256);
+    e=read_verified(s.passed_preflight_execution_path,s.passed_preflight_execution_sha256);
+    observed=e.precharge;
+    for name={'exclusive_SE_valve_input_replacements','before_simulink_sources','after_simulink_sources'}
+        installation.(name{1})=installation.(name{1})(:);observed.(name{1})=observed.(name{1})(:);
+    end
+    assert(r.readiness_for_a_single_separately_registered_native_C1 && ~r.Table4_eligible && ...
+        strcmp(r.execution_sha256,s.passed_preflight_execution_sha256) && strcmp(r.recipe_sha256,s.matched_precharge_sha256) && ...
+        e.collection_complete && ~e.OP_imported_or_saved && ~e.restart_eligible && isequal(e.window_s(:).',[0 .020]) && ...
+        isequaln(installation,observed));
+    checks=struct2cell(r.gate_results);assert(all(cellfun(@(x)islogical(x)&&isscalar(x)&&x,checks)));
+    proof=struct('execution_sha256',s.passed_preflight_execution_sha256,'readback_sha256',s.passed_preflight_readback_sha256, ...
+        'fresh_public_cold_targets_not_a_resume',true,'active_commutation_not_yet_verified',true);
 end
 
 function [plan,review,prior,baseline]=inputs(repo,spec)
