@@ -186,7 +186,11 @@ def figures(output, component, raw, q0, rows, cold, numerical):
         'Minus SMA mechanical work', 'SHEX bus storage']
     axes[0].barh(names, amounts, color=[colors[1], colors[2], colors[2], colors[3], '#999999'])
     for j, amount in enumerate(amounts):
-        axes[0].text(amount, j, f' {amount:.3f}', va='center', ha='left' if amount >= 0 else 'right', fontsize=9)
+        label = f'{amount:.3f}' if abs(amount) >= .05 else f'{1000*amount:.3f} J'
+        tiny = abs(amount) < .05
+        left = amount >= 0 or tiny
+        axes[0].annotate(label, xy=(0. if tiny else amount, j), xytext=(5 if left else -5, 0),
+            textcoords='offset points', va='center', ha='left' if left else 'right', fontsize=9)
     axes[0].set_xlim(min(-.25, min(amounts)-.4), max(amounts)+1.)
     axes[0].invert_yaxis(); axes[0].axvline(0, color='#777777', linewidth=.7)
     axes[0].set_xlabel('Signed heat allocation (kJ per heating half-cycle)')
@@ -207,7 +211,7 @@ def figures(output, component, raw, q0, rows, cold, numerical):
     axes[0].semilogy([0, 1], [row['same_phase_temperature_max_K'] for row in differences], marker='o', color=colors[1])
     axes[0].set_xticks([0, 1], ['1e-8 vs 1e-9', '1e-9 vs 1e-10'])
     axes[0].set_xlabel('Adjacent rtol levels; all atol scaled equally')
-    axes[0].set_ylabel('Sampled maximum temperature difference (K)')
+    axes[0].set_ylabel('Maximum sampled temperature\ndifference (K)')
     axes[0].set_title('(a) Same intact C92 initial state')
     axes[0].set_xlim(-.25, 1.25)
     for key, color, label in (('Gauss5_cold_boundary', colors[3], 'Dense-output Gauss 5'),
