@@ -1,0 +1,116 @@
+component conservative_piston
+% Shared rigid SE piston with two extensive thermal-liquid inventories.
+nodes
+    A  = foundation.thermal_liquid.thermal_liquid;          % A:left
+    B  = foundation.thermal_liquid.thermal_liquid;          % B:right
+    HA = foundation.thermal.thermal;                       % HA:left
+    HB = foundation.thermal.thermal;                       % HB:right
+    C  = foundation.mechanical.translational.translational; % C:bottom
+    R  = foundation.mechanical.translational.translational; % R:top
+end
+
+parameters
+    piston_area = {1e-4,'m^2'};  % Common effective piston area
+    dead_volume = {3e-6,'m^3'};  % Dead volume per side
+    stroke      = {0.046,'m'};   % Nominal stroke, not hard-stop dynamics
+    port_area   = {7.14e-6,'m^2'}; % Fluid port flow area
+    p_start     = {0.85,'MPa'};
+    T_start_A   = {303.15,'K'};
+    T_start_B   = {303.15,'K'};
+end
+
+variables
+    x           = {value = {0,'m'}, priority = priority.high};
+    p_A         = {value = p_start, priority = priority.high};
+    p_B         = {value = p_start, priority = priority.high};
+    T_A         = {value = T_start_A, priority = priority.high};
+    T_B         = {value = T_start_B, priority = priority.high};
+    stored_mass_A   = {0.008,'kg'};
+    stored_mass_B   = {0.003,'kg'};
+    stored_energy_A = {250,'J'};
+    stored_energy_B = {100,'J'};
+end
+
+variables (Access = protected)
+    effort = {0,'N'};
+    mdot_A = {0,'kg/s'};
+    mdot_B = {0,'kg/s'};
+    Phi_A  = {0,'W'};
+    Phi_B  = {0,'W'};
+    Q_A    = {0,'W'};
+    Q_B    = {0,'W'};
+end
+
+branches
+    effort : R.f -> C.f;
+    mdot_A : A.mdot -> *;
+    mdot_B : B.mdot -> *;
+    Phi_A  : A.Phi -> *;
+    Phi_B  : B.Phi -> *;
+    Q_A    : HA.Q -> *;
+    Q_B    : HB.Q -> *;
+end
+
+intermediates (Access = private)
+    v = R.v - C.v;
+    volume_A = dead_volume+piston_area*(stroke-x);
+    volume_B = dead_volume+piston_area*x;
+    rho_A = tablelookup(A.T_TLU,A.p_TLU,A.rho_TLU,T_A,p_A,interpolation=linear,extrapolation=linear);
+    rho_B = tablelookup(B.T_TLU,B.p_TLU,B.rho_TLU,T_B,p_B,interpolation=linear,extrapolation=linear);
+    u_A = tablelookup(A.T_TLU,A.p_TLU,A.u_TLU,T_A,p_A,interpolation=linear,extrapolation=linear);
+    u_B = tablelookup(B.T_TLU,B.p_TLU,B.u_TLU,T_B,p_B,interpolation=linear,extrapolation=linear);
+    work_A = p_A*piston_area*v;
+    work_B = -p_B*piston_area*v;
+end
+
+equations
+    assert(piston_area > 0)
+    assert(port_area > 0)
+    assert(stroke > 0)
+    assert(dead_volume > 0)
+    assert(volume_A > 0)
+    assert(volume_B > 0)
+    assert(p_A >= A.p_min && p_A <= A.p_max)
+    assert(p_B >= B.p_min && p_B <= B.p_max)
+    assert(T_A >= A.T_min && T_A <= A.T_max)
+    assert(T_B >= B.T_min && T_B <= B.T_max)
+    der(x) == v;
+    A.p == p_A;
+    B.p == p_B;
+    HA.T == T_A;
+    HB.T == T_B;
+    effort == piston_area*(p_A-p_B);
+    stored_mass_A == rho_A*volume_A;
+    stored_mass_B == rho_B*volume_B;
+    stored_energy_A == stored_mass_A*u_A;
+    stored_energy_B == stored_mass_B*u_B;
+    der(stored_mass_A) == mdot_A;
+    der(stored_mass_B) == mdot_B;
+    der(stored_energy_A) == Phi_A+Q_A+work_A;
+    der(stored_energy_B) == Phi_B+Q_B+work_B;
+end
+
+components (ExternalAccess = none)
+    convection_A = foundation.thermal_liquid.port_convection(flow_area=port_area,length_scale=sqrt(4*port_area/pi));
+    convection_B = foundation.thermal_liquid.port_convection(flow_area=port_area,length_scale=sqrt(4*port_area/pi));
+end
+
+connections
+    connect(A,convection_A.port)
+    connect(B,convection_B.port)
+end
+
+intermediates (Access = private)
+    face_rho_A = convection_A.rho;
+    face_rho_B = convection_B.rho;
+end
+
+equations
+    convection_A.mdot == mdot_A;
+    convection_B.mdot == mdot_B;
+    convection_A.Phi == Phi_A;
+    convection_B.Phi == Phi_B;
+    convection_A.u_I == u_A;
+    convection_B.u_I == u_B;
+end
+end
