@@ -157,8 +157,8 @@ def preflight(plan, base, models, dll, freeze):
         C186_observation_read_only=True, independent_8_rhs_checks_per_arm=arms)
 
 
-def certify_reference(output, model, program, state, compiled, trace, row, plan):
-    _, raw, ref_trace, ref = programmed_cycle(model, PythonEvaluator(model), program, state, plan['nominal_SE_cp_J_kgK'])
+def certify_reference(output, model, program, state, compiled, trace, row, plan, reference_factory=PythonEvaluator):
+    _, raw, ref_trace, ref = programmed_cycle(model, reference_factory(model), program, state, plan['nominal_SE_cp_J_kgK'])
     def grid(data):
         return observed_cycle(model, data['time_s'], data['diagnostic_coordinates_NOT_OP'], 10.)
     delta = observed_drift(model, grid(raw), grid(compiled))
@@ -254,7 +254,8 @@ def load_interrupted_spatial(models, plan, plan_sha, build_sha, provenance):
         no_reset_or_warm_mapping=True, new_pair_observation_starts_without_prior_dense_trace=True)
 
 
-def arm(output, model, dll, build_sha, plan, plan_sha, provenance, qualify, recovery=None):
+def arm(output, model, dll, build_sha, plan, plan_sha, provenance, qualify, recovery=None, *,
+        factory=CompiledCaloric, reference_factory=PythonEvaluator):
     output.mkdir()
     contract = output/'cold_contract.json'; write(contract, model.c)
     program = ReservoirProgram(0., 10., plan['fixed_Tc_K'], plan['fixed_Tc_K'], model.bus_capacity[2])
@@ -264,7 +265,7 @@ def arm(output, model, dll, build_sha, plan, plan_sha, provenance, qualify, reco
         compiled_build_sha256=build_sha, fresh_C0_no_warm_state_import=recovery is None,
         same_arm_inherited_checkpoint=source, production_recovery_allowed=False))
     contract_sha = sha256(identity)
-    kernel = CompiledCaloric(model, dll)
+    kernel = factory(model, dll)
     state = independently_initialized(model) if recovery is None else recovery[0]
     entry = state['time_s']; entry_cycle = state['completed_cycles']
     latest, comparison, previous = None, None, None
@@ -276,7 +277,7 @@ def arm(output, model, dll, build_sha, plan, plan_sha, provenance, qualify, reco
             for i in range(entry_cycle+1, plan['max_completed_cycles_per_arm']+1):
                 advanced, raw, trace, row = programmed_cycle(model, kernel, program, state, plan['nominal_SE_cp_J_kgK'])
                 if i == 1 and qualify:
-                    comparison = certify_reference(output, model, program, state, raw, trace, row, plan)
+                    comparison = certify_reference(output, model, program, state, raw, trace, row, plan, reference_factory)
                 error = signed_mass_error(model, raw, state['time_s'], state['state'])
                 if error > 1e-15: raise ValueError('Original signed buffer mass integral failed at actual clocks')
                 grid = observed_cycle(model, raw['time_s'], raw['diagnostic_coordinates_NOT_OP'], row['time_s'])
