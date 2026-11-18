@@ -56,7 +56,7 @@ annotations
     [B,HB] : Side = right;
     C : Side = bottom;
     R : Side = top;
-    [p_A,p_B,T_A,T_B] : ExternalAccess = observe;
+    [x,p_A,p_B,T_A,T_B] : ExternalAccess = observe;
 end
 
 branches

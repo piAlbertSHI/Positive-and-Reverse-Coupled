@@ -16,7 +16,8 @@ function result=Run_HeatDriveECC_SECompliantBlows(repo,plan_path,plan_sha,folder
     parent=pwd;prev_path=path;restore=onCleanup(@() restore_path(parent,prev_path));
     mkdir(folder);diary(fullfile(folder,'matlab_diary.log'));diary_cleanup=onCleanup(@() diary('off'));
     config=Simulink.fileGenControl('getConfig');
-    restore_config=onCleanup(@() Simulink.fileGenControl('set','config',config));
+    restore_config=onCleanup(@() Simulink.fileGenControl('set', ...
+        'CacheFolder',config.CacheFolder,'CodeGenFolder',config.CodeGenFolder));
     Simulink.fileGenControl('set','CacheFolder',fullfile(folder,'cache'), ...
         'CodeGenFolder',fullfile(folder,'codegen'),'createDir',true);
     protected=fullfile(repo,'heatdrive_ecc_coupled_se21.slx');protected_hash=file_hash(protected);
@@ -151,7 +152,14 @@ end
 
 function change=replace_endpoint_actuators(model,piston,scratch,plan)
     before=Export_HeatDriveECC_TLConnectivity(model);[keys,labels]=nets(before);
-    expected=partition(keys,labels);new={};terminal={};
+    expected=partition(keys,labels);new={};terminal=cell(1,2);sinks=cell(1,2);targets=zeros(1,2);
+    for k=1:2
+        [terminal{k},~,targets(k),sinks{k}]=converter_source(plan.old_wire_plan(k).old_ideal_pressure_source,scratch);
+    end
+    for k=1:2
+        assert(isequal(sort(sinks{k}(:)),sort(targets(strcmp(terminal,terminal{k})).')), ...
+            'Only converters dedicated to the two retired pressure sources can be removed.');
+    end
     for k=1:2
         item=plan.old_wire_plan(k);port=char(item.new_piston_port);
         a=item.old_storage_port;source=item.old_ideal_pressure_source;
@@ -170,21 +178,21 @@ function change=replace_endpoint_actuators(model,piston,scratch,plan)
             idx=group{1};expected=setdiff(expected,{strjoin(sort(keys(idx)),'|')});
             detach_net(before.vertices(idx));
         end
-        terminal{k}=converter_source(source,scratch); %#ok<AGROW>
         buffer=a(1:end-2);
-        delete_block(source);delete_block(buffer);delete_block(terminal{k});
+        delete_block(source);delete_block(buffer);
         p=named_port(piston,port,scratch);
         restore_net(model,before.vertices,keys,old_buffer,p);
         restore_net(model,before.vertices,keys,joined,[]);
         new{end+1}=strjoin(sort([old_buffer(:);{[piston ':' port]}]),'|'); %#ok<AGROW>
         new{end+1}=strjoin(sort(joined),'|'); %#ok<AGROW>
     end
+    for block=unique(terminal),delete_block(block{1});end
     raw=Export_HeatDriveECC_TLConnectivity(model);
     [after_keys,after_labels]=nets(raw);
     assert(isequal(sort([expected(:);new(:)]),sort(partition(after_keys,after_labels))), ...
         'Unexpected change to the retained real TL wire partition.');
     change=struct('unchanged_all_other_TL_groups',true,'replaced_nets',{new}, ...
-        'retired_pressure_command_converters',{terminal},'actual_piston_geometry',piston, ...
+        'retired_pressure_command_converters',{unique(terminal)},'actual_piston_geometry',piston, ...
         'no_ideal_SE_pressure_source_remaining_at_old_positions',true);
 end
 
@@ -213,15 +221,20 @@ function restore_net(model,vertices,keys,group,extra)
     assert(numel(handles)>=2 && all(arrayfun(@(h)get_param(h,'Line')<0,handles)));
     for k=2:numel(handles),add_line(model,handles(1),handles(k),'autorouting','on');end
 end
-function [block,source]=converter_source(destination,scratch)
+function [block,source,target,sinks]=converter_source(destination,scratch)
     p=Map_HeatDriveECC_PhysicalPortHandles(destination,scratch);
     signal=p(~cellfun(@(x)strcmp(x.domain,'foundation.thermal_liquid.thermal_liquid'),p));
     assert(isscalar(signal),'Expected the unique physical-signal input of %s.',destination);
-    wire=get_param(signal{1}.handle,'Line');assert(wire>0);
+    target=signal{1}.handle;wire=get_param(target,'Line');assert(wire>0);
+    parent=get_param(wire,'LineParent');
+    while parent>0,wire=parent;parent=get_param(wire,'LineParent');end
     source=get_param(wire,'SrcPortHandle');assert(isscalar(source) && source>0);
-    assert(isequal(get_param(wire,'DstPortHandle'),signal{1}.handle));
     block=get_param(source,'Parent');
     assert(contains(get_param(block,'ReferenceBlock'),'Simulink-PS',IgnoreCase=true));
+    handles=get_param(block,'PortHandles');assert(isequal(handles.RConn,source));
+    ports=get_param(block,'PortConnectivity');p=ports(strcmp({ports.Type},'RConn1'));
+    assert(isscalar(p));sinks=p.DstPort(:);
+    assert(ismember(target,sinks),'Cannot prove the downstream typed signal branch.');
 end
 
 function taps=install_drive(model,piston,scratch)
@@ -249,8 +262,8 @@ function taps=install_drive(model,piston,scratch)
     taps=cell(1,6);
     for k=1:6
         leaf=sprintf('SE_PhysicalValve%d_PS',k);tap=[prefix leaf];
-        [converter,port]=converter_source([prefix valves{k}],scratch);
-        assert(strcmp(get_param(converter,'Unit'),'1'));
+        [converter,port,actual_valve,consumers]=converter_source([prefix valves{k}],scratch);
+        assert(strcmp(get_param(converter,'Unit'),'1') && isequal(actual_valve,consumers));
         add_block('nesl_utility/PS-Simulink Converter',tap,'Unit','1');
         p=get_param(tap,'PortHandles');assert(isscalar(p.LConn));add_line(model,port,p.LConn,'autorouting','on');
         add_line(model,[leaf '/1'],sprintf('SE_PhysicalValveInterlock/%d',k+1));
