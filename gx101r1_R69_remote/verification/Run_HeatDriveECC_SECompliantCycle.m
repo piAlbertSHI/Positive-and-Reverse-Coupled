@@ -25,6 +25,11 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
         assert(strcmpi(get_param(model,'FileName'),char(java.io.File(file).getCanonicalPath())));
         assert(strcmp(get_param(model,'Solver'),'ode3') && str2double(get_param(model,'FixedStep'))==.001 && ...
             strcmp(get_param(model,'SimulationMode'),'normal'));
+        rate_limited=isfield(spec,'rate_limit_plan_path');
+        assert(rate_limited==isfield(spec,'rate_limit_plan_sha256'));
+        if rate_limited
+            run.rate_limited=Install_HeatDriveECC_SERateLimitedPiston(repo,model,folder,spec,plan);
+        end
         declared=read_verified(fullfile(fileparts(case2.model_path),'public_target_subset.json'),case2.targets_sha256);
         assert(declared.no_private_simscape_state && all([declared.kept.source_time_s]==0) && ...
             declared.explicit_piston_start.x_start_m==0);
@@ -78,7 +83,7 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
             for name={'drive','workspace','sources','storage'}
                 try
                     switch name{1}
-                        case 'drive',traces=drive_traces(out.simlog,model);
+                        case 'drive',traces=drive_traces(out.simlog,model,rate_limited);
                         case 'workspace',traces=public_outputs(out,model,spec.workspace_signals);
                         case 'sources'
                             [traces,boundary]=source_traces(out.simlog,tl,thermal);
@@ -198,10 +203,11 @@ function [traces,registry]=source_traces(log,tl,thermal)
     assert(numel(items)==47 && sum(cellfun(@(b)strcmp(b.source_file,types{1}),items))==1);
     registry=struct('source_count',numel(items),'blocks',{items});
 end
-function traces=drive_traces(log,model)
+function traces=drive_traces(log,model,rate_limited)
     piston={'x','v','effort'};
     names={'p_','T_','volume_','cylinder_','elastic_volume_','rho_','u_','stored_mass_', ...
         'mass_offset_','stored_energy_','mdot_','Phi_','Q_','work_','face_rho_','elastic_energy_','fluid_energy_','auxiliary_energy_'};
+    if rate_limited,names=[names,{'wall_offset_','spring_pressure_','wall_rate_','damping_power_'}];end
     for side={'A','B'},piston=[piston,cellfun(@(n)[n side{1}],names,'UniformOutput',false)];end %#ok<AGROW>
     openings=arrayfun(@(k)sprintf('opening%d',k),1:6,'UniformOutput',false);
     traces=[node_traces(log,[model '/SE_CompliantSharedPiston'],piston), ...

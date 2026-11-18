@@ -1,6 +1,9 @@
 """Read the first continuous SE piston cycle, never as an accepted resume point."""
 import argparse
 import csv
+import hashlib
+import re
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -55,6 +58,46 @@ def liquid_cutover(old_groups, plan):
     return expected
 
 
+def check_producer(name, commit, digest):
+    if not re.fullmatch(r'[0-9a-f]{40}',commit):
+        raise ValueError('Require the exact execution commit')
+    path=Path(__file__).with_name(name)
+    rel=f'gx101r1_R69_remote/verification/{name}'
+    blob=subprocess.check_output(['git','-C',str(path.parents[2]),'show',f'{commit}:{rel}'])
+    if hashlib.sha256(blob).hexdigest().upper()!=digest:
+        raise ValueError('Execution source does not match the committed producer: '+name)
+
+
+def rate_limit_contract(execution,spec,plan):
+    recorded=execution.get('rate_limited')
+    if recorded is None:
+        if 'rate_limit_plan_path' in spec or 'rate_limit_plan_sha256' in spec:
+            raise ValueError('No physical piston replacement in the registered rate-limited execution')
+        return None
+    proposal=verified(Path(spec['rate_limit_plan_path']),spec['rate_limit_plan_sha256'])
+    old=verified(Path(proposal['baseline_execution_path']),proposal['baseline_execution_sha256'])
+    baseline=verified(Path(proposal['baseline_readback_path']),proposal['baseline_readback_sha256'])
+    frozen=Path(__file__).parents[1]/'outputs_storage_audit/SE_compliant_C1_20261118/preregistered_cycle.json'
+    prior_spec=verified(frozen,old['contract_sha256'])
+    current_spec={k:v for k,v in spec.items() if k not in ('rate_limit_plan_path','rate_limit_plan_sha256')}
+    if (not metadata_equal(prior_spec,current_spec) or not baseline['C1_observed_scope_pass']
+            or baseline['execution_sha256']!=proposal['baseline_execution_sha256']
+            or old['r8_source_model_sha256']!=execution['r8_source_model_sha256']
+            or not metadata_equal(old['execution_numerics'],execution['execution_numerics'])
+            or recorded['plan_sha256']!=spec['rate_limit_plan_sha256']
+            or recorded['source']!='ecc_se_rate.damped_piston'
+            or recorded['source_sha256']!=proposal['component_sha256']
+            or recorded['time_constant_s']!=proposal['time_constant_s'] or proposal['time_constant_s']<=0.
+            or recorded['cold_wall_offsets_m3']!=[0,0]
+            or set(recorded['unchanged_typed_neighbors'])!={'A','B','C','HA','HB','R'}
+            or proposal['preserved_static_compliance_m3_Pa']!=plan['compliance_m3_Pa']
+            or sha256(Path(proposal['component_path']))!=proposal['component_sha256']
+            or sha256(Path(recorded['library_path']))!=recorded['library_sha256']):
+        raise ValueError('Rate-only matched-pair installation or evidence mismatch')
+    check_producer('Install_HeatDriveECC_SERateLimitedPiston.m',execution['execution_commit'],recorded['installer_sha256'])
+    return dict(tau=proposal['time_constant_s'],baseline=baseline,baseline_sha256=proposal['baseline_readback_sha256'])
+
+
 def load_cycle(execution, digest, contract_file):
     e = verified(execution,digest)
     spec = verified(contract_file,e['contract_sha256'])
@@ -62,10 +105,11 @@ def load_cycle(execution, digest, contract_file):
             or e['stop_event']!='ReachedStopTime' or e['OP_imported_or_saved'] or e['restart_eligible']
             or e['window_s']!=[0,10] or e['r8_readback_sha256']!=spec['r8_readback_sha256']):
         raise ValueError('Require a fresh uninterrupted native C1, not a promoted partial run')
-    producer=Path(__file__).with_name('Run_HeatDriveECC_SECompliantCycle.m')
-    if sha256(producer)!=e['producer_sha256'] or sha256(Path(e['model_path']))!=e['model_sha256']:
-        raise ValueError('Changed effective model or execution code')
+    check_producer('Run_HeatDriveECC_SECompliantCycle.m',e['execution_commit'],e['producer_sha256'])
+    if sha256(Path(e['model_path']))!=e['model_sha256']:
+        raise ValueError('Changed effective model')
     plan=verified(Path(spec['blow_plan_path']),spec['blow_plan_sha256'])
+    rate=rate_limit_contract(e,spec,plan)
     init=verified(Path(spec['initialization_path']),spec['initialization_sha256'])
     base=Path(plan['source_root'])
     old=verified(base/'CV_contract.json',spec['original_CV_sha256'])
@@ -118,7 +162,7 @@ def load_cycle(execution, digest, contract_file):
     design=verified(Path(design_src['design_file']),design_src['design_sha256'])
     d=dict(model=MODEL,time=time,contract=c,options=options,tl=tl,thermal=thermal,native=packets['storage'],
         workspace=packets['workspace'],sources=packets['sources'],drive=packets['drive'],boundary=boundary,
-        assignment=ab,parameters=properties,tables={n:energy_tables(p) for n,p in properties.items()})
+        assignment=ab,parameters=properties,tables={n:energy_tables(p) for n,p in properties.items()},rate_limited=rate)
     return e,d,plan,init,design,[sorted(g) for g in new_liquid]
 
 
@@ -126,7 +170,29 @@ def scalar(data,block,name,unit):
     r=data['drive'][block,name];t=data['time']
     if not np.array_equal(r['time_s'],t) or r['values'].shape!=(len(t),1):
         raise ValueError('New piston or drive moved off the common scalar clock')
+    if unit=='W' and r['unit']=='kg*m^2/s^3':
+        return r['values'][:,0]
     return scalar_with_elastic_units(r['values'][:,0],r['unit'],unit)
+
+
+def wall_balance(t,p,spring,wall,rate,damping,C,tau,p0):
+    dt=np.diff(t);dv=np.diff(wall)
+    storage=.5*(spring[:-1]+spring[1:])*dv
+    numerical=.5*dv**2/C
+    dissipated=dt*damping[1:]
+    row=dict(initial_offset_abs_m3=float(abs(wall[0])),minimum_damping_power_W=float(damping.min()),
+        spring_pressure_equation_abs_max_Pa=float(abs(spring-p0-wall/C).max()),
+        damping_rate_equation_abs_max_m3_s=float(abs(rate-(p-spring)*C/tau).max()),
+        damping_power_equation_abs_max_W=float(abs(damping-(p-spring)*rate).max()),
+        wall_BE_step_abs_residual_max_m3=float(abs(dv-dt*rate[1:]).max()),
+        physical_damping_heat_inside_stock_J=float(dissipated.sum()),
+        backward_euler_spring_work_defect_not_physical_heat_J=float(numerical.sum()),
+        elastic_plus_damping_work_partition_max_error_J=float(abs(p[1:]*dv-storage-dissipated-numerical).max()))
+    row['passive_wall_balance_pass']=(row['initial_offset_abs_m3']<=1e-14 and row['minimum_damping_power_W']>=-1e-12
+        and row['spring_pressure_equation_abs_max_Pa']<=1e-3 and row['damping_rate_equation_abs_max_m3_s']<=1e-13
+        and row['damping_power_equation_abs_max_W']<=1e-8 and row['wall_BE_step_abs_residual_max_m3']<=1e-14
+        and row['elastic_plus_damping_work_partition_max_error_J']<=1e-8)
+    return row
 
 
 def compliant_terms(data,plan,init):
@@ -148,20 +214,25 @@ def compliant_terms(data,plan,init):
         t0,p0,m0,k,aux=(plan[key][j] for key in ('initial_temperature_K','initial_pressure_Pa','initial_mass_kg',
                                                'compliance_m3_Pa','old_auxiliary_capacity_J_K'))
         geometry=plan['cylinder_dead_volume_m3']+plan['piston_area_m2']*((plan['physical_maximum_stroke_m']-x) if j==0 else x)
-        elasticity=plan['cases'][0]['charged_compliance_volume_m3'][j]+k*(p-p0)
+        rate_info=data['rate_limited'];damper={};spring=p;wall=k*(p-p0)
+        if rate_info is not None:
+            spring,wall=g('spring_pressure','Pa'),g('wall_offset','m^3')
+            damper=wall_balance(t,p,spring,wall,g('wall_rate','m^3/s'),g('damping_power','W'),k,rate_info['tau'],p0)
+        elasticity=plan['cases'][0]['charged_compliance_volume_m3'][j]+wall
         coordinates=np.column_stack((T,p));mass_law=table['rho'](coordinates)*(geometry+elasticity)
-        energy_law=M*table['u'](coordinates)+.5*k*p*p+aux*(T-t0)
+        energy_law=M*table['u'](coordinates)+.5*k*spring*spring+aux*(T-t0)
         name=PISTON+':'+side
         stocks.append(dict(path=name,kind='Compliant piston stock',basis='M*u + elastic preload-inclusive energy + prior auxiliary heat capacity',
             U=E,M=M,dE=np.diff(E),dM=np.diff(M),power=incoming,mdot=q))
         locals_.append(dict(path=name, **ledger(t,M,E,q,incoming),
             mass_definition_error_kg=float(abs(M-mass_law).max()),energy_definition_error_J=float(abs(E-energy_law).max()),
-            elastic_pressure_work_error_J=float(abs(np.diff(Eel)-.5*(p[:-1]+p[1:])*np.diff(elasticity)).max()),
+            volume_definition_error_m3=float(abs(V-geometry-elasticity).max()),
+            elastic_pressure_work_error_J=float(abs(np.diff(Eel)-.5*(spring[:-1]+spring[1:])*np.diff(elasticity)).max()),
             initial_pressure_error_Pa=float(abs(p[0]-p0)),
             initial_energy_error_J=float(abs(E[0]-init['initial_total_energy_J'][j])),
             initial_mass=compare_initial(M[0],m0),initial_temperature=compare_initial(T[0],t0),
             elasticity_min_m3=float(elasticity.min()),isolated_heat_abs_max_W=float(abs(g('Q','W')).max()),
-            pressure_min_max_Pa=[float(p.min()),float(p.max())],temperature_min_max_K=[float(T.min()),float(T.max())]))
+            pressure_min_max_Pa=[float(p.min()),float(p.max())],temperature_min_max_K=[float(T.min()),float(T.max())],**damper))
         initial.append(dict(unit='K',path=name,**compare_initial(T[0],t0)))
         volumes.append(q/g('face_rho','kg/m^3'));drives.append(w)
     pos_error=float(abs(x-x[0]-np.r_[0.,np.cumsum(np.diff(t)*v[1:])]).max())
@@ -210,6 +281,26 @@ def stage_flow(data, core, stage_id, elapsed):
                          signed_stage_integral_kg=right_integral(t[round(1000*a):round(1000*z)+1],sig[round(1000*a):round(1000*z)+1]),
                          inactive_SE_route_relative=cross,local_flow_gate_pass=q and cross_ok))
     return cols,all(checks)
+
+
+def rate_comparison(rate_info,flows,local,plan,observed_pass):
+    differences=[]
+    for group in ('measured_original_clock_gate','explicit_boundary_sample_gate'):
+        for k in (1,3):
+            old=rate_info['baseline']['settled_flow'][k][group];new=flows[k][group]
+            if old['samples']!=new['samples'] or old['instantaneous_limit']!=new['instantaneous_limit'] or old['RMS_limit']!=new['RMS_limit']:
+                raise ValueError('Flow comparison requires the same point ownership and gate thresholds')
+            fields=('max_abs_relative_error','RMS_relative_error')
+            differences.append(dict(clock=group,stage=k+1,baseline={key:old[key] for key in fields},
+                rate_limited={key:new[key] for key in fields},both_improved=all(new[key]<old[key] for key in fields)))
+    lo,hi=plan['design_corridor_Pa']
+    P=[min(r['pressure_min_max_Pa'][0] for r in local),max(r['pressure_min_max_Pa'][1] for r in local)]
+    design=lo<=P[0] and P[1]<=hi
+    return dict(baseline_readback_sha256=rate_info['baseline_sha256'],time_constant_s=rate_info['tau'],
+        two_blow_flow= differences,pressure_design_corridor_Pa=[lo,hi],observed_pressure_min_max_Pa=P,
+        in_design_corridor=design,admitted_as_single_cycle_rate_intervention=(observed_pass and design
+            and all(x['both_improved'] for x in differences)),
+        geometry_or_1_7_utilization_changed=False,periodic_or_performance_qualified=False)
 
 
 def separated_budget(balance,bridge,pump,se_shaft):
@@ -299,6 +390,10 @@ def examine(execution,digest,contract_file,output):
         global_port_source_identity=balance['source_component_identity_max_abs_W']<=1e-8,
         global_expanded_thermal_endpoint=abs(energy['conserved_expanded_thermal_endpoint_residual_J'])<=1e-8,
         constitutive_force_displacement=heat_bridge['force_and_displacement_checks_pass'])
+    rate=d['rate_limited']
+    if rate is not None:
+        checks['two_independent_passive_wall_balances']=all(r['passive_wall_balance_pass'] and r['volume_definition_error_m3']<=1e-13
+                                                          for r in local)
     output.mkdir(parents=True)
     w=output/'window_signals.csv'
     with w.open('x',encoding='utf-8',newline='') as out:
@@ -320,6 +415,8 @@ def examine(execution,digest,contract_file,output):
         geometric_stroke_contract=dict(nominal_utilization=1.7,registered_geometry_limit_mL=1e6*expected_volume,
             observed_utilization=1.7/ratio,height_multiplier_for_full_sweep=ratio,not_a_pressure_or_flow_prediction=True),
         phase_terminal_single_cycle_difference_is_not_same_phase_periodicity=True,figure_source_csv_sha256=sha256(w))
+    if rate is not None:
+        record['rate_intervention_comparison']=rate_comparison(rate,flows,local,plan,all(checks.values()))
     write(output/'continuous_C1_review.json',record)
     return record
 
