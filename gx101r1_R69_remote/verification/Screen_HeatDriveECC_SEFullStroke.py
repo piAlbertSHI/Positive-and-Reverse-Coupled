@@ -229,19 +229,26 @@ def cone_solve(cost,equalities,linear,norms,bounds):
         else:
             if lo is not None:A.append(-row);rhs_a.append(-lo)
             if hi is not None:A.append(row);rhs_a.append(hi)
-    blocks=[np.asarray(E),np.asarray(A)];rhs=[np.asarray(rhs_e),np.asarray(rhs_a)]
-    cones=[clarabel.ZeroConeT(len(E)),clarabel.NonnegativeConeT(len(A))]
+    EA=np.asarray(E);eb=np.asarray(rhs_e);AA=np.asarray(A);ab=np.asarray(rhs_a)
+    # Remove trivial inactive samples; normalize all mixed-unit linear rows.
+    keep=(np.abs(AA).max(axis=1)>0.)|(ab<0.)
+    AA=AA[keep];ab=ab[keep]
+    scale=np.maximum(1.,np.maximum(np.abs(AA).max(axis=1),abs(ab)))
+    blocks=[EA,AA/scale[:,None]];rhs=[eb,ab/scale]
+    cones=[clarabel.ZeroConeT(len(E)),clarabel.NonnegativeConeT(len(AA))]
     for K,c,limit in norms:
         # QR reduces the SOC dimension exactly; no sample is dropped from the RMS.
         R=np.linalg.qr(np.column_stack((K,c)),mode='r')
-        matrix=np.pad(-R[:,:K.shape[1]],((1,0),(0,n-K.shape[1])))
-        blocks.append(matrix);rhs.append(np.r_[limit,R[:,-1]])
+        matrix=np.pad(-R[:,:K.shape[1]]/limit,((1,0),(0,n-K.shape[1])))
+        blocks.append(matrix);rhs.append(np.r_[1.,R[:,-1]/limit])
         cones.append(clarabel.SecondOrderConeT(len(matrix)))
     settings=clarabel.DefaultSettings();settings.verbose=False;settings.max_threads=1;settings.max_iter=160
     solver=clarabel.DefaultSolver(sparse.csc_matrix((n,n)),cost,sparse.csc_matrix(np.vstack(blocks)),np.concatenate(rhs),cones,settings)
     result=solver.solve()
-    return np.asarray(result.x),dict(cone_status=str(result.status),cone_iterations=int(result.iterations),
-                                  primal_residual=float(result.r_prim),dual_residual=float(result.r_dual))
+    x=np.asarray(result.x)
+    return x,dict(cone_status=str(result.status),cone_iterations=int(result.iterations),
+        primal_residual=float(result.r_prim),dual_residual=float(result.r_dual),
+        direct_max_eq_defect=float(abs(EA@x-eb).max()),direct_max_inequality_defect=float((AA@x-ab).max(initial=0.)))
 
 
 def screen_limits(plan,reserve,pressure_pad=25e3,rms_target=.045):
@@ -299,7 +306,8 @@ def choose(exchanges,paths,x0,plan,basis,accel_cap=None,minimize='volume',target
         z,solver=cone_solve(amplitude,(equality,np.zeros(2)),(A,b),norm_specs,bounds)
         if solver['cone_status'] not in ('Solved','AlmostSolved'):
             return None,dict(**solver,reserve=reserve,fixed_accel_cap=accel_cap,trust_Pa=trust_Pa)
-        if solver['primal_residual']>1e-6 or not np.isfinite(z).all() or z[:n].min()<-1e-6:
+        if (not np.isfinite(z).all() or max(solver['direct_max_eq_defect'],solver['direct_max_inequality_defect'])>1e-6
+                or z[:n].min()<-1e-6):
             return None,dict(**solver,message='No admissible convex solution within numerical residual limits')
         w=np.maximum(z[:n],0.);added=False;worst=0.
         for j,(K,c,low,high) in enumerate(peak_specs):
