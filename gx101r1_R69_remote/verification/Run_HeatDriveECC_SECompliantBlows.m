@@ -91,11 +91,12 @@ function row=run_case(model,frozen,folder,source_block,original_targets,options,
         cd(folder);assert(~bdIsLoaded(model));load_system(file);
         cleanup=onCleanup(@() close_system(model,0));
         assert(strcmpi(get_param(model,'FileName'),char(java.io.File(file).getCanonicalPath())));
+        original_wires=Export_HeatDriveECC_TLConnectivity(model);
         scratch='ecc_SE_compliant_stage_map';assert(~bdIsLoaded(scratch));new_system(scratch);
         scratch_cleanup=onCleanup(@() close_system(scratch,0));
         x=[model '/SE_CompliantSharedPiston'];add_block(source_block,x,'Position',[520 420 645 505]);
         configure_inventory(x,plan,trial);
-        change=replace_endpoint_actuators(model,x,scratch,plan);
+        change=replace_endpoint_actuators(model,x,scratch,plan,original_wires,folder);
         change.valve_signal_witness=install_drive(model,x,scratch);
         write_json(fullfile(folder,'native_wire_change.json'),change);
         row.wire_change_sha256=file_hash(fullfile(folder,'native_wire_change.json'));
@@ -150,8 +151,8 @@ function configure_inventory(path,plan,trial)
     end
 end
 
-function change=replace_endpoint_actuators(model,piston,scratch,plan)
-    before=Export_HeatDriveECC_TLConnectivity(model);[keys,labels]=nets(before);
+function change=replace_endpoint_actuators(model,piston,scratch,plan,before,folder)
+    [keys,labels]=nets(before);
     [~,hydraulic]=nets(before,true);
     expected=partition(keys,labels);new={};terminal=cell(1,2);sinks=cell(1,2);targets=zeros(1,2);
     for k=1:2
@@ -194,8 +195,13 @@ function change=replace_endpoint_actuators(model,piston,scratch,plan)
     for block=unique(terminal),delete_block(block{1});end
     raw=Export_HeatDriveECC_TLConnectivity(model);
     [after_keys,after_labels]=nets(raw);
-    assert(isequal(sort([expected(:);new(:)]),sort(partition(after_keys,after_labels))), ...
-        'Unexpected change to the retained real TL wire partition.');
+    expected=sort([expected(:);new(:)]);actual=partition(after_keys,after_labels);
+    if ~isequal(expected,sort(actual))
+        difference=struct('missing_expected_nets',{setdiff(expected,actual)}, ...
+            'unexpected_native_nets',{setdiff(actual,expected)});
+        write_json(fullfile(folder,'FAILED_TL_wiring_comparison.json'),difference);
+        error('HeatDriveECC:UnexpectedNativeTLWiring','The original/candidate wire partitions differ; see terminal evidence.');
+    end
     assert(isequal(hierarchy_pairs(before),hierarchy_pairs(raw)),'Do not rewire the internal subsystem bridge.');
     change=struct('unchanged_all_other_TL_groups',true,'unchanged_hierarchy_bridges',true,'replaced_nets',{new}, ...
         'retired_pressure_command_converters',{unique(terminal)},'actual_piston_geometry',piston, ...
