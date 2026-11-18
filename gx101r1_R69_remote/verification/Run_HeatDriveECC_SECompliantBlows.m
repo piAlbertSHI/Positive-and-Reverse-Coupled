@@ -7,11 +7,6 @@ function result=Run_HeatDriveECC_SECompliantBlows(repo,plan_path,plan_sha,folder
         ~plan.production_recovery_allowed && ~plan.long_chain_seed_eligible);
     v=fullfile(repo,'verification');addpath(repo,v);
     assert(plan.model_installed_valve_open_min==.999 && plan.other_route_max==.001);
-    forward=[1 1 1 0 0 0];reverse=1-forward;
-    assert(HeatDriveECC_SEValveInterlock(1,forward)==1 && HeatDriveECC_SEValveInterlock(-1,reverse)==-1);
-    assert(HeatDriveECC_SEValveInterlock(1,reverse)==0 && HeatDriveECC_SEValveInterlock(-1,forward)==0 && ...
-        HeatDriveECC_SEValveInterlock(1,[1 1 .98 0 0 0])==0 && ...
-        HeatDriveECC_SEValveInterlock(1,[1 1 1 .02 0 0])==0);
     [status,head]=system(sprintf('git -C "%s" rev-parse HEAD',repo));assert(status==0);
     parent=pwd;prev_path=path;restore=onCleanup(@() restore_path(parent,prev_path));
     mkdir(folder);diary(fullfile(folder,'matlab_diary.log'));diary_cleanup=onCleanup(@() diary('off'));
@@ -23,10 +18,11 @@ function result=Run_HeatDriveECC_SECompliantBlows(repo,plan_path,plan_sha,folder
     protected=fullfile(repo,'heatdrive_ecc_coupled_se21.slx');protected_hash=file_hash(protected);
     model='heatdrive_ecc_coupled_se21';frozen=fullfile(plan.source_root,[model '.slx']);
     ssc=fullfile(v,'simscape_SE_compliant_piston','+ecc_se_compliance','compliant_piston.ssc');
+    drive_src=fullfile(fileparts(ssc),'interlocked_drive.ssc');
     result=struct('schema','ecc_native_SE_passive_compliant_execution_v1','execution_commit',strtrim(head), ...
         'plan_sha256',plan_sha,'producer_sha256',file_hash([mfilename('fullpath') '.m']), ...
         'protected_model_sha256',protected_hash,'piston_sha256',file_hash(ssc), ...
-        'valve_interlock_sha256',file_hash(fullfile(v,'HeatDriveECC_SEValveInterlock.m')), ...
+        'valve_interlock_sha256',file_hash(drive_src), ...
         'cases',{{}},'collection_complete',false,'failure','','matlab_version',version, ...
         'private_OP_loaded',false,'operating_point_saved',false,'production_recovery_allowed',false, ...
         'continuous_cycle_executed',false,'outer_solve_eligible',false,'Table4_eligible',false);
@@ -54,17 +50,18 @@ function result=Run_HeatDriveECC_SECompliantBlows(repo,plan_path,plan_sha,folder
         source=load(options_path,'options');options=source.options;
         assert(strcmp(options.model_name,model));
         build=fullfile(folder,'component_build');package=fullfile(build,'+ecc_se_compliance');mkdir(package);
-        copyfile(ssc,package);cd(build);ssc_build('ecc_se_compliance');addpath(build);
+        copyfile(ssc,package);copyfile(drive_src,package);cd(build);ssc_build('ecc_se_compliance');addpath(build);
         lib='ecc_se_compliance_lib';load_system(lib);library_cleanup=onCleanup(@() close_system(lib,0));
         lib_path=get_param(lib,'FileName');result.component_library_path=lib_path;
         result.component_library_sha256=file_hash(lib_path);
         b=setdiff(find_system(lib,'SearchDepth',1,'Type','Block'),{lib});
         selected=b(cellfun(@(p)strcmp(get_param(p,'SourceFile'),'ecc_se_compliance.compliant_piston'),b));
-        assert(isscalar(selected));
+        drives=b(cellfun(@(p)strcmp(get_param(p,'SourceFile'),'ecc_se_compliance.interlocked_drive'),b));
+        assert(isscalar(selected) && isscalar(drives));
         load_system('fl_lib');load_system('nesl_utility');
         for trial=plan.cases(:).'
             case_folder=fullfile(folder,sprintf('stage%d',trial.stage));mkdir(case_folder);
-            row=run_case(model,frozen,case_folder,selected{1},targets.targets,options,plan,trial);
+            row=run_case(model,frozen,case_folder,selected{1},drives{1},targets.targets,options,plan,trial);
             result.cases{end+1}=row;
             if ~row.complete
                 result.failure=row.failure;break
@@ -82,7 +79,7 @@ function result=Run_HeatDriveECC_SECompliantBlows(repo,plan_path,plan_sha,folder
     assert(result.collection_complete,'HeatDriveECC:SECompliantBilateralBlowsIncomplete','%s',result.failure);
 end
 
-function row=run_case(model,frozen,folder,source_block,original_targets,options,plan,trial)
+function row=run_case(model,frozen,folder,source_block,drive_block,original_targets,options,plan,trial)
     row=struct('stage',trial.stage,'start_s',trial.start_s,'stop_s',trial.stop_s,'wall_s',0., ...
         'complete',false,'failure','','cold_public_initialization_not_restart',true);
     wall=tic;
@@ -97,7 +94,7 @@ function row=run_case(model,frozen,folder,source_block,original_targets,options,
         x=[model '/SE_CompliantSharedPiston'];add_block(source_block,x,'Position',[520 420 645 505]);
         configure_inventory(x,plan,trial);
         change=replace_endpoint_actuators(model,x,scratch,plan,original_wires,folder);
-        change.valve_signal_witness=install_drive(model,x,scratch);
+        change.valve_signal_witness=install_drive(model,x,drive_block,scratch);
         write_json(fullfile(folder,'native_wire_change.json'),change);
         row.wire_change_sha256=file_hash(fullfile(folder,'native_wire_change.json'));
         clear scratch_cleanup
@@ -124,13 +121,21 @@ function row=run_case(model,frozen,folder,source_block,original_targets,options,
         fprintf('SCIENTIFIC_SEGMENT_START stage=%d absolute_s=%.5g..%.5g\n',trial.stage,trial.start_s,trial.stop_s);
         t=tic;out=sim(input);row.wall_s=toc(t);
         row.stop_event=out.SimulationMetadata.ExecutionInfo.StopEvent;
+        if ismember('simlog',out.who)
+            try
+                traces=read_measurements(out,model);
+                packet=Pack_HeatDriveECC_TraceColumns(traces); %#ok<NASGU>
+                row.packet_path=fullfile(folder,'bounded_actuator_observations.mat');
+                save(row.packet_path,'packet','-v7');row.packet_sha256=file_hash(row.packet_path);
+                row.signal_count=numel(traces);
+            catch capture
+                row.capture_failure=getReport(capture,'extended','hyperlinks','off');
+            end
+        end
         assert(isempty(out.ErrorMessage),'Native stage %d: %s',trial.stage,out.ErrorMessage);
         assert(strcmp(row.stop_event,'ReachedStopTime'));
-        traces=read_measurements(out,model);
-        packet=Pack_HeatDriveECC_TraceColumns(traces); %#ok<NASGU>
-        row.packet_path=fullfile(folder,'bounded_actuator_observations.mat');
-        save(row.packet_path,'packet','-v7');row.packet_sha256=file_hash(row.packet_path);
-        row.signal_count=numel(traces);row.complete=true;
+        assert(isfield(row,'packet_sha256'),'The completed native stage has no qualified observation packet.');
+        row.complete=true;
         clear out packet traces observer cleanup
     catch exception
         row.failure=getReport(exception,'extended','hyperlinks','off');
@@ -261,49 +266,30 @@ function dst=peers(block,type)
     assert(all(dst>0) && numel(unique(dst))==numel(dst));
 end
 
-function taps=install_drive(model,piston,scratch)
+function taps=install_drive(model,piston,drive_block,scratch)
     prefix=[model '/'];drive=[prefix 'SE_SharedMechanicalDrive'];reference=[prefix 'SE_MechanicalReference'];
-    add_block(sprintf('fl_lib/Mechanical/Mechanical Sources/Ideal Translational\nVelocity Source'),drive);
+    add_block(drive_block,drive);
     add_block(sprintf('fl_lib/Mechanical/Translational Elements/Mechanical\nTranslational\nReference'),reference);
     simscape.addConnection(piston,'R',drive,'R');simscape.addConnection(piston,'C',drive,'C');
     p=simscape.connectionPortProperties(reference);assert(isscalar(p));simscape.addConnection(piston,'C',reference,p.Name);
-    request=[prefix 'SE_Request'];gate=[prefix 'SE_PhysicalValveInterlock'];
+    request=[prefix 'SE_Request'];
     add_block('simulink/Sources/From Workspace',request,'VariableName','SE_compliant_requested_velocity', ...
         'Interpolate','on','OutputAfterFinalValue','Holding final value');
-    add_block('simulink/User-Defined Functions/MATLAB Function',gate);
-    chart=find(sfroot,'-isa','Stateflow.EMChart','Path',gate);assert(isscalar(chart));
-    chart.Script=sprintf(['function v=physical_gate(request,l1,l2,l3,l4,l5,l6)\n' ...
-        'v=HeatDriveECC_SEValveInterlock(request,[l1,l2,l3,l4,l5,l6]);\nend\n']);
-    mux=[prefix 'SE_ActualCommandWitness'];
-    add_block('simulink/Signal Routing/Mux',mux,'Inputs','8');
-    add_block('simulink/Sinks/To Workspace',[prefix 'SE_ActuationLog'],'VariableName','ecc_SE_actuation_actual', ...
-        'SaveFormat','Structure With Time','MaxDataPoints','inf','Decimation','1');
-    add_line(model,'SE_ActualCommandWitness/1','SE_ActuationLog/1');
-    add_line(model,'SE_Request/1','SE_PhysicalValveInterlock/1');
-    add_line(model,'SE_Request/1','SE_ActualCommandWitness/1');
-    add_line(model,'SE_PhysicalValveInterlock/1','SE_ActualCommandWitness/2');
+    mapped=Map_HeatDriveECC_PhysicalPortHandles(drive,scratch);
     valves={'V1_cold_inlet','V2_hot_return','V3_sma_to_hot','V4_hot_inlet','V5_cold_return','V6_sma_to_chip_cold'};
     taps=cell(1,6);
     for k=1:6
-        leaf=sprintf('SE_PhysicalValve%d_PS',k);tap=[prefix leaf];
-        witness=[prefix sprintf('SE_PhysicalValve%d_Unity',k)];
         [converter,port,actual_valve,consumers]=converter_source([prefix valves{k}],scratch);
         assert(strcmp(get_param(converter,'Unit'),'1') && isequal(actual_valve,consumers));
-        % Simscape prohibits directly joining two converter blocks.
-        add_block('fl_lib/Physical Signals/Functions/PS Gain',witness,'gain','1','gain_unit','1');
-        assert(strcmp(get_param(witness,'SourceFile'),'foundation.signal.functions.gain'));
-        add_line(model,port,named_port(witness,'I',scratch),'autorouting','on');
-        add_block('nesl_utility/PS-Simulink Converter',tap,'Unit','1');
-        p=get_param(tap,'PortHandles');assert(isscalar(p.LConn));
-        add_line(model,named_port(witness,'O',scratch),p.LConn,'autorouting','on');
-        add_line(model,[leaf '/1'],sprintf('SE_PhysicalValveInterlock/%d',k+1));
-        add_line(model,[leaf '/1'],sprintf('SE_ActualCommandWitness/%d',k+2));
-        taps{k}=struct('valve',valves{k},'physical_signal_from',converter,'unity_gain_block',witness,'observation_tap',tap);
+        key=sprintf('l%d',k);dest=mapped(cellfun(@(x)strcmp(x.name,key),mapped));
+        assert(isscalar(dest));d=dest{1};add_line(model,port,d.handle,'autorouting','on');
+        assert(isequal(sort(peers(drive,[d.side num2str(d.index)])),sort([port;actual_valve])));
+        taps{k}=struct('valve',valves{k},'physical_signal_from',converter,'drive_input',key);
     end
     add_block('nesl_utility/Simulink-PS Converter',[prefix 'SE_ActualVelocityPS'],'Unit','m/s','FilteringAndDerivatives','zero');
-    add_line(model,'SE_PhysicalValveInterlock/1','SE_ActualVelocityPS/1');
+    add_line(model,'SE_Request/1','SE_ActualVelocityPS/1');
     p=get_param([prefix 'SE_ActualVelocityPS'],'PortHandles');assert(isscalar(p.RConn));
-    add_line(model,p.RConn,named_port(drive,'S',scratch),'autorouting','on');
+    add_line(model,p.RConn,named_port(drive,'request',scratch),'autorouting','on');
 end
 
 function [point,kept]=cold_targets(original,plan)
@@ -330,7 +316,9 @@ function traces=read_measurements(out,model)
         'mass_offset_','stored_energy_','mdot_','Phi_','Q_','work_','face_rho_', ...
         'elastic_energy_','fluid_energy_','auxiliary_energy_'};
     for side={'A','B'},p=[p,cellfun(@(x)[x side{1}],stems,'UniformOutput',false)];end %#ok<AGROW>
-    traces={};groups={'SE_CompliantSharedPiston','SE_SharedMechanicalDrive'};fields={p,{'f','v'}};
+    openings=arrayfun(@(k)sprintf('opening%d',k),1:6,'UniformOutput',false);
+    traces={};groups={'SE_CompliantSharedPiston','SE_SharedMechanicalDrive'};
+    fields={p,[{'f','v','requested_speed'},openings]};
     for k=1:2
         block=[model '/' groups{k}];node=simscape.logging.findNode(out.simlog,block);assert(~isempty(node));
         for name=fields{k}
@@ -338,9 +326,9 @@ function traces=read_measurements(out,model)
             traces{end+1}=row(block,name{1},unit,t,y); %#ok<AGROW>
         end
     end
-    signals={'ecc_SE_actuation_actual','mass_flow_v1_cold_inlet_kgps','mass_flow_v3_sma_to_hot_kgps', ...
+    signals={'mass_flow_v1_cold_inlet_kgps','mass_flow_v3_sma_to_hot_kgps', ...
         'mass_flow_v4_hot_inlet_kgps','mass_flow_v6_sma_to_chip_cold_kgps','cv_chex_a_T_K','cv_chex_b_T_K'};
-    units={'mixed','kg/s','kg/s','kg/s','kg/s','K','K'};
+    units={'kg/s','kg/s','kg/s','kg/s','K','K'};
     for k=1:numel(signals)
         s=out.get(signals{k});assert(isstruct(s) && isfield(s,'time'));
         y=squeeze(s.signals.values);

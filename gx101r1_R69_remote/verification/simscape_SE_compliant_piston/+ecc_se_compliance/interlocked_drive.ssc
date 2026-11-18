@@ -1,0 +1,52 @@
+component interlocked_drive
+% Ideal motion source. Read the actual six valve PS inputs in the physical domain.
+nodes
+    C = foundation.mechanical.translational.translational;
+    R = foundation.mechanical.translational.translational;
+end
+
+inputs
+    request = {0,'m/s'};
+    l1 = {0,'1'};
+    l2 = {0,'1'};
+    l3 = {0,'1'};
+    l4 = {0,'1'};
+    l5 = {0,'1'};
+    l6 = {0,'1'};
+end
+
+variables (Access = protected)
+    f = {0,'N'};
+end
+
+annotations
+    R : Side = top;
+    C : Side = bottom;
+    [request,l1,l2,l3,l4,l5,l6] : Side = left;
+end
+
+branches
+    f : R.f -> C.f;
+end
+
+intermediates (Access = private)
+    v = R.v-C.v;
+    requested_speed = request;
+    opening1 = l1;
+    opening2 = l2;
+    opening3 = l3;
+    opening4 = l4;
+    opening5 = l5;
+    opening6 = l6;
+end
+
+equations
+    if request>0 && l1>=.999 && l2>=.999 && l3>=.999 && l4<=.001 && l5<=.001 && l6<=.001
+        v == request;
+    elseif request<0 && l4>=.999 && l5>=.999 && l6>=.999 && l1<=.001 && l2<=.001 && l3<=.001
+        v == request;
+    else
+        v == {0,'m/s'};
+    end
+end
+end
