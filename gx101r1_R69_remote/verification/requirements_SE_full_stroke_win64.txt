@@ -1,0 +1,2 @@
+# Optional, isolated only. Used for the diagnostic cone projection, not MATLAB or continuation.
+clarabel==0.11.1 --hash=sha256:557d5148a4377ae1980b65d00605ae870a8f34f95f0f6a41e04aa6d3edf67148
