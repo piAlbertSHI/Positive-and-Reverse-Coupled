@@ -1,5 +1,5 @@
 function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
-% First continuous cold cycle of the physically checked SE retrofit.
+% Continuous cold-cycle diagnostics of the physically checked SE retrofit.
     assert(~isfolder(folder),'Require a new owned destination.');
     spec=read_verified(contract_file,digest);
     assert(strcmp(spec.schema,'ecc_se_compliant_continuous_c1_v1') && ...
@@ -17,6 +17,13 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
         'protected_model_sha256',protected_sha,'window_s',[0 10],'start_reset_only',true, ...
         'OP_imported_or_saved',false,'physical_simulation_completed',false,'collection_complete',false, ...
         'restart_eligible',false,'periodic_gate_evaluated',false,'Table4_eligible',false,'failure','');
+    two=isfield(spec,'continuous_diagnostic_cycles');result_name='continuous_C1_execution.json';
+    if two
+        assert(spec.continuous_diagnostic_cycles==2 && isequal(spec.continuous_window_s(:).',[0 20]) && ...
+            spec.quarantine_terminal_snapshot);
+        run.schema='ecc_se_precharged_continuous_c2_execution_v1';run.window_s=[0 20];
+        run.complete_state_imported=false;result_name='continuous_C2_execution.json';
+    end
     try
         [plan,review,prior,baseline]=inputs(repo,spec);
         case2=prior.cases(1);model='heatdrive_ecc_coupled_se21';
@@ -47,8 +54,15 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
             else
                 preflight=true;stop=spec.cold_preflight_s;
             end
+            if two
+                assert(~preflight);
+                run.C1_reference=admitted_C1(spec,run.precharge);
+                [ts,run.two_cycle_program]=two_cycle_program(model,ts);
+                stop=20;
+            end
             run.window_s=[0 stop];
         end
+        assert(~two || changed,'C2 requires the admitted physical delivery configuration.');
         point=simscape.op.OperatingPoint;
         for t=kept(:).',point=set(point,t.path,simscape.op.Target(t.value,t.unit,t.priority));end
         assert(~hasPrivateData(point));
@@ -62,6 +76,10 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
         set_param(model,'LoadInitialState','off','SaveState','off','SaveFinalState','off', ...
             'SaveOperatingPoint','off','StartTime','0','StopTime',sprintf('%.6g',stop),'ReturnWorkspaceOutputs','on', ...
             'SimscapeUseOperatingPoints','on','SimscapeOperatingPoint','cold_public_targets');
+        if two
+            set_param(model,'SaveFinalState','on','SaveOperatingPoint','on','FinalStateName','quarantine_final', ...
+                'OperatingPointContentsChecksumMismatchMsg','error','OperatingPointInterfaceChecksumMismatchMsg','error');
+        end
         consistency=Configure_HeatDriveECC_NativeConsistencyProbe(model,'local_tight');
         assert(isempty(consistency.changed_parameters),'The accepted r8 integrator settings must remain intact.');
         run.execution_numerics=consistency.after;
@@ -82,6 +100,8 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
             'verified_prior_stages',[review.cases.stage],'topologies',run.topologies);
         if preflight
             reg.continuity='cold preflight before first valve opening, does not complete a cycle';
+        elseif two
+            reg.continuity='one sim() call from the public cold state across both cycles';
         end
         if changed
             reg.commanded_travel_each_blow_m=run.precharge.commanded_full_program_peak_stroke_m;
@@ -92,6 +112,7 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
         input=Simulink.SimulationInput(model).setVariable('cold_public_targets',point);
         input=input.setVariable('SE_compliant_requested_velocity',ts).setModelParameter('CaptureErrors','on');
         if preflight,fprintf('SCIENTIFIC_SEGMENT_START cold_native_preflight=0..%.6g\n',stop);
+        elseif two,fprintf('SCIENTIFIC_SEGMENT_START continuous_native_C2=0..20\n');
         else,fprintf('SCIENTIFIC_SEGMENT_START continuous_native_C1=0..10\n');end
         wall=tic;out=sim(input);run.sim_wall_s=toc(wall);
         run.stop_event=out.SimulationMetadata.ExecutionInfo.StopEvent;
@@ -116,18 +137,95 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
                 end
             end
         end
-        assert(run.physical_simulation_completed,'Native solver terminated without a completed C1: %s',out.ErrorMessage);
+        assert(run.physical_simulation_completed,'Native solver terminated before the registered stop: %s',out.ErrorMessage);
         assert(isempty(run.capture_errors) && numel(fieldnames(run.packets))==4,'Retained native evidence is incomplete.');
         verify(case2.model_path,case2.model_sha256);verify(protected,protected_sha);
         run.collection_complete=true;
+        if two
+            run.quarantine_snapshot=quarantine_snapshot(out,folder,run,spec);
+            run.OP_imported_or_saved=run.quarantine_snapshot.written;
+        end
         clear out observer cleanup_model
     catch failure
         run.failure=getReport(failure,'extended','hyperlinks','off');
     end
-    result=fullfile(folder,'continuous_C1_execution.json');write_json(result,run);
+    result=fullfile(folder,result_name);write_json(result,run);
     fprintf('FINAL_JSON=%s\n',jsonencode(struct('physics_completed',run.physical_simulation_completed, ...
         'collection_complete',run.collection_complete,'file',result,'sha256',file_hash(result),'failure',run.failure)));
-    assert(run.collection_complete,'HeatDriveECC:SEContinuousC1Incomplete','%s',run.failure);
+    assert(run.collection_complete,'HeatDriveECC:SEContinuousCycleIncomplete','%s',run.failure);
+end
+
+function record=admitted_C1(s,installation)
+    e=read_verified(s.admitted_C1_execution_path,s.admitted_C1_execution_sha256);
+    r=read_verified(s.admitted_C1_readback_path,s.admitted_C1_readback_sha256);
+    assert(e.collection_complete && isequal(e.window_s(:).',[0 10]) && ~e.OP_imported_or_saved && ...
+        r.C1_observed_scope_pass && r.matched_precharge_and_phase_program.C1_diagnostic_capacity_conditions_met && ...
+        ~r.restart_eligible && strcmp(e.contract_sha256,s.admitted_C1_contract_sha256) && ...
+        strcmp(r.execution_sha256,s.admitted_C1_execution_sha256) && strcmp(e.precharge.recipe_sha256,installation.recipe_sha256));
+    record=struct('execution_sha256',s.admitted_C1_execution_sha256,'readback_sha256',s.admitted_C1_readback_sha256, ...
+        'state_transfer',false,'identical_registered_recipe',true);
+end
+
+function [command,record]=two_cycle_program(model,one)
+    grid=(0:10000)'*.001;
+    clock=(0:20000)'*.001;
+    command=repeat_zero_join(one,grid,clock);
+    names=arrayfun(@(k)sprintf('SE_PhaseSynchronousValve_%d',k),1:6,'UniformOutput',false);
+    for k=1:numel(names)
+        name=names{k};assignin('base',name,repeat_zero_join(evalin('base',name),grid,clock));
+    end
+    sources=find_system(model,'LookUnderMasks','all','FollowLinks','on','BlockType','FromWorkspace');
+    horizons=struct();
+    for k=1:numel(sources)
+        name=get_param(sources{k},'VariableName');
+        assert(isvarname(name),'An input coverage check must identify an exact workspace variable.');
+        if strcmp(name,'SE_compliant_requested_velocity')
+            signal=command;
+        else
+            signal=evalin('base',name);
+        end
+        if isa(signal,'timeseries')
+            axis=signal.Time;
+        elseif isstruct(signal) && isscalar(signal) && isfield(signal,'time') && isfield(signal,'signals')
+            axis=signal.time;
+        else
+            error('Cannot establish the time horizon of %s.',name);
+        end
+        assert(isnumeric(axis) && isvector(axis) && all(isfinite(axis)) && all(diff(axis)>0) && ...
+            axis(1)<=0 && axis(end)>=20,'Command lacks a continuous 0--20 s input horizon: %s',name);
+        horizons.(name)=[axis(1) axis(end)];
+    end
+    assert(all(isfield(horizons,[names,{'SMA_L_valve_command','SMA_pressure_feedback_reset_command', ...
+        'SE_compliant_requested_velocity'}])));
+    record=struct('period_s',10,'requested_cycles',2,'existing_input_horizons_s',horizons, ...
+        'repeated_only_new_SE_valve_and_shaft_waveform',true,'one_continuous_integration_no_external_reset',true, ...
+        'original_SMA_and_constitutive_control_unchanged',true);
+end
+
+function repeated=repeat_zero_join(one,grid,t)
+    assert(isa(one,'timeseries') && isequal(one.Time(:),grid) && numel(one.Data)==numel(grid) && ...
+        one.Data(1)==0 && one.Data(end)==0,'Only tile the registered scalar SE commands with zero join values.');
+    repeated=timeseries([one.Data(:);reshape(one.Data(2:end),[],1)],t);
+end
+
+function record=quarantine_snapshot(out,folder,run,s)
+    record=struct('written',false,'purpose','candidate only for a later identical-model roundtrip test', ...
+        'restart_qualified',false,'production_recovery_allowed',false,'modified_dataset',false,'error','');
+    try
+        operating_point=out.get('quarantine_final'); %#ok<NASGU>
+        assert(isa(operating_point,'Simulink.op.ModelOperatingPoint') && operating_point.snapshotTime==20);
+        assert(isa(operating_point.loggedStates,'Simulink.SimulationData.Dataset'));
+        metadata=struct('global_time_s',20,'model_sha256',run.model_sha256,'contract_sha256',run.contract_sha256, ...
+            'recipe_sha256',s.matched_precharge_sha256,'public_state_group_count',operating_point.loggedStates.numElements, ...
+            'requires_independent_mechanism_and_actual_same_model_restart_checks',true, ...
+            'production_recovery_allowed',false,'diagnostic_restart_already_verified',false); %#ok<NASGU>
+        file=fullfile(folder,'QUARANTINE_C2_snapshot_not_resume_source.mat');assert(~isfile(file));
+        save(file,'operating_point','metadata','-v7.3');
+        record.path=file;record.sha256=file_hash(file);record.window_end_s=20;
+        record.public_state_group_count=metadata.public_state_group_count;record.written=true;
+    catch failure
+        record.error=getReport(failure,'extended','hyperlinks','off');
+    end
 end
 
 function proof=precharge_readiness(s,installation)

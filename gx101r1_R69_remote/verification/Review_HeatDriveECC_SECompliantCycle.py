@@ -22,6 +22,7 @@ from Audit_HeatDriveECC_SegmentedEvidence import sha256
 from Audit_HeatDriveECC_ThermalConnectivity import wire_nets
 from Audit_HeatDriveECC_TLDomainInventory import resolve_domains
 from HeatDriveECC_TraceColumns import load
+from Register_HeatDriveECC_SEPrechargedC2 import C2_FIELDS
 from Review_HeatDriveECC_CommonExpansionCold import bounded_initial_review, metadata_equal
 from Review_HeatDriveECC_SECompliantBlows import DRIVE, MODEL, PISTON, interlocked_speed, scalar_with_elastic_units
 from Run_HeatDriveECC_MechanicalMatrix import write
@@ -123,13 +124,57 @@ def rate_limit_contract(execution,spec,plan,precharge):
     return dict(tau=proposal['time_constant_s'],baseline=baseline,baseline_sha256=proposal['baseline_readback_sha256'])
 
 
-def load_cycle(execution, digest, contract_file):
+def check_continuous_pair(e,spec):
+    if (C2_FIELDS.difference(spec) or spec['continuous_diagnostic_cycles']!=2
+            or spec['continuous_window_s']!=[0,20] or not spec['quarantine_terminal_snapshot']
+            or e['schema']!='ecc_se_precharged_continuous_c2_execution_v1' or e['window_s']!=[0,20]
+            or e['complete_state_imported'] or e['periodic_gate_evaluated'] or e['Table4_eligible']):
+        raise ValueError('Require the separately registered, uninterrupted cold C2, never a restart')
+    prior=verified(Path(spec['admitted_C1_execution_path']),spec['admitted_C1_execution_sha256'])
+    review=verified(Path(spec['admitted_C1_readback_path']),spec['admitted_C1_readback_sha256'])
+    parent=verified(Path(spec['admitted_C1_contract_path']),spec['admitted_C1_contract_sha256'])
+    program=e['two_cycle_program'];horizons=program['existing_input_horizons_s']
+    commands={f'SE_PhaseSynchronousValve_{j}' for j in range(1,7)}|{'SE_compliant_requested_velocity'}
+    inherited={'SMA_L_valve_command','SMA_pressure_feedback_reset_command'}
+    if (not metadata_equal(parent,{k:v for k,v in spec.items() if k not in C2_FIELDS})
+            or prior['contract_sha256']!=spec['admitted_C1_contract_sha256'] or prior['window_s']!=[0,10]
+            or not prior['collection_complete'] or prior['OP_imported_or_saved']
+            or review['execution_sha256']!=spec['admitted_C1_execution_sha256'] or not review['C1_observed_scope_pass']
+            or not review['matched_precharge_and_phase_program']['C1_diagnostic_capacity_conditions_met']
+            or review['restart_eligible'] or not metadata_equal(prior['execution_numerics'],e['execution_numerics'])
+            or not metadata_equal(prior['precharge'],e['precharge']) or e['C1_reference']!=dict(
+                execution_sha256=spec['admitted_C1_execution_sha256'],readback_sha256=spec['admitted_C1_readback_sha256'],
+                state_transfer=False,identical_registered_recipe=True)
+            or program['period_s']!=10 or program['requested_cycles']!=2
+            or not all(program[k] for k in ('repeated_only_new_SE_valve_and_shaft_waveform',
+                'one_continuous_integration_no_external_reset','original_SMA_and_constitutive_control_unchanged'))
+            or (commands|inherited)-horizons.keys()
+            or any(horizons[k]!=[0,20] for k in commands)
+            or any(len(h)!=2 or not np.isfinite(h).all() or h[0]>0 or h[1]<20 for h in horizons.values())):
+        raise ValueError('The C2 recipe, source coverage, or C1 admission changed')
+    q=e['quarantine_snapshot']
+    if (q['written']!=e['OP_imported_or_saved'] or q['restart_qualified'] or q['production_recovery_allowed']
+            or q['modified_dataset']):
+        raise ValueError('Any captured native snapshot must remain quarantined')
+    if q['written']:
+        path=Path(q['path'])
+        if (path.resolve().parent!=Path(e['model_path']).resolve().parent or q['window_end_s']!=20
+                or path.name!='QUARANTINE_C2_snapshot_not_resume_source.mat' or sha256(path)!=q['sha256']):
+            raise ValueError('Changed quarantined native state')
+    return parent
+
+
+def load_cycle(execution, digest, contract_file, *, two_cycle=False):
     e = verified(execution,digest)
     spec = verified(contract_file,e['contract_sha256'])
-    if (e['schema']!='ecc_se_compliant_continuous_c1_execution_v1' or not e['collection_complete']
-            or e['stop_event']!='ReachedStopTime' or e['OP_imported_or_saved'] or e['restart_eligible']
-            or e['window_s']!=[0,10] or e['r8_readback_sha256']!=spec['r8_readback_sha256']):
-        raise ValueError('Require a fresh uninterrupted native C1, not a promoted partial run')
+    if (not e['collection_complete'] or not e['physical_simulation_completed'] or e['stop_event']!='ReachedStopTime'
+            or e['restart_eligible'] or e['r8_readback_sha256']!=spec['r8_readback_sha256']):
+        raise ValueError('Require a completed native window, not a promoted partial run')
+    if two_cycle:
+        spec=check_continuous_pair(e,spec)
+    elif (e['schema']!='ecc_se_compliant_continuous_c1_execution_v1' or e['OP_imported_or_saved']
+          or e['window_s']!=[0,10] or C2_FIELDS.intersection(spec)):
+        raise ValueError('Require one fresh uninterrupted native C1')
     check_producer('Run_HeatDriveECC_SECompliantCycle.m',e['execution_commit'],e['producer_sha256'])
     if sha256(Path(e['model_path']))!=e['model_sha256']:
         raise ValueError('Changed effective model')
@@ -195,7 +240,7 @@ def load_cycle(execution, digest, contract_file):
     if set(packets)!={'drive','sources','storage','workspace'}:
         raise ValueError('All four disjoint observation groups are required')
     time=packets['drive'][PISTON,'x']['time_s']
-    validate_grid(time,0,10,.001)
+    validate_grid(time,0,20 if two_cycle else 10,.001)
     ab,_=resolve_domains(old_tl)
     properties={r['block_path']:r['parameters'] for r in old['settings_tables']}
     if any(not metadata_equal(properties[ab[b]],plan['fluid_settings']) for b in buffer):
@@ -220,7 +265,7 @@ def scalar(data,block,name,unit):
     return scalar_with_elastic_units(r['values'][:,0],r['unit'],unit)
 
 
-def wall_balance(t,p,spring,wall,rate,damping,C,tau,p0):
+def wall_balance(t,p,spring,wall,rate,damping,C,tau,p0,*,cold_start=True):
     dt=np.diff(t);dv=np.diff(wall)
     storage=.5*(spring[:-1]+spring[1:])*dv
     numerical=.5*dv**2/C
@@ -233,14 +278,15 @@ def wall_balance(t,p,spring,wall,rate,damping,C,tau,p0):
         physical_damping_heat_inside_stock_J=float(dissipated.sum()),
         backward_euler_spring_work_defect_not_physical_heat_J=float(numerical.sum()),
         elastic_plus_damping_work_partition_max_error_J=float(abs(p[1:]*dv-storage-dissipated-numerical).max()))
-    row['passive_wall_balance_pass']=(row['initial_offset_abs_m3']<=1e-14 and row['minimum_damping_power_W']>=-1e-12
+    row['cold_zero_offset_applicable']=cold_start
+    row['passive_wall_balance_pass']=((not cold_start or row['initial_offset_abs_m3']<=1e-14) and row['minimum_damping_power_W']>=-1e-12
         and row['spring_pressure_equation_abs_max_Pa']<=1e-3 and row['damping_rate_equation_abs_max_m3_s']<=1e-13
         and row['damping_power_equation_abs_max_W']<=1e-8 and row['wall_BE_step_abs_residual_max_m3']<=1e-14
         and row['elastic_plus_damping_work_partition_max_error_J']<=1e-8)
     return row
 
 
-def compliant_terms(data,plan,init):
+def compliant_terms(data,plan,init,*,cold_start=True):
     t=data['time'];get=lambda n,u:scalar(data,PISTON,n,u)
     shaft=lambda n,u:scalar(data,DRIVE,n,u)
     x,v=get('x','m'),get('v','m/s')
@@ -262,7 +308,8 @@ def compliant_terms(data,plan,init):
         rate_info=data['rate_limited'];damper={};spring=p;wall=k*(p-p0)
         if rate_info is not None:
             spring,wall=g('spring_pressure','Pa'),g('wall_offset','m^3')
-            damper=wall_balance(t,p,spring,wall,g('wall_rate','m^3/s'),g('damping_power','W'),k,rate_info['tau'],p0)
+            damper=wall_balance(t,p,spring,wall,g('wall_rate','m^3/s'),g('damping_power','W'),k,rate_info['tau'],p0,
+                                cold_start=cold_start)
         elasticity=plan['cases'][0]['charged_compliance_volume_m3'][j]+wall
         coordinates=np.column_stack((T,p));mass_law=table['rho'](coordinates)*(geometry+elasticity)
         energy_law=M*table['u'](coordinates)+.5*k*spring*spring+aux*(T-t0)
@@ -273,12 +320,13 @@ def compliant_terms(data,plan,init):
             mass_definition_error_kg=float(abs(M-mass_law).max()),energy_definition_error_J=float(abs(E-energy_law).max()),
             volume_definition_error_m3=float(abs(V-geometry-elasticity).max()),
             elastic_pressure_work_error_J=float(abs(np.diff(Eel)-.5*(spring[:-1]+spring[1:])*np.diff(elasticity)).max()),
-            initial_pressure_error_Pa=float(abs(p[0]-p0)),
-            initial_energy_error_J=float(abs(E[0]-init['initial_total_energy_J'][j])),
-            initial_mass=compare_initial(M[0],m0),initial_temperature=compare_initial(T[0],t0),
             elasticity_min_m3=float(elasticity.min()),isolated_heat_abs_max_W=float(abs(g('Q','W')).max()),
             pressure_min_max_Pa=[float(p.min()),float(p.max())],temperature_min_max_K=[float(T.min()),float(T.max())],**damper))
-        initial.append(dict(unit='K',path=name,**compare_initial(T[0],t0)))
+        if cold_start:
+            locals_[-1].update(initial_pressure_error_Pa=float(abs(p[0]-p0)),
+                initial_energy_error_J=float(abs(E[0]-init['initial_total_energy_J'][j])),
+                initial_mass=compare_initial(M[0],m0),initial_temperature=compare_initial(T[0],t0))
+            initial.append(dict(unit='K',path=name,**compare_initial(T[0],t0)))
         volumes.append(q/g('face_rho','kg/m^3'));drives.append(w)
     pos_error=float(abs(x-x[0]-np.r_[0.,np.cumsum(np.diff(t)*v[1:])]).max())
     pos_out=float(abs(x[5000]-x[3500]-plan['request_travel_m']))
@@ -391,19 +439,19 @@ def separated_budget(balance,bridge,pump,se_shaft):
         no_external_COP_or_complete_mechanical_first_law_claim=True)
 
 
-def examine(execution,digest,contract_file,output):
-    e,d,plan,init,design,liquid=load_cycle(execution,digest,contract_file)
+def evaluate_cycle(e,d,plan,init,design,liquid,*,cold_start):
     t=d['time'];o=d['options'];v=o['validation']
-    rows=storage(d);stock,local,new_initial,motion,power,openings,face_volume=compliant_terms(d,plan,init)
-    by_path={row['path']:row for row in rows}
+    rows=storage(d);stock,local,new_initial,motion,power,openings,face_volume=compliant_terms(d,plan,init,cold_start=cold_start)
     sma_local=[dict(path=r['path'],**ledger(t,r['M'],r['U'],r['mdot'],r['power']))
                for r in rows if r['kind'] in ('Endpoint Buffer','Endpoint Chamber')]
     if len(sma_local)!=3:
         raise ValueError('The two retained SMA chambers and common buffer are required')
-    old_initial=[dict(path=r['path'],unit=r['unit'],priority=r['priority'],
-                      **compare_initial(initial_target_value(d,r),r['value'])) for r in e['retained_public_targets']]
-    sma_comp=MODEL+'/'+design['compensator']['block_name']
-    initial_budget=bounded_initial_review(old_initial+new_initial,design,by_path[sma_comp]['U'][0])
+    initial_budget=None;old_initial=[]
+    if cold_start:
+        old_initial=[dict(path=r['path'],unit=r['unit'],priority=r['priority'],
+                          **compare_initial(initial_target_value(d,r),r['value'])) for r in e['retained_public_targets']]
+        sma_comp=next(row for row in rows if row['path']==MODEL+'/'+design['compensator']['block_name'])
+        initial_budget=bounded_initial_review(old_initial+new_initial,design,sma_comp['U'][0])
     boundary=sources(d,expected_roles=SE_SOURCE_ROLES)
     pump=engineering_pumps(d,0,10,expected_count=1)
     pump_path=pump[0]['source_path']
@@ -450,8 +498,6 @@ def examine(execution,digest,contract_file,output):
     checks=dict(original_settled_flow_limits=flow_ok,phase_bounds=phase['bounds_pass'],
         phase_swing_targets=phase['mean_bed_swings'][0]>=v['min_sma_phase_swing'] and
                             phase['mean_bed_swings'][1]>=v.get('min_se_phase_swing',.99),
-        bounded_native_cold_coordinate_budget=initial_budget['pass_'],
-        new_stock_initial_mass=all(r['initial_mass']['within_strict_comparison'] for r in local),
         piston_properties_and_volume=properties,retained_and_new_local_inventory_equations=(
             product and all(r['mass_closure_pass'] and r['energy_closure_pass'] for r in local+sma_local)),
         shaft_and_interlock=motion['max_physical_interlock_error_m_s']<=1e-11 and
@@ -463,6 +509,9 @@ def examine(execution,digest,contract_file,output):
         global_port_source_identity=balance['source_component_identity_max_abs_W']<=1e-8,
         global_expanded_thermal_endpoint=abs(energy['conserved_expanded_thermal_endpoint_residual_J'])<=1e-8,
         constitutive_force_displacement=heat_bridge['force_and_displacement_checks_pass'])
+    if cold_start:
+        checks.update(bounded_native_cold_coordinate_budget=initial_budget['pass_'],
+                      new_stock_initial_mass=all(r['initial_mass']['within_strict_comparison'] for r in local))
     rate=d['rate_limited']
     if rate is not None:
         checks['two_independent_passive_wall_balances']=all(r['passive_wall_balance_pass'] and r['volume_definition_error_m3']<=1e-13
@@ -471,33 +520,49 @@ def examine(execution,digest,contract_file,output):
     if d['precharge'] is not None:
         hardware=precharge_motion_review(d,plan,d['precharge'],motion,openings,face_volume,local)
         checks['real_phase_synchronous_valves_request_and_travel']=hardware['programmed_phase_mechanism_verified'] and hardware['actual_motion_inside_physical_stroke']
-    output.mkdir(parents=True)
-    w=output/'window_signals.csv'
-    with w.open('x',encoding='utf-8',newline='') as out:
-        writer=csv.writer(out);writer.writerow(('time_s','stage','x_m','p_A_Pa','p_B_Pa','T_A_K','T_B_K','SMA_xM','SE_xM',
-            'SE_2_kg_s','SE_4_kg_s','SMA_kg_s','SE_shaft_W'))
-        traces=(scalar(d,PISTON,k,u) for k,u in (('x','m'),('p_A','Pa'),('p_B','Pa'),('T_A','K'),('T_B','K')))
-        writer.writerows(zip(t,stage,*traces,*phase_mean.T,*(signal(d,n)[:,0] for n in SE_INLETS),
-                             signal(d,'mass_flow_sma_stage13_kgps')[:,0],power))
-    record=dict(schema='ecc_se_continuous_c1_independent_readback_v1',execution_sha256=digest,contract_sha256=e['contract_sha256'],
-        audit_sha256=sha256(Path(__file__)),retained_CVs=95,new_distinct_CVs=2,
+    record=dict(retained_CVs=95,new_distinct_CVs=2,cold_coordinate_checks_applicable=cold_start,
         check_results=checks,failed_checks=[k for k,q in checks.items() if not q],
-        C1_observed_scope_pass=all(checks.values()),C1_completed_with_original_flow_limits=flow_ok,
-        restart_eligible=False,full_device_mechanism_gate_released=False,periodic_gate_evaluated=False,Table4_eligible=False,
+        observed_scope_pass=all(checks.values()),original_flow_limits_pass=flow_ok,
         bounded_initial_review=initial_budget,retained_initial_coordinates=old_initial,new_stock_ledgers=local,SMA_stock_ledgers=sma_local,
         fluid_mass_endpoint_error_kg=mass_error,native_balance=balance,energy_boundaries=energy,SMA_engineering_pump=pump,
         SMA_pressure_faces=pump_pressure,SE_actual_shaft=motion,SE_face_stage_volumes_mL={
             str(k+1):[1e6*right_integral(t[round(1000*a):round(1000*b)+1],v[round(1000*a):round(1000*b)+1]) for v in face_volume]
-            for k,(a,b) in enumerate(WINDOWS)},phase=phase,settled_flow=flows,C1_transient_EQ9_EQ10=metric,
+            for k,(a,b) in enumerate(WINDOWS)},phase=phase,settled_flow=flows,transient_EQ9_EQ10=metric,
         geometric_stroke_contract=dict(nominal_utilization=1.7,registered_geometry_limit_mL=1e6*expected_volume,
-            observed_utilization=1.7/ratio,height_multiplier_for_full_sweep=ratio,not_a_pressure_or_flow_prediction=True),
-        phase_terminal_single_cycle_difference_is_not_same_phase_periodicity=True,figure_source_csv_sha256=sha256(w))
+            observed_utilization=1.7/ratio,height_multiplier_for_full_sweep=ratio,not_a_pressure_or_flow_prediction=True))
     if rate is not None and hardware is None:
         record['rate_intervention_comparison']=rate_comparison(rate,flows,local,plan,all(checks.values()))
     if hardware is not None:
-        hardware['C1_diagnostic_capacity_conditions_met']=all(checks.values()) and all(hardware[k] for k in (
+        hardware['diagnostic_capacity_conditions_met']=all(checks.values()) and all(hardware[k] for k in (
             'in_pressure_design_corridor','both_dose_goals_met','diagnostic_5_g_s_full_blow_ceiling_met'))
         record['matched_precharge_and_phase_program']=hardware
+    return record,(stage,phase_mean,power)
+
+
+def write_cycle_signals(w,d,plot_columns):
+    stage,phase_mean,power=plot_columns
+    with w.open('x',encoding='utf-8',newline='') as out:
+        writer=csv.writer(out);writer.writerow(('time_s','stage','x_m','p_A_Pa','p_B_Pa','T_A_K','T_B_K','SMA_xM','SE_xM',
+            'SE_2_kg_s','SE_4_kg_s','SMA_kg_s','SE_shaft_W'))
+        traces=(scalar(d,PISTON,k,u) for k,u in (('x','m'),('p_A','Pa'),('p_B','Pa'),('T_A','K'),('T_B','K')))
+        writer.writerows(zip(d['time'],stage,*traces,*phase_mean.T,*(signal(d,n)[:,0] for n in SE_INLETS),
+                             signal(d,'mass_flow_sma_stage13_kgps')[:,0],power))
+
+
+def examine(execution,digest,contract_file,output):
+    e,d,plan,init,design,liquid=load_cycle(execution,digest,contract_file)
+    record,plot_columns=evaluate_cycle(e,d,plan,init,design,liquid,cold_start=True)
+    output.mkdir(parents=True)
+    w=output/'window_signals.csv';write_cycle_signals(w,d,plot_columns)
+    record.update(schema='ecc_se_continuous_c1_independent_readback_v1',execution_sha256=digest,contract_sha256=e['contract_sha256'],
+        audit_sha256=sha256(Path(__file__)),C1_observed_scope_pass=record.pop('observed_scope_pass'),
+        C1_completed_with_original_flow_limits=record.pop('original_flow_limits_pass'),
+        C1_transient_EQ9_EQ10=record.pop('transient_EQ9_EQ10'),restart_eligible=False,full_device_mechanism_gate_released=False,
+        periodic_gate_evaluated=False,Table4_eligible=False,phase_terminal_single_cycle_difference_is_not_same_phase_periodicity=True,
+        figure_source_csv_sha256=sha256(w))
+    hardware=record.get('matched_precharge_and_phase_program')
+    if hardware is not None:
+        hardware['C1_diagnostic_capacity_conditions_met']=hardware.pop('diagnostic_capacity_conditions_met')
     write(output/'continuous_C1_review.json',record)
     return record
 
