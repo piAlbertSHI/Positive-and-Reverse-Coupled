@@ -2,6 +2,7 @@ import unittest
 
 import numpy as np
 
+from Prepare_HeatDriveECC_SEMatchedPrecharge import piston_seed
 from Screen_HeatDriveECC_SEFullStroke import (
     Exchange, cone_solve, conductance_shape, mixed_flow, phase_valves, screen_limits,
 )
@@ -59,6 +60,18 @@ class SEFullStrokeTests(unittest.TestCase):
             screen_limits(plan,True,-20e3,.03)
         with self.assertRaises(ValueError):
             screen_limits(plan,True,25e3,.051)
+
+    def test_new_preload_and_travel_do_not_change_cold_mass_temperature_or_heat_capacity(self):
+        p=dict(initial_temperature_K=[277.,303.],initial_pressure_Pa=[851000.,850000.],initial_mass_kg=[.101,.1],
+               compliance_m3_Pa=[8e-13,1.1e-12],piston_area_m2=.0001,cylinder_dead_volume_m3=2.7e-6,
+               physical_maximum_stroke_m=.046,old_auxiliary_capacity_J_K=[3.758,3.802])
+        eos=dict(rho=lambda x:1050.+3e-7*(x[:,1]-0.85e6),u=lambda x:3000.*(x[:,0]-255.)-.0001*x[:,1])
+        q=piston_seed(p,.048,155000.,eos)
+        self.assertEqual([r['temperature_K'] for r in q],p['initial_temperature_K'])
+        self.assertEqual([r['mass_kg'] for r in q],p['initial_mass_kg'])
+        self.assertEqual([r['unchanged_auxiliary_heat_capacity_J_K'] for r in q],p['old_auxiliary_capacity_J_K'])
+        self.assertLessEqual(max(abs(r['mass_definition_residual_kg']) for r in q),2e-17)
+        self.assertEqual(q[0]['pressure_Pa'],1006000.)
 
 
 if __name__=='__main__':

@@ -38,6 +38,13 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
         removed=retired_buffers(plan);
         kept=original.targets(~ismember({original.targets.block_path},removed));
         assert(numel(original.targets)-numel(kept)==8 && isequal(kept(:),declared.kept(:)));
+        stop=10;preflight=isfield(spec,'matched_precharge_path');
+        if preflight
+            assert(rate_limited && spec.cold_preflight_s==.020);
+            stop=spec.cold_preflight_s;
+            [kept,ts,run.precharge]=Apply_HeatDriveECC_SEMatchedPrecharge(model,kept,spec,case2);
+            run.window_s=[0 stop];
+        end
         point=simscape.op.OperatingPoint;
         for t=kept(:).',point=set(point,t.path,simscape.op.Target(t.value,t.unit,t.priority));end
         assert(~hasPrivateData(point));
@@ -46,10 +53,10 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
         options.model_path=file;options.outputs_dir=folder;options.report_path=fullfile(folder,'diagnostic_report.txt');
         assignin('base','EIGHTH_ROUND_OPTIONS',options);
         assignin('base','cold_public_targets',point);
-        ts=continuous_command(plan,options);
+        if ~preflight,ts=continuous_command(plan,options);end
         assignin('base','SE_compliant_requested_velocity',ts);
         set_param(model,'LoadInitialState','off','SaveState','off','SaveFinalState','off', ...
-            'SaveOperatingPoint','off','StartTime','0','StopTime','10','ReturnWorkspaceOutputs','on', ...
+            'SaveOperatingPoint','off','StartTime','0','StopTime',sprintf('%.6g',stop),'ReturnWorkspaceOutputs','on', ...
             'SimscapeUseOperatingPoints','on','SimscapeOperatingPoint','cold_public_targets');
         consistency=Configure_HeatDriveECC_NativeConsistencyProbe(model,'local_tight');
         assert(isempty(consistency.changed_parameters),'The accepted r8 integrator settings must remain intact.');
@@ -66,15 +73,20 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
         tl=Export_HeatDriveECC_TLConnectivity(model);
         thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
         run.topologies=write_topologies(folder,tl,thermal);
-        write_json(fullfile(folder,'preintegration_registry.json'),struct('model_sha256',run.model_sha256, ...
-            'contract_sha256',digest,'continuity','one sim() call for both blows and both dwells', ...
-            'commanded_travel_each_blow_m',plan.request_travel_m,'verified_prior_stages',[review.cases.stage], ...
-            'topologies',run.topologies));
+        reg=struct('model_sha256',run.model_sha256,'contract_sha256',digest,'actual_window_s',run.window_s, ...
+            'continuity','one sim() call for both blows and both dwells','commanded_travel_each_blow_m',plan.request_travel_m, ...
+            'verified_prior_stages',[review.cases.stage],'topologies',run.topologies);
+        if preflight
+            reg.continuity='cold preflight before first valve opening, does not complete a cycle';
+            reg.commanded_travel_each_blow_m=run.precharge.commanded_full_program_peak_stroke_m;
+        end
+        write_json(fullfile(folder,'preintegration_registry.json'),reg);
         HeatDriveECC_ObserverContext('register',model,fullfile(folder,'solver_time.json'));
         observer=onCleanup(@() HeatDriveECC_ObserverContext('clear',model));
         input=Simulink.SimulationInput(model).setVariable('cold_public_targets',point);
         input=input.setVariable('SE_compliant_requested_velocity',ts).setModelParameter('CaptureErrors','on');
-        fprintf('SCIENTIFIC_SEGMENT_START continuous_native_C1=0..10\n');
+        if preflight,fprintf('SCIENTIFIC_SEGMENT_START cold_native_preflight=0..%.6g\n',stop);
+        else,fprintf('SCIENTIFIC_SEGMENT_START continuous_native_C1=0..10\n');end
         wall=tic;out=sim(input);run.sim_wall_s=toc(wall);
         run.stop_event=out.SimulationMetadata.ExecutionInfo.StopEvent;
         run.physical_simulation_completed=strcmp(run.stop_event,'ReachedStopTime') && isempty(out.ErrorMessage);
