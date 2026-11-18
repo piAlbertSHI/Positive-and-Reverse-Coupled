@@ -34,6 +34,12 @@ def storage_error(time, state, rate):
     return float(abs(state[1:]-state[0]-delta).max())
 
 
+def native_scalar(values, unit, target):
+    if unit==target: return values
+    if unit=='bar*m^3/s' and target=='W': return 1e5*values
+    return convert(values,unit,target)
+
+
 def measured_topology_bridge(plan):
     path = Path(plan['source_root'])/'CV_tl_topology.json'
     t = verified(path,plan['source_TL_topology_sha256']); wire = liquid_wire_labels(t)
@@ -74,7 +80,7 @@ def analyze_case(record, case, plan):
     def get(block,n,u):
         r=decoded[model+'/'+block,n];v=on_grid(r,t)
         if v.shape!=(len(t),1): raise ValueError('Unexpected spatial value in a scalar measurement')
-        return v[:,0] if r['unit']==u else convert(v[:,0],r['unit'],u)
+        return native_scalar(v[:,0],r['unit'],u)
     def p(n,u): return get('Piston',n,u)
     def l(n,u): return get('ResistiveStock',n,u)
     x,v,f=p('x','m'),p('v','m/s'),p('effort','N'); speed, force=get('Drive','v','m/s'),get('Drive','f','N')
