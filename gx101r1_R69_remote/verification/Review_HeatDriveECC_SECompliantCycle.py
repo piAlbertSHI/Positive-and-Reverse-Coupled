@@ -170,8 +170,10 @@ def scalar(data,block,name,unit):
     r=data['drive'][block,name];t=data['time']
     if not np.array_equal(r['time_s'],t) or r['values'].shape!=(len(t),1):
         raise ValueError('New piston or drive moved off the common scalar clock')
-    if unit=='W' and r['unit']=='kg*m^2/s^3':
-        return r['values'][:,0]
+    compound={('bar*m^4*s/kg','m^3/s'):1e5,('bar^2*m^4*s/kg','W'):1e10,('kg*m^2/s^3','W'):1.}
+    scale=compound.get((r['unit'],unit))
+    if scale is not None:
+        return scale*r['values'][:,0]
     return scalar_with_elastic_units(r['values'][:,0],r['unit'],unit)
 
 
@@ -297,7 +299,7 @@ def rate_comparison(rate_info,flows,local,plan,observed_pass):
     P=[min(r['pressure_min_max_Pa'][0] for r in local),max(r['pressure_min_max_Pa'][1] for r in local)]
     design=lo<=P[0] and P[1]<=hi
     return dict(baseline_readback_sha256=rate_info['baseline_sha256'],time_constant_s=rate_info['tau'],
-        two_blow_flow= differences,pressure_design_corridor_Pa=[lo,hi],observed_pressure_min_max_Pa=P,
+        two_blow_flow=differences,pressure_design_corridor_Pa=[lo,hi],observed_pressure_min_max_Pa=P,
         in_design_corridor=design,admitted_as_single_cycle_rate_intervention=(observed_pass and design
             and all(x['both_improved'] for x in differences)),
         geometry_or_1_7_utilization_changed=False,periodic_or_performance_qualified=False)

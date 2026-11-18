@@ -4,9 +4,10 @@ import numpy as np
 
 from Analyze_HeatDriveECC_SEPistonCapacityC1 import displaced_mass_terms, kinematic_cap, sample_distance
 from Audit_HeatDriveECC_NativeAccumulation import energy_tables
+from Compare_HeatDriveECC_SERateLimitedCycle import frozen_density_volume_cap
 from Prepare_HeatDriveECC_SECompliantBlows import AUDIT
 from Prepare_HeatDriveECC_SERateLimitedCycle import backward_wall_history
-from Review_HeatDriveECC_SECompliantCycle import PISTON, liquid_cutover, rate_comparison, separated_budget, wall_balance
+from Review_HeatDriveECC_SECompliantCycle import PISTON, liquid_cutover, rate_comparison, scalar, separated_budget, wall_balance
 from Run_HeatDriveECC_MechanicalMatrix import read
 from Screen_HeatDriveECC_SECrossCompliance import necessary_lower_boundary_residual
 
@@ -103,6 +104,24 @@ class SECompliantC1Tests(unittest.TestCase):
         low=[{'pressure_min_max_Pa':[.55e6,1.e6]}]*2
         self.assertFalse(rate_comparison(info,rows(.05,.02),low,p,True)['admitted_as_single_cycle_rate_intervention'])
         self.assertFalse(rate_comparison(info,rows(.05,.02),local,p,False)['admitted_as_single_cycle_rate_intervention'])
+
+    def test_native_wall_signals_use_dimensionally_correct_bar_conversion(self):
+        t=np.array([0.,.001]);d={'time':t,'drive':{}}
+        d['drive'][PISTON,'wall_rate_A']=dict(time_s=t,values=np.array([[1e-12],[-1e-12]]),unit='bar*m^4*s/kg')
+        d['drive'][PISTON,'damping_power_A']=dict(time_s=t,values=np.array([[2e-12],[3e-12]]),unit='bar^2*m^4*s/kg')
+        np.testing.assert_allclose(scalar(d,PISTON,'wall_rate_A','m^3/s'),[1e-7,-1e-7],atol=1e-16,rtol=0.)
+        np.testing.assert_allclose(scalar(d,PISTON,'damping_power_A','W'),[.02,.03],atol=1e-16,rtol=0.)
+        with self.assertRaises(ValueError):
+            scalar(d,PISTON,'damping_power_A','J')
+
+    def test_frozen_density_bound_uses_RMS_not_an_arbitrary_peak_profile(self):
+        rho=np.array([1000.,1050.,1012.]);w=1./rho;dt,q0,rms=.001,.0032,.05
+        maximize=q0*(1.+rms*np.sqrt(len(rho))*w/np.linalg.norm(w))
+        cap=frozen_density_volume_cap(rho,dt,q0,rms)
+        self.assertAlmostEqual(cap,dt*np.sum(maximize/rho),places=18)
+        self.assertGreater(cap,dt*np.sum(q0/rho))
+        with self.assertRaises(ValueError):
+            frozen_density_volume_cap([0.,1000.],dt,q0,rms)
 
 
 if __name__=='__main__':
