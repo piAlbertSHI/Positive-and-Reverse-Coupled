@@ -82,8 +82,8 @@ function run=Run_HeatDriveECC_SECompliantCycle(repo,contract_file,digest,folder)
                         case 'workspace',traces=public_outputs(out,model,spec.workspace_signals);
                         case 'sources'
                             [traces,boundary]=source_traces(out.simlog,tl,thermal);
-                            path=fullfile(folder,'boundary_registry.json');write_json(path,boundary);
-                            run.boundary=struct('path',path,'sha256',file_hash(path));
+                            boundary_file=fullfile(folder,'boundary_registry.json');write_json(boundary_file,boundary);
+                            run.boundary=struct('path',boundary_file,'sha256',file_hash(boundary_file));
                         case 'storage',traces=storage_traces(out.simlog,model,run.control_volumes,run.retained_public_targets);
                     end
                     run.packets.(name{1})=write_packet(folder,name{1},traces);
