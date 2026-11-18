@@ -18,6 +18,8 @@ class CycleObserver:
         s = model.slices
         self.metric_columns = [s['hhex_r'].start, s['chex'].start, s['bed_r'].stop-1,
             s['bus_E'].start, s['bus_E'].start+2, s['bus_E'].start+3]
+        if model.c['advection_order'] == 2:
+            self.metric_columns.append(s['bed_r'].stop-2)
         self.columns = np.r_[np.arange(s['phase_a'].start, s['phase_r'].stop), self.metric_columns]
         self.start = start
         self.edges = [start]; self.coefficients = []; self.stages = []
@@ -67,9 +69,10 @@ def phase_difference(first, second, count=42):
 
 
 def metric_integrals(model, trace, cp, order):
-    """Same dense-output Gauss integrands and windows as the frozen reference."""
+    """Use actual CHEX boundary flux; an MC bed face is not its terminal cell."""
     nodes, weights = np.polynomial.legendre.leggauss(order)
-    c0, c1, c2, c3 = trace.coefficients[:, :, -6:].transpose(1, 0, 2)
+    mc = model.c['advection_order'] == 2
+    c0, c1, c2, c3 = trace.coefficients[:, :, -(6+mc):].transpose(1, 0, 2)
     ms = np.array([model.masses[key] for key in ('hhex_r', 'chex', 'bed_r')])
     f = model.fluids['SE']; c = model.c
     flow = np.where(trace.stages == 4, c['mass_flow_kg_s']['SE'], 0.)
@@ -79,8 +82,11 @@ def metric_integrals(model, trace, cp, order):
         u = (1.+x)*.5
         y = c0+u*(c1+u*(c2+u*c3))
         h = y[:, :3]/ms
+        if mc:
+            # At the last cell, the two MC differences are the same one-sided slope.
+            h[:, 2] += np.where(flow > 0., .5*(h[:, 2]-y[:, 6]/ms[2]), 0.)
         th, tc, tb = f.temperature(h).T
-        src, cold, load = (303.15+y[:, 3:]/model.bus_capacity[[0, 2, 3]]).T
+        src, cold, load = (303.15+y[:, 3:6]/model.bus_capacity[[0, 2, 3]]).T
         values = np.column_stack((th, tc, flow*cp*(tc-tb), flow*(h[:, 1]-h[:, 2]),
             c['cold_load_UA_W_K']*(load-cold), np.maximum(0., c['source_UA_W_K']*(c['source_K']-src))))
         out += .5*weight*np.sum(spans[:, None]*values, axis=0)

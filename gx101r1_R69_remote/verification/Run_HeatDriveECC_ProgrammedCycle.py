@@ -12,6 +12,19 @@ from Review_HeatDriveECC_CurrentCaloric import independent_energy
 from Run_HeatDriveECC_CaloricBoundaryPoint import saved_budget
 
 
+BUDGET_KEYS = ('net_energy_residual_J', 'SE_mass_residual_kg', 'mechanical_exchange_residual_J',
+    'force_residual_N', 'displacement_residual_m', 'instantaneous_mechanical_residual_W')
+
+
+def independently_initialized(model):
+    atol = np.full(model.size, 1e-10)
+    for name in ('phase_a', 'phase_r'): atol[model.slices[name]] = 1e-11
+    atol[model.slices['buffer_mass_change']] = 1e-13
+    return dict(completed_cycles=0, time_s=0., state=model.initial_state(), summation_remainder=np.zeros(model.size),
+        accepted_steps=0, RHS_evaluations=0, maximum_online_numerical_residuals=dict.fromkeys(BUDGET_KEYS, 0.),
+        phase_range_all_accepted_steps=[0., 1.], numerical_policy=dict(rtol=1e-8, max_step_s=.005, atol_by_coordinate=atol.tolist()))
+
+
 class InterpolatedPhaseError(ValueError):
     def __init__(self, evidence):
         super().__init__('The sampled BS3 interpolant left the original phase interval')
@@ -76,9 +89,7 @@ class AcceptedBudgets:
         measured = (energy, mass, ledgers[5]+ledgers[6], *diagnostics[:3])
         if abs(energy) > 1e-8 or abs(mass) > 1e-15 or not np.isfinite(measured).all():
             raise ValueError('Original accepted numerical energy/mass budgets failed')
-        keys = ('net_energy_residual_J', 'SE_mass_residual_kg', 'mechanical_exchange_residual_J',
-            'force_residual_N', 'displacement_residual_m', 'instantaneous_mechanical_residual_W')
-        for k, v in zip(keys, measured): self.peak[k] = max(self.peak[k], abs(float(v)))
+        for k, v in zip(BUDGET_KEYS, measured): self.peak[k] = max(self.peak[k], abs(float(v)))
         self.phase[0] = min(self.phase[0], float(diagnostics[3])); self.phase[1] = max(self.phase[1], float(diagnostics[4]))
         expected = self.program.C_J_K*(self.program.temperature(clock)-303.15)
         error = abs(float(y[self.bus_index])-expected)
@@ -89,7 +100,15 @@ class AcceptedBudgets:
 
 def programmed_cycle(model, kernel, program, resume, cp, *, shorten_on_violation=True):
     """One actual cycle with BS3 settings and remainders unchanged; no state projection."""
-    validate_state(model, resume)
+    if resume['completed_cycles'] == 0:
+        declared = independently_initialized(model)
+        for key in declared:
+            if key in ('state', 'summation_remainder'):
+                np.testing.assert_array_equal(resume[key], declared[key])
+            elif resume[key] != declared[key]:
+                raise ValueError('Invalid independent initialization: '+key)
+    else:
+        validate_state(model, resume)
     c, s = model.c, model.slices
     if program.C_J_K != model.bus_capacity[2]: raise ValueError('Cold heat capacity changed')
     start = float(resume['time_s']); duration = sum(c['stage_durations_s'])
@@ -100,7 +119,7 @@ def programmed_cycle(model, kernel, program, resume, cp, *, shorten_on_violation
     budget = AcceptedBudgets(model, resume, program)
     # Check the inherited accepted physical point, not a newly assigned bus temperature.
     kernel.evaluate(y, 4, program.rate(start)); budget.observe(start, y, kernel.audit)
-    observer = CycleObserver(model, start); clocks = [start]; rows = [y.copy()]; stages = [4]
+    observer = CycleObserver(model, start); clocks = [start]; rows = [y.copy()]; stages = [4 if start else 1]
     accepted, evaluations = resume['accepted_steps'], resume['RHS_evaluations']
     stage_continuity = []; phase = slice(s['phase_a'].start, s['phase_r'].stop); shortened = []
     for stage, span in enumerate(c['stage_durations_s'], 1):

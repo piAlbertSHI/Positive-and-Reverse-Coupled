@@ -66,14 +66,16 @@ class Parameters(ct.Structure):
 FLUID_GROUPS = ('bed_a', 'bed_r', 'shex', 'hhex_a', 'hhex_r', 'chex')
 ABI_GROUPS = FLUID_GROUPS+('solid_a', 'solid_r', 'phase_a', 'phase_r', 'buffer_H', 'buffer_mass_change',
     'bus_E', 'ledgers', 'water_chambers', 'cold_reservoir_heat')
-ABI_BOUNDARIES = (0, 21, 42, 43, 44, 45, 46, 67, 88, 109, 130, 133, 135, 139, 147, 149, 150)
+SUPPORTED_GRIDS = (21, 42, 84)
 
 
 def parameters(model):
-    c = model.c
-    if (type(model) is not FixedColdCaloricCycle or model.n != 21 or model.size != 150 or c['advection_order'] != 1
+    c = model.c; n = model.n
+    bounds = np.r_[0, np.cumsum([n, n, 1, 1, 1, 1, n, n, n, n, 3, 2, 4, 8, 2, 1])].tolist()
+    if (type(model) is not FixedColdCaloricCycle or n not in SUPPORTED_GRIDS or model.size != bounds[-1]
+            or c['advection_order'] not in (1, 2)
             or c['water_buffer_role'] != 'adiabatic_one_port_side_compensator'
-            or any(model.slices.get(key) != slice(a, b) for key, a, b in zip(ABI_GROUPS, ABI_BOUNDARIES, ABI_BOUNDARIES[1:]))
+            or any(model.slices.get(key) != slice(a, b) for key, a, b in zip(ABI_GROUPS, bounds, bounds[1:]))
             or tuple(c['fluid_components'][key]['fluid'] for key in FLUID_GROUPS) != ('SMA', 'SE', 'SMA', 'SMA', 'SE', 'SE')
             or tuple(c['fluid_components'][key]['bus_index'] for key in FLUID_GROUPS[2:]) != (0, 1, 1, 2)):
         raise ValueError('The compiled ABI does not support the requested physical model')
@@ -114,17 +116,25 @@ class CompiledCaloric:
         self._dll = ct.CDLL(str(Path(dll).resolve(strict=True)))
         size = self._dll.caloric_model_bytes; size.argtypes = []; size.restype = ct.c_size_t
         if size() != ct.sizeof(self.params): raise ValueError('Compiler and ctypes model layouts differ')
-        self._evaluate = self._dll.caloric_evaluate
-        self._evaluate.argtypes = [ct.POINTER(Parameters), ct.c_void_p, ct.c_int, ct.c_double, ct.c_void_p, ct.c_void_p]
+        self.size = model.size
+        layout = (model.n, model.c['advection_order'])
+        if layout == (21, 1):
+            self._evaluate = self._dll.caloric_evaluate
+            self._layout = ()
+        else:
+            self._evaluate = getattr(self._dll, 'caloric_evaluate_spatial', None)
+            if self._evaluate is None: raise ValueError('The historical DLL covers only 21-cell donor transport')
+            self._layout = layout
+        self._evaluate.argtypes = [ct.POINTER(Parameters), ct.c_void_p, ct.c_int, ct.c_double, ct.c_void_p, ct.c_void_p]+[ct.c_int]*len(self._layout)
         self._evaluate.restype = ct.c_int
         self.audit = np.empty(5); self._audit_address = self.audit.ctypes.data
 
     def evaluate(self, state, stage, rate):
-        if state.shape != (150,) or state.dtype != np.float64 or not state.flags.c_contiguous:
+        if state.shape != (self.size,) or state.dtype != np.float64 or not state.flags.c_contiguous:
             raise ValueError('Wrong continuous float64 physical coordinate interface')
         derivative = np.empty_like(state)
-        code = self._evaluate(self.params, state.ctypes.data, stage, rate, derivative.ctypes.data, self._audit_address)
+        code = self._evaluate(self.params, state.ctypes.data, stage, rate, derivative.ctypes.data, self._audit_address, *self._layout)
         if code:
-            reason = ('', 'nonfinite state or incorrect stage', 'caloric table domain', 'depleted buffer', 'phase interval')[code]
+            reason = ('', 'nonfinite state or incorrect stage', 'caloric table domain', 'depleted buffer', 'phase interval', 'unregistered grid or order')[code]
             raise ValueError('Compiled caloric evaluator rejected '+reason)
         return derivative
