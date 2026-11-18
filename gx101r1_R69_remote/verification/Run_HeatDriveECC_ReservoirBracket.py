@@ -14,7 +14,8 @@ from HeatDriveECC_CaloricCheckpoint import execution_provenance, read_checkpoint
 from HeatDriveECC_CaloricCycleObservation import CycleObserver, metric_integrals, phase_difference
 from HeatDriveECC_CaloricPeriodicity import observed_cycle, observed_drift
 from HeatDriveECC_ProgrammedReservoir import CompiledCaloric, ReservoirProgram
-from Run_HeatDriveECC_CaloricBoundaryPoint import thermal_pair_pass
+from Review_HeatDriveECC_CurrentCaloric import independent_energy
+from Run_HeatDriveECC_CaloricBoundaryPoint import saved_budget, thermal_pair_pass
 from Run_HeatDriveECC_CaloricCycle import simulate
 from Run_HeatDriveECC_CurrentCaloric import reconstruct
 from Run_HeatDriveECC_MechanicalMatrix import read, write
@@ -26,6 +27,11 @@ C101 = ROOT/'outputs_storage_audit/caloric_ambient_boundary_20261117'
 FREEZE = C101/'C101_thermal_reference_freeze.json'
 FREEZE_SHA = 'A18082E2D4077570E8068A63954692038ED0DC5420EB47742A9191F9EBEF968F'
 PLAN = ROOT/'outputs_storage_audit/programmed_reservoir_20261118/numerical_and_boundary_plan.json'
+ORIGINAL_C102 = Path('<local-path>')
+ORIGINAL_C102_SHA = {
+    'preflight.json': 'A0F78A824E5E8D19E3B0039427D62AB31FF9D840FAE9F593337976B9D6F12CCD',
+    'qualification/constant_C102_qualification.json': 'F35D8E22B34B3B4B5EBD9309B925F68C11075DE3BF8920E5E191DF6F49114100',
+    'FAILED_PROGRAMME_DO_NOT_PROPAGATE.json': '60457C3E8B5750B43969CCDBD6B70907359E771A9E8143C7BC4FFAAEF73428A0'}
 EXTRA_SOURCES = (Path(__file__).name, 'HeatDriveECC_CaloricKernel.cpp', 'Build_HeatDriveECC_CaloricKernel.ps1',
     'HeatDriveECC_ProgrammedReservoir.py', 'HeatDriveECC_CaloricCycleObservation.py', 'Run_HeatDriveECC_ProgrammedCycle.py',
     'HeatDriveECC_CaloricPeriodicity.py', 'Run_HeatDriveECC_CaloricBoundaryPoint.py',
@@ -90,6 +96,41 @@ def saved_profile(root, name, data):
     return dict(path=str(path), bytes=path.stat().st_size, sha256=sha256(path))
 
 
+def mass_clock_comparison(model, state, first, second):
+    """Test the prescribed mass integral at each actual observation clock."""
+    clock = state['time_s']; end = clock+sum(model.c['stage_durations_s'])
+    phase_a, blow_a, phase_b, blow_b = model.c['stage_durations_s']
+    flow = model.c['mass_flow_kg_s']['SE']; s = model.slices['buffer_mass_change']
+    clocks, masses, expectations = [], [], []
+    for data in (first, second):
+        t = observed_cycle(model, data['time_s'], data['time_s'][:, None], end)[:, 0]
+        grid = observed_cycle(model, data['time_s'], data['diagnostic_coordinates_NOT_OP'], end)
+        clock_in_cycle = t-clock
+        on_a = np.clip(clock_in_cycle-phase_a, 0., blow_a)
+        on_b = np.clip(clock_in_cycle-(phase_a+blow_a+phase_b), 0., blow_b)
+        clocks.append(t); masses.append(grid[:, s])
+        expectations.append(state['state'][s]+flow*(on_a-on_b)[:, None]*np.array([1., -1.]))
+    unadjusted = masses[1]-masses[0]; clock_only = expectations[1]-expectations[0]
+    errors = [a-b for a, b in zip(masses, expectations)]
+    point = np.unravel_index(abs(unadjusted).argmax(), unadjusted.shape)
+    return dict(max_actual_clock_difference_s=float(abs(clocks[1]-clocks[0]).max()),
+        worst_unadjusted_mass_difference_kg=float(unadjusted[point]),
+        independent_analytic_clock_difference_at_worst_kg=float(clock_only[point]),
+        actual_reference_and_compiled_time_at_worst_s=[float(t[point[0]]) for t in clocks],
+        own_actual_clock_mass_max_error_kg=[float(abs(error).max()) for error in errors],
+        pair_residual_after_accounting_for_clock_kg=float(abs(errors[1]-errors[0]).max()),
+        immutable_original_samples_and_timestamps=True, original_mass_budget_kg=1e-15)
+
+
+def qualification_pass(report, clock, limits):
+    comp = report['comparison']
+    return (comp['sampled']['same_phase_temperature_max_K'] <= limits['sampled_temperature_K']
+        and max(clock['own_actual_clock_mass_max_error_kg']) <= clock['original_mass_budget_kg']
+        and clock['pair_residual_after_accounting_for_clock_kg'] <= clock['original_mass_budget_kg']
+        and comp['full_phase']['max_phase_difference'] <= limits['full_paired_phase_fraction']
+        and max(map(abs, comp['mean_metric_differences'])) <= limits['each_averaged_metric_absolute'])
+
+
 def qualify(output, model, kernel, state, grid, cp, rise, plan):
     output.mkdir()
     comparison_budgets = plan['qualification']
@@ -114,10 +155,7 @@ def qualify(output, model, kernel, state, grid, cp, rise, plan):
     full_phase = phase_difference(reference_trace, trace)
     metric_diff = (np.asarray(observation['integrated_metrics_Gauss5'])-reference_metric)/10.
     np.testing.assert_array_equal(terminal['state'][model.slices['bus_E']][2], state['state'][model.slices['bus_E']][2])
-    within = (sampled['same_phase_temperature_max_K'] <= comparison_budgets['sampled_temperature_K']
-        and sampled['same_phase_mass_coordinate_max_kg'] <= 1e-15
-        and full_phase['max_phase_difference'] <= comparison_budgets['full_paired_phase_fraction']
-        and abs(metric_diff).max() <= comparison_budgets['each_averaged_metric_absolute'])
+    clock = mass_clock_comparison(model, state, reference, native)
     # Keep the independent Python source law check distinct from finite arithmetic in the compiled evaluator.
     for stage, clock in enumerate((1011., 1014., 1016., 1019.), 1):
         np.testing.assert_array_equal(constant.evaluate_reference(model, grid_ref[20], stage, clock)[0], model.evaluate(grid_ref[20], stage)[0])
@@ -130,12 +168,52 @@ def qualify(output, model, kernel, state, grid, cp, rise, plan):
         reference_local_accepted_steps=run['accepted_steps']-state['accepted_steps'],
         compiled_local_accepted_steps=observation['local_accepted_steps'],
         comparison=dict(sampled=sampled, full_phase=full_phase, mean_metric_differences=metric_diff.tolist()),
-        compiled=observation, reference_raw=raw_ref, compiled_raw=raw_native, passed=bool(within))
+        compiled=observation, reference_raw=raw_ref, compiled_raw=raw_native, actual_clock_mass=clock)
+    report['passed'] = qualification_pass(report, clock, comparison_budgets)
     write(output/'constant_C102_qualification.json', report)
-    if not within: raise ValueError('Actual full C102 numerical parity failed; do not execute the programmed branch')
+    if not report['passed']: raise ValueError('Actual full C102 numerical parity failed; do not execute the programmed branch')
     if report['complete_cycle_wall_speed_ratio'] < comparison_budgets['minimum_useful_wall_speed_ratio']:
         raise ValueError('Full-cycle efficiency did not qualify; do not start the more expensive branches')
     # Both calibration arms are comparisons from C101, not new recovery sources.
+    return report
+
+
+def reuse_C102(output, model, state, plan, build_sha, plan_sha, provenance):
+    # This only clears the diagnosed cross-observer clock comparison; no state from r1 is a seed.
+    old = {key: verified(ORIGINAL_C102/key, digest) for key, digest in ORIGINAL_C102_SHA.items()}
+    pre = old['preflight.json']; report = old['qualification/constant_C102_qualification.json'].copy()
+    runner = Path(__file__).name
+    if (pre['source_C101_freeze_sha256'] != FREEZE_SHA or pre['compiled_build_sha256'] != build_sha
+            or pre['plan_sha256'] != plan_sha or pre['runtime'] != provenance['runtime'] or report['passed']
+            or any(pre['source_sha256'][name] != sha for name, sha in provenance['source_sha256'].items() if name != runner)
+            or 'Actual full C102 numerical parity failed' not in old['FAILED_PROGRAMME_DO_NOT_PROPAGATE.json']['traceback']
+            or (ORIGINAL_C102/'first_trial').exists()):
+        raise ValueError('No exact calibration-only failure evidence for this build and frozen state')
+    raw = []; independently_verified = []
+    for key in ('reference_raw', 'compiled_raw'):
+        row = report[key]; path = Path(row['path'])
+        if path.parent.resolve() != (ORIGINAL_C102/'qualification').resolve() or sha256(path) != row['sha256']:
+            raise ValueError('Changed completed C102 calibration observation')
+        with np.load(path, allow_pickle=False) as data:
+            batch = {name: data[name].copy() for name in data.files}
+        grid = observed_cycle(model, batch['time_s'], batch['diagnostic_coordinates_NOT_OP'], 1020.)
+        np.testing.assert_array_equal(grid[0], state['state'])
+        independently_verified.append(saved_budget(model, grid, independent_energy(model, model.initial_state())))
+        raw.append(batch)
+    clock = mass_clock_comparison(model, state, *raw)
+    limits = plan['qualification']
+    if (abs(clock['worst_unadjusted_mass_difference_kg']) != report['comparison']['sampled']['same_phase_mass_coordinate_max_kg']
+            or abs(clock['worst_unadjusted_mass_difference_kg']) <= 1e-15
+            or not qualification_pass(report, clock, limits)
+            or report['complete_cycle_wall_speed_ratio'] < limits['minimum_useful_wall_speed_ratio']
+            or any(value > limits['same_state_RHS_max'][key] for key, value in report['same_state_RHS_max'].items())):
+        raise ValueError('The earlier result is not explained solely by actual observation clock differences')
+    report.update(passed=True, prior_clock_comparison_rejected=True, actual_clock_mass=clock,
+        independent_saved_budgets_in_both_observation_grids=independently_verified,
+        original_qualification_preflight_and_failure_sha256=ORIGINAL_C102_SHA,
+        rerun_reference_or_compiled_constant_cycle=False, calibration_trajectory_used_for_state_resume=False,
+        decision='The raw cross-grid mass difference was caused by applying an equal-clock gate to different timestamps. Each actual timestamp and both measured state arrays remain unchanged; the 1e-15 kg budget is unchanged.')
+    output.mkdir(); write(output/'constant_C102_clock_scope_review.json', report)
     return report
 
 
@@ -241,7 +319,7 @@ def interior_trial(ta, old_rows, tb, newer):
         interpolated_next_trial_K=target, from_actual_ten_C101_and_new_fixed_hold_means=True, exact_root_claim=False)
 
 
-def run(output, build, build_sha, plan_sha):
+def run(output, build, build_sha, plan_sha, completed_C102=False):
     if output.exists(): raise FileExistsError('Never overwrite/restart an existing programme epoch')
     plan = verified(PLAN, plan_sha)
     if plan['schema'] != 'heatdrive_ecc_programmed_boundary_plan_v1' or plan['source_C101_freeze_sha256'] != FREEZE_SHA:
@@ -264,7 +342,8 @@ def run(output, build, build_sha, plan_sha):
     write(output/'preflight.json', meta)
     start = time.perf_counter()
     try:
-        proof = qualify(output/'qualification', model, kernel, state, grid, cp, rise, plan)
+        proof = (reuse_C102(output/'qualification', model, state, plan, build_sha, plan_sha, provenance) if completed_C102
+                 else qualify(output/'qualification', model, kernel, state, grid, cp, rise, plan))
         identity = dict(C101_checkpoint_sha256=f['checkpoint_sha256'], C101_contract_sha256=f['contract_sha256'])
         first, terminal = branch(output/'first_trial', model, kernel, state, identity, rise, cp,
             plan['max_first_fixed_hold_cycles'], plan_sha, provenance, manifest['dll_sha256'])
@@ -300,4 +379,5 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', required=True, type=Path); p.add_argument('--build', required=True, type=Path)
     p.add_argument('--build-sha256', required=True); p.add_argument('--plan-sha256', required=True)
-    a = p.parse_args(); run(a.output.resolve(), a.build.resolve(), a.build_sha256, a.plan_sha256)
+    p.add_argument('--reuse-completed-C102', action='store_true', help='Use the sealed C102 observations after resolving the clock comparison')
+    a = p.parse_args(); run(a.output.resolve(), a.build.resolve(), a.build_sha256, a.plan_sha256, a.reuse_completed_C102)

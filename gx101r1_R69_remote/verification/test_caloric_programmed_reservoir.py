@@ -8,7 +8,7 @@ from HeatDriveECC_CaloricCycleObservation import CycleObserver, Trace, metric_in
 from HeatDriveECC_CurrentCaloricMetrics import metrics
 from HeatDriveECC_ProgrammedReservoir import CompiledCaloric, ReservoirProgram
 from Reference_HeatDriveECC_CompensatedBS3 import CompensatedBS3
-from Run_HeatDriveECC_ReservoirBracket import C101, interior_trial
+from Run_HeatDriveECC_ReservoirBracket import C101, interior_trial, mass_clock_comparison
 from Run_HeatDriveECC_CurrentCaloric import reconstruct
 from Run_HeatDriveECC_MechanicalMatrix import read
 from Run_HeatDriveECC_ProgrammedCycle import cold_endpoint
@@ -59,6 +59,21 @@ class ReservoirProgrammeTests(unittest.TestCase):
         self.assertIsNone(interior_trial(303., good, 305., other))
         other['thermal_periodic_ten_cycle_subset'] = False
         self.assertIsNone(interior_trial(303., good, 305., other))
+
+    def test_mass_at_its_own_clock_is_not_a_looser_mass_gate(self):
+        m = self.model; y = m.initial_state(); start = dict(time_s=1010., state=y)
+        a = 1010.+np.linspace(0., 10., 201); b = a.copy(); b[198] += 2e-12
+        def raw(t):
+            rows = np.tile(y, (201, 1)); dt = t-1010.
+            rows[:, m.slices['buffer_mass_change']] = (.0032*(np.clip(dt-3.5, 0, 1.5)-np.clip(dt-8.5, 0, 1.5)))[:, None]*[1., -1.]
+            return dict(time_s=t, diagnostic_coordinates_NOT_OP=rows)
+        first, second = raw(a), raw(b)
+        ok = mass_clock_comparison(m, start, first, second)
+        self.assertGreater(abs(ok['worst_unadjusted_mass_difference_kg']), 1e-15)
+        self.assertEqual(ok['own_actual_clock_mass_max_error_kg'], [0., 0.])
+        second['diagnostic_coordinates_NOT_OP'][50, m.slices['buffer_mass_change'].start] += 2e-15
+        wrong = mass_clock_comparison(m, start, first, second)
+        self.assertGreater(wrong['pair_residual_after_accounting_for_clock_kg'], 1e-15)
 
     def test_cubic_extrema_on_mismatched_adaptive_grids(self):
         a = Trace(np.array([0., 1.]), np.zeros((1, 4, 1)), np.ones(1))
