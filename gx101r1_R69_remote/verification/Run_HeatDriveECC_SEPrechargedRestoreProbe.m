@@ -1,34 +1,60 @@
-function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,folder,arm,prefix_review,review_sha)
-% Short same-model disk handoff against existing C2 samples. Not a warmup chain.
-    assert(ismember(arm,{'prefix','restore'}) && ~isfolder(folder));
-    restore=strcmp(arm,'restore');
-    assert((restore && nargin==7) || (~restore && nargin==5));
+function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,folder,arm,source_review,review_sha)
+% Bounded same-model disk handoffs against existing C2 samples.
+    assert(ismember(arm,{'prefix','restore','bridge','warm_restore'}) && ~isfolder(folder));
+    warm=ismember(arm,{'bridge','warm_restore'});restore=~strcmp(arm,'prefix');
+    external=ismember(arm,{'restore','warm_restore'});
+    assert((external && nargin==7) || (~external && nargin==5));
     s=read_verified(registration,digest);
-    assert(strcmp(s.schema,'ecc_se_moving_restore_probe_v1') && s.observation_step_s==.001 && ...
-        s.snapshot_tick==3560 && s.stop_tick==3700 && ~s.production_recovery_allowed);
-    v=fullfile(repo,'verification');addpath(repo,v);
+    base=s;schema='ecc_se_moving_restore_execution_v1';capture_file='';
+    source=struct('readback_schema','ecc_se_moving_restore_readback_v1','arm','prefix', ...
+        'execution_schema',schema,'registration_sha256',digest,'gate','short_probe_input_only', ...
+        'candidate_name','QUARANTINE_native_prefix_operating_point.mat');
+    if warm
+        assert(strcmp(s.schema,'ecc_se_warm_bridge_probe_v1') && ~s.production_recovery_allowed && ...
+            isequal(s.bridge_window_ticks(:).',[3560 10400]) && isequal(s.warm_restore_window_ticks(:).',[10400 10600]) && ...
+            isequal(s.bridge_event_ticks(:).',[5000 8500 10000]));
+        base=read_verified(fullfile(repo,s.moving_registration_relative_path),s.moving_registration_sha256);
+        schema='ecc_se_warm_bridge_execution_v1';
+        if strcmp(arm,'bridge')
+            ticks=s.bridge_window_ticks(:).';capture_file='QUARANTINE_native_warm_operating_point.mat';
+            source_review=fullfile(repo,s.moving_prefix_review_relative_path);review_sha=s.moving_prefix_review_sha256;
+            source.registration_sha256=s.moving_registration_sha256;
+        else
+            ticks=s.warm_restore_window_ticks(:).';
+            source=struct('readback_schema','ecc_se_warm_bridge_readback_v1','arm','bridge', ...
+                'execution_schema',schema,'registration_sha256',digest,'gate','warm_candidate_admitted_to_probe', ...
+                'candidate_name','QUARANTINE_native_warm_operating_point.mat');
+        end
+    elseif restore
+        ticks=[base.snapshot_tick base.stop_tick];
+    else
+        ticks=[0 base.snapshot_tick];capture_file='QUARANTINE_native_prefix_operating_point.mat';
+    end
+    assert(strcmp(base.schema,'ecc_se_moving_restore_probe_v1') && base.observation_step_s==.001 && ...
+        base.snapshot_tick==3560 && base.stop_tick==3700 && ~base.production_recovery_allowed);
+    v=fullfile(repo,'verification');
     [code,commit]=system(sprintf('git -C "%s" rev-parse HEAD',repo));assert(code==0);
     directory=pwd;old_path=path;cleanup_path=onCleanup(@() restore_environment(directory,old_path));
+    addpath(repo,v);
     mkdir(folder);cd(folder);diary(fullfile(folder,'matlab_diary.log'));cleanup_diary=onCleanup(@() diary('off'));
     gen=Simulink.fileGenControl('getConfig');
     cleanup_gen=onCleanup(@() Simulink.fileGenControl('setConfig','config',gen));
     Simulink.fileGenControl('set','CacheFolder',fullfile(folder,'cache'),'CodeGenFolder',fullfile(folder,'codegen'),'createDir',true);
-    snapshot=s.snapshot_tick*s.observation_step_s;stop=snapshot;
-    if restore,stop=s.stop_tick*s.observation_step_s;end
-    run=struct('schema','ecc_se_moving_restore_execution_v1','arm',arm,'registration_sha256',digest, ...
+    window=ticks*base.observation_step_s;stop=window(2);
+    run=struct('schema',schema,'arm',arm,'registration_sha256',digest, ...
         'producer_sha256',file_hash([mfilename('fullpath') '.m']),'execution_commit',strtrim(commit), ...
         'collector_sha256',file_hash(fullfile(v,'Capture_HeatDriveECC_SECyclePackets.m')), ...
-        'process_pid',feature('getpid'),'MATLAB_release',version('-release'),'window_s',[0 stop], ...
-        'reference_execution_sha256',s.reference_execution_sha256,'collection_complete',false, ...
+        'process_pid',feature('getpid'),'MATLAB_release',version('-release'),'window_s',window, ...
+        'reference_execution_sha256',base.reference_execution_sha256,'collection_complete',false, ...
         'physical_simulation_completed',false,'source_state_modified',false,'used_complete_operating_point',false, ...
         'used_C200_or_C2_terminal_state',false,'production_recovery_allowed',false,'failure','');
     try
-        reference=read_verified(fullfile(repo,s.reference_execution_relative_path),s.reference_execution_sha256);
-        r=read_verified(fullfile(repo,s.reference_review_relative_path),s.reference_review_sha256);
-        spec=read_verified(fullfile(repo,s.reference_contract_relative_path),reference.contract_sha256);
+        reference=read_verified(fullfile(repo,base.reference_execution_relative_path),base.reference_execution_sha256);
+        r=read_verified(fullfile(repo,base.reference_review_relative_path),base.reference_review_sha256);
+        spec=read_verified(fullfile(repo,base.reference_contract_relative_path),reference.contract_sha256);
         assert(strcmp(reference.schema,'ecc_se_precharged_continuous_c2_execution_v1') && ...
             reference.collection_complete && reference.physical_simulation_completed && ~reference.complete_state_imported && ...
-            isequal(reference.window_s(:).',[0 20]) && strcmp(r.execution_sha256,s.reference_execution_sha256) && ...
+            isequal(reference.window_s(:).',[0 20]) && strcmp(r.execution_sha256,base.reference_execution_sha256) && ...
             r.both_observed_scope_pass && r.both_registered_design_envelopes_pass && ~r.restart_eligible);
         run.model_path=reference.model_path;run.model_sha256=reference.model_sha256;
         run.protected_model_sha256=reference.protected_model_sha256;
@@ -54,9 +80,11 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         input=input.setVariable('cold_public_targets',point).setVariable('SE_compliant_requested_velocity', ...
             evalin('base','SE_compliant_requested_velocity'));
         if restore
-            [op,src]=admitted_prefix(prefix_review,review_sha,run,s,snapshot);
+            [op,src]=admitted_candidate(source_review,review_sha,run,source,window(1));
+            if strcmp(arm,'bridge'),run.moving_gate=verified_moving_gate(repo,s,base,src);end
             before=op.loggedStates;input=input.setInitialState(op);
-            run.prefix=src;run.used_complete_operating_point=true;run.window_s=[snapshot stop];
+            if warm,run.source=src;else,run.prefix=src;end
+            run.used_complete_operating_point=true;
         end
         HeatDriveECC_ObserverContext('register',model,fullfile(folder,'solver_time.json'));
         observer=onCleanup(@() HeatDriveECC_ObserverContext('clear',model));
@@ -65,8 +93,8 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         run.stop_event=out.SimulationMetadata.ExecutionInfo.StopEvent;
         run.physical_simulation_completed=strcmp(run.stop_event,'ReachedStopTime') && isempty(out.ErrorMessage);
         run.snapshot_error='';
-        if ~restore && run.physical_simulation_completed
-            [run.candidate,run.snapshot_error]=save_candidate(out,folder,model,snapshot,run);
+        if ~isempty(capture_file) && run.physical_simulation_completed
+            [run.candidate,run.snapshot_error]=save_candidate(out,folder,model,stop,run,capture_file);
         end
         [run.packets,run.boundary,run.capture_errors]=Capture_HeatDriveECC_SECyclePackets(out,model,spec,reference,tl,thermal,folder);
         assert(run.physical_simulation_completed,'Probe stopped early: %s',out.ErrorMessage);
@@ -148,14 +176,14 @@ function horizons=command_witness(model,frozen)
     assert(isequaln(orderfields(horizons),orderfields(frozen)),'A command started late, ended early, or changed identity.');
 end
 
-function [record,err]=save_candidate(out,folder,model,snapshot,run)
+function [record,err]=save_candidate(out,folder,model,snapshot,run,basename)
     record=struct();err='';
     try
         operating_point=out.get('quarantine_final'); %#ok<NASGU>
         assert(isa(operating_point,'Simulink.op.ModelOperatingPoint') && operating_point.snapshotTime==snapshot);
         metadata=struct('global_time_s',snapshot,'model_sha256',run.model_sha256, ...
             'registration_sha256',run.registration_sha256,'process_pid',run.process_pid,'production_recovery_allowed',false); %#ok<NASGU>
-        file=fullfile(folder,'QUARANTINE_native_prefix_operating_point.mat');
+        file=fullfile(folder,basename);
         assert(~isfile(file));save(file,'operating_point','metadata','-v7.3');
         record=struct('path',file,'sha256',file_hash(file),'snapshot_s',snapshot,'production_recovery_allowed',false);
         o=Extract_HeatDriveECC_ObservedStates(operating_point.loggedStates,10,1);
@@ -174,24 +202,47 @@ function [record,err]=save_candidate(out,folder,model,snapshot,run)
     end
 end
 
-function [op,src]=admitted_prefix(path,digest,run,s,snapshot)
+function [op,src]=admitted_candidate(path,digest,run,s,snapshot)
     r=read_verified(path,digest);
-    assert(strcmp(r.schema,'ecc_se_moving_restore_readback_v1') && strcmp(r.arm,'prefix') && ...
-        r.all_named_values_exact && r.short_probe_input_only && ~r.production_recovery_allowed && ...
-        strcmp(r.registration_sha256,run.registration_sha256));
+    assert(strcmp(r.schema,s.readback_schema) && strcmp(r.arm,s.arm) && ...
+        r.all_named_values_exact && r.(s.gate) && ~r.production_recovery_allowed && ...
+        strcmp(r.registration_sha256,s.registration_sha256) && strcmp(r.reference_execution_sha256,run.reference_execution_sha256));
     e=read_verified(r.execution_path,r.execution_sha256);
-    assert(strcmp(e.schema,run.schema) && strcmp(e.arm,'prefix') && e.collection_complete && ...
-        ~e.used_complete_operating_point && strcmp(e.model_sha256,run.model_sha256) && ...
-        strcmp(e.registration_sha256,run.registration_sha256) && ...
-        strcmp(e.reference_execution_sha256,s.reference_execution_sha256) && e.process_pid~=run.process_pid);
+    assert(strcmp(e.schema,s.execution_schema) && strcmp(e.arm,s.arm) && e.collection_complete && ...
+        e.physical_simulation_completed && strcmp(e.stop_event,'ReachedStopTime') && ~e.production_recovery_allowed && ...
+        ~e.source_state_modified && ~e.used_C200_or_C2_terminal_state && ...
+        e.used_complete_operating_point==strcmp(s.arm,'bridge') && strcmp(e.model_sha256,run.model_sha256) && ...
+        strcmp(e.registration_sha256,s.registration_sha256) && ...
+        strcmp(e.reference_execution_sha256,run.reference_execution_sha256) && e.process_pid~=run.process_pid && e.window_s(end)==snapshot);
     c=e.candidate;verify(c.path,c.sha256);
-    assert(strcmp(c.sha256,r.candidate_sha256) && c.snapshot_s==snapshot && ~c.production_recovery_allowed);
+    [parent,name,ext]=fileparts(c.path);
+    assert(strcmp([name ext],s.candidate_name) && strcmpi(parent,fileparts(r.execution_path)) && ...
+        strcmp(c.sha256,r.candidate_sha256) && c.snapshot_s==snapshot && ~c.production_recovery_allowed);
     x=load(c.path,'operating_point','metadata');op=x.operating_point;m=x.metadata;
     assert(isa(op,'Simulink.op.ModelOperatingPoint') && op.snapshotTime==snapshot && ...
         op.loggedStates.numElements==73 && m.global_time_s==snapshot && m.process_pid==e.process_pid && ...
-        strcmp(m.model_sha256,run.model_sha256) && strcmp(m.registration_sha256,run.registration_sha256) && ~m.production_recovery_allowed);
+        strcmp(m.model_sha256,run.model_sha256) && strcmp(m.registration_sha256,s.registration_sha256) && ~m.production_recovery_allowed);
     src=struct('prefix_review_path',path,'prefix_review_sha256',digest,'prefix_execution_sha256',r.execution_sha256, ...
         'prefix_process_pid',e.process_pid,'operating_point_path',c.path,'operating_point_sha256',c.sha256,'snapshot_s',snapshot);
+end
+
+function proof=verified_moving_gate(repo,s,base,src)
+    r=read_verified(fullfile(repo,s.moving_restore_review_relative_path),s.moving_restore_review_sha256);
+    assert(strcmp(r.schema,'ecc_se_moving_restore_readback_v1') && strcmp(r.arm,'restore') && ...
+        r.moving_stage2_disk_handoff_verified && r.separate_MATLAB_process && r.all_named_values_exact && ...
+        ~r.production_recovery_allowed && isequal(r.absolute_ticks(:).',[base.snapshot_tick base.stop_tick]) && ...
+        strcmp(r.registration_sha256,s.moving_registration_sha256) && ...
+        strcmp(r.reference_execution_sha256,base.reference_execution_sha256) && strcmp(r.candidate_sha256,src.operating_point_sha256));
+    counts=struct2cell(r.packet_comparisons);
+    assert(numel(counts)==4 && sum(cellfun(@(x)x.trace_keys,counts))==729 && ...
+        all(cellfun(@(x)x.trace_keys==x.bitwise_matching_trace_keys,counts)));
+    e=read_verified(r.execution_path,r.execution_sha256);
+    assert(e.collection_complete && e.used_complete_operating_point && ~e.production_recovery_allowed && ...
+        strcmp(e.prefix.prefix_review_sha256,src.prefix_review_sha256) && ...
+        strcmp(e.prefix.prefix_execution_sha256,src.prefix_execution_sha256) && ...
+        strcmp(e.prefix.operating_point_sha256,src.operating_point_sha256) && strcmp(e.prefix.operating_point_path,src.operating_point_path));
+    proof=struct('review_sha256',s.moving_restore_review_sha256,'execution_sha256',r.execution_sha256, ...
+        'same_source_point_sha256',src.operating_point_sha256);
 end
 
 function load_library(path,digest)

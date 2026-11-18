@@ -26,14 +26,18 @@ def checked_slice(clock, start, stop):
         raise ValueError(f'Missing, duplicate, or shifted sample on absolute ticks {start}:{stop}')
 
 
-def compare_packet(reference, actual, start, stop):
+def compare_packet(reference, actual, start, stop, event_ticks=()):
     if reference.keys() != actual.keys():
         raise ValueError('Native trace identities changed')
+    if len(set(event_ticks)) != len(event_ticks) or any(not start < t < stop for t in event_ticks):
+        raise ValueError('Each event needs observed samples on both sides')
     nvalues = 0
     matches = 0
     bit_matches = 0
     key_changes = []
+    bit_changes = []
     maxima = {}
+    event_matches = {t: 0 for t in event_ticks}
     for key, old in reference.items():
         new = actual[key]
         original_clock = old['time_s'][start:stop+1]
@@ -45,7 +49,12 @@ def compare_packet(reference, actual, start, stop):
         nvalues += a.size
         eq = a == b
         matches += int(eq.all())
-        bit_matches += int(np.array_equal(a.view(np.uint64), b.view(np.uint64)))
+        abits, bbits = a.view(np.uint64), b.view(np.uint64)
+        bit_eq = abits == bbits
+        bit_matches += int(bit_eq.all())
+        for tick in event_ticks:
+            j = tick-start
+            event_matches[tick] += int(bit_eq[j-1:j+2].all())
         magnitude = float(np.max(np.abs(b-a)))
         if a.shape[1] == 1:
             maxima[old['unit']] = max(maxima.get(old['unit'], 0.0), magnitude)
@@ -55,10 +64,17 @@ def compare_packet(reference, actual, start, stop):
                 first_difference_tick=int(start+row), component_index_zero_based=int(col),
                 reference_at_first_difference=float(a[row,col]), observed_at_first_difference=float(b[row,col]),
                 max_abs_difference_raw_units=magnitude, changed_samples=int(np.count_nonzero(~eq.all(axis=1)))))
+        if not bit_eq.all():
+            row, col = np.argwhere(~bit_eq)[0]
+            bit_changes.append(dict(block_path=key[0], state_name=key[1], unit=old['unit'],
+                first_difference_tick=int(start+row), component_index_zero_based=int(col),
+                reference_ieee754_bits=f'{int(abits[row,col]):016X}', observed_ieee754_bits=f'{int(bbits[row,col]):016X}'))
     key_changes.sort(key=lambda x: (x['first_difference_tick'], x['block_path'], x['state_name']))
+    bit_changes.sort(key=lambda x: (x['first_difference_tick'], x['block_path'], x['state_name']))
     return dict(trace_keys=len(reference), matching_trace_keys=matches, bitwise_matching_trace_keys=bit_matches,
                 scalar_values=int(nvalues), window_samples=stop-start+1, scalar_max_abs_by_unit=maxima,
-                first_divergent_traces=key_changes[:12])
+                first_divergent_traces=key_changes[:12], first_bitwise_divergent_traces=bit_changes[:12],
+                event_three_tick_bitwise_matching_trace_keys={str(k): v for k,v in event_matches.items()})
 
 
 def _registration(file, digest):
@@ -69,10 +85,10 @@ def _registration(file, digest):
     return r
 
 
-def _candidate(record, execution, snapshot):
+def _candidate(record, execution, snapshot, name='QUARANTINE_native_prefix_operating_point.mat'):
     c = record['candidate']
     p = Path(c['path'])
-    if (p.resolve().parent != execution.resolve().parent or p.name != 'QUARANTINE_native_prefix_operating_point.mat'
+    if (p.resolve().parent != execution.resolve().parent or p.name != name
             or sha256(p) != c['sha256'] or c['production_recovery_allowed'] or c['snapshot_s'] != snapshot
             or c['public_state_group_count'] != 73 or
             {k: v['width'] for k,v in c['named_memory'].items()} != MEMORY_WIDTHS or
@@ -81,8 +97,7 @@ def _candidate(record, execution, snapshot):
     return c['sha256']
 
 
-def review(registration, registration_sha, execution, execution_sha, output):
-    s = _registration(registration, registration_sha)
+def load_native_reference(s):
     reference_file = REPO/s['reference_execution_relative_path']
     ref, d, *_ = load_cycle(reference_file, s['reference_execution_sha256'],
                             REPO/s['reference_contract_relative_path'], two_cycle=True)
@@ -90,14 +105,11 @@ def review(registration, registration_sha, execution, execution_sha, output):
     if (prior['execution_sha256'] != s['reference_execution_sha256'] or prior['restart_eligible'] or
             not prior['both_observed_scope_pass'] or not prior['both_registered_design_envelopes_pass']):
         raise ValueError('Require the accepted C2 observation reference, not a restart authorization')
-    e = verified(execution, execution_sha)
-    arm = e['arm']
-    if arm not in ('prefix','restore'):
-        raise ValueError('Unknown probe arm')
-    restored = arm == 'restore'
-    start = s['snapshot_tick'] if restored else 0
-    stop = s['stop_tick'] if restored else s['snapshot_tick']
-    if (e['schema'] != 'ecc_se_moving_restore_execution_v1' or e['registration_sha256'] != registration_sha or
+    return ref,d
+
+
+def check_execution(e, s, ref, d, registration_sha, start, stop, schema, restored):
+    if (e['schema'] != schema or e['registration_sha256'] != registration_sha or
             e['reference_execution_sha256'] != s['reference_execution_sha256'] or e['model_sha256'] != ref['model_sha256'] or
             Path(e['model_path']).resolve() != Path(ref['model_path']).resolve() or
             e['window_s'] != [start*DT,stop*DT] or e['absolute_command_horizons_s'] != ref['two_cycle_program']['existing_input_horizons_s'] or
@@ -110,6 +122,34 @@ def review(registration, registration_sha, execution, execution_sha, output):
     boundary = e['boundary']
     if verified(Path(boundary['path']), boundary['sha256']) != d['boundary']:
         raise ValueError('The probe boundary registry changed')
+
+
+def compare_execution_packets(e, d, start, stop, events=()):
+    if set(e['packets']) != set(GROUPS):
+        raise ValueError('A required probe packet is missing')
+    results = {}
+    for name, count in GROUPS.items():
+        p = e['packets'][name]
+        if p['columns'] != count or sha256(Path(p['path'])) != p['sha256']:
+            raise ValueError(f'Changed {name} probe packet')
+        ref_packet = d['native' if name == 'storage' else name]
+        if len(ref_packet) != count:
+            raise ValueError(f'Unexpected {name} reference coverage')
+        results[name] = compare_packet(ref_packet, load(Path(p['path'])), start, stop, events)
+    return results
+
+
+def review(registration, registration_sha, execution, execution_sha, output):
+    s = _registration(registration, registration_sha)
+    ref,d = load_native_reference(s)
+    e = verified(execution, execution_sha)
+    arm = e['arm']
+    if arm not in ('prefix','restore'):
+        raise ValueError('Unknown probe arm')
+    restored = arm == 'restore'
+    start = s['snapshot_tick'] if restored else 0
+    stop = s['stop_tick'] if restored else s['snapshot_tick']
+    check_execution(e,s,ref,d,registration_sha,start,stop,'ecc_se_moving_restore_execution_v1',restored)
     snapshot = s['snapshot_tick']*DT
     separate_pid = False
     if restored:
@@ -128,17 +168,7 @@ def review(registration, registration_sha, execution, execution_sha, output):
             raise ValueError('The restore did not load the checked prefix in a separate process')
     else:
         candidate_sha = _candidate(e, execution, snapshot)
-    if set(e['packets']) != set(GROUPS):
-        raise ValueError('A required probe packet is missing')
-    results = {}
-    for name, count in GROUPS.items():
-        p = e['packets'][name]
-        if p['columns'] != count or sha256(Path(p['path'])) != p['sha256']:
-            raise ValueError(f'Changed {name} probe packet')
-        ref_packet = d['native' if name == 'storage' else name]
-        if len(ref_packet) != count:
-            raise ValueError(f'Unexpected {name} reference coverage')
-        results[name] = compare_packet(ref_packet, load(Path(p['path'])), start, stop)
+    results = compare_execution_packets(e,d,start,stop)
     exact = all(r['trace_keys'] == r['matching_trace_keys'] for r in results.values())
     result = dict(schema='ecc_se_moving_restore_readback_v1', arm=arm, registration_sha256=registration_sha,
         execution_path=str(execution.resolve()), execution_sha256=execution_sha, review_sha256=sha256(Path(__file__)),
