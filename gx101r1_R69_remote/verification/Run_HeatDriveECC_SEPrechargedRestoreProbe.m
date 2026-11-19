@@ -1,12 +1,21 @@
 function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,folder,arm,source_review,review_sha)
 % Bounded same-model disk handoffs and one registered native successor cycle.
-    assert(ismember(arm,{'prefix','restore','bridge','warm_restore','cycle3'}) && ~isfolder(folder));
-    third=strcmp(arm,'cycle3');warm=third || ismember(arm,{'bridge','warm_restore'});restore=~strcmp(arm,'prefix');
+    endpoint=ismember(arm,{'c3_endpoint_on','c3_endpoint_off'});
+    experiment=endpoint || strcmp(arm,'stats_replay');
+    assert((experiment || ismember(arm,{'prefix','restore','bridge','warm_restore','cycle3'})) && ~isfolder(folder));
+    third=strcmp(arm,'cycle3');warm=third || experiment || ismember(arm,{'bridge','warm_restore'});restore=~strcmp(arm,'prefix');
     external=ismember(arm,{'restore','warm_restore'});
     assert((external && nargin==7) || (~external && nargin==5));
     s=read_verified(registration,digest);
     warm_digest=digest;
-    if third
+    if experiment
+        test=s;
+        assert(strcmp(test.schema,'ecc_se_native_endpoint_cost_probe_v1') && ~test.production_recovery_allowed && ...
+            isequal(test.endpoint_probe_ticks(:).',[30000 31100]) && isequal(test.known_replay_ticks(:).',[10400 13600]) && ...
+            strcmp(test.only_altered_setting,'SimscapeLogSimulationStatistics'));
+        s=read_verified(fullfile(repo,test.c3_registration_relative_path),test.c3_registration_sha256);
+    end
+    if third || experiment
         c3=s;
         assert(strcmp(c3.schema,'ecc_se_native_c3_probe_v1') && ~c3.production_recovery_allowed && ...
             isequal(c3.overlap_ticks(:).',[10400 20000]) && isequal(c3.new_cycle_ticks(:).',[20000 30000]));
@@ -32,11 +41,15 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
             source=struct('readback_schema','ecc_se_warm_bridge_readback_v1','arm','bridge', ...
                 'execution_schema',schema,'registration_sha256',warm_digest,'gate','warm_candidate_admitted_to_probe', ...
                 'candidate_name','QUARANTINE_native_warm_operating_point.mat');
-            if third
+            if third || experiment
                 assert(ticks(1)==c3.overlap_ticks(1));
                 ticks=[c3.overlap_ticks(1) c3.new_cycle_ticks(2)];
                 schema='ecc_se_native_c3_execution_v1';capture_file='QUARANTINE_native_C3_operating_point.mat';
                 source_review=fullfile(repo,c3.bridge_review_relative_path);review_sha=c3.bridge_review_sha256;
+                if experiment
+                    schema='ecc_se_native_endpoint_cost_execution_v1';capture_file='';
+                    if endpoint,ticks=test.endpoint_probe_ticks(:).';else,ticks=test.known_replay_ticks(:).';end
+                end
             end
         end
     elseif restore
@@ -90,18 +103,44 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         assert(isequaln(numerics.after,reference.execution_numerics),'Frozen C2 numerics changed.');
         run.checksum_policy='error/error';
         horizons=command_witness(model,reference.two_cycle_program.existing_input_horizons_s);
-        if third
+        if third || endpoint
             run.prior_absolute_command_horizons_s=horizons;
-            [horizons,run.command_extension]=extend_third_cycle(horizons,folder);
+            last_tick=30000;prior_command=[];
+            if endpoint
+                [parent,prior,parent_file]=checked_c3_source(repo,test,c3,run);
+                prior_command=read_command_witness(parent);
+                last_tick=ticks(2);
+            end
+            [horizons,run.command_extension]=extend_third_cycle(horizons,folder,last_tick,prior_command);
         end
         run.absolute_command_horizons_s=command_witness(model,horizons);
+        if experiment
+            settings={'SimscapeLogType','SimscapeLogSimulationStatistics','SimscapeLogLimitData', ...
+                'SimscapeLogDataHistory','SimscapeLogDecimation','SimscapeLogToSDI','SaveState'};
+            logging_before=logging_settings(model,settings);
+            assert(strcmp(logging_before.SimscapeLogType,'all') && strcmp(logging_before.SimscapeLogSimulationStatistics,'on') && ...
+                Resolve_HeatDriveECC_ObservationCount(logging_before.SimscapeLogDecimation)==1);
+            if ~strcmp(arm,'c3_endpoint_on'),set_param(model,test.only_altered_setting,'off');end
+            run.observation_settings_before=logging_before;
+            run.observation_settings_effective=logging_settings(model,settings);
+            later=Configure_HeatDriveECC_NativeConsistencyProbe(model,'inherited');
+            assert(isequaln(later.after,numerics.after),'Logging change affected numerics.');
+            if endpoint
+                run.SMA_reset_command=read_reset_window(ticks,reference);
+            end
+        end
         input=Simulink.SimulationInput(model).setModelParameter('CaptureErrors','on','StopTime',sprintf('%.17g',stop));
         input=input.setVariable('cold_public_targets',point).setVariable('SE_compliant_requested_velocity', ...
             evalin('base','SE_compliant_requested_velocity'));
         if restore
-            [op,src]=admitted_candidate(source_review,review_sha,run,source,window(1));
-            if strcmp(arm,'bridge'),run.moving_gate=verified_moving_gate(repo,s,base,src);end
-            if third,run.warm_gate=verified_warm_gate(repo,c3,s,base,src);end
+            if endpoint
+                [op,src]=load_candidate(parent,parent_file,fullfile(repo,test.scoped_review_relative_path), ...
+                    test.scoped_review_sha256,prior,run,test.c3_registration_sha256,'QUARANTINE_native_C3_operating_point.mat',window(1));
+            else
+                [op,src]=admitted_candidate(source_review,review_sha,run,source,window(1));
+                if strcmp(arm,'bridge'),run.moving_gate=verified_moving_gate(repo,s,base,src);end
+                if third || experiment,run.warm_gate=verified_warm_gate(repo,c3,s,base,src);end
+            end
             before=op.loggedStates;input=input.setInitialState(op);
             if warm,run.source=src;else,run.prefix=src;end
             run.used_complete_operating_point=true;
@@ -110,6 +149,12 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         observer=onCleanup(@() HeatDriveECC_ObserverContext('clear',model));
         fprintf('SCIENTIFIC_SEGMENT_START native_SE_%s=%.3f..%.3f\n',arm,run.window_s);
         timer=tic;out=sim(input);run.sim_wall_s=toc(timer);
+        if experiment
+            timing=out.SimulationMetadata.TimingInfo;
+            run.vendor_wall_s=struct('initialize',timing.InitializationElapsedWallTime, ...
+                'execute',timing.ExecutionElapsedWallTime,'terminate',timing.TerminationElapsedWallTime, ...
+                'total',timing.TotalElapsedWallTime);
+        end
         run.stop_event=out.SimulationMetadata.ExecutionInfo.StopEvent;
         run.physical_simulation_completed=strcmp(run.stop_event,'ReachedStopTime') && isempty(out.ErrorMessage);
         run.snapshot_error='';
@@ -187,27 +232,51 @@ function names=se_command_names()
     names=[{'SE_compliant_requested_velocity'},arrayfun(@(k)sprintf('SE_PhaseSynchronousValve_%d',k),1:6,'UniformOutput',false)];
 end
 
-function [horizons,evidence]=extend_third_cycle(horizons,folder)
+function [horizons,evidence]=extend_third_cycle(horizons,folder,last_tick,prior)
     names=se_command_names();
-    prefix_time_s=(0:20000)'*.001;extended_time_s=(0:30000)'*.001;
+    prefix_time_s=(0:20000)'*.001;extended_time_s=(0:last_tick)'*.001;
+    period_index=mod((0:last_tick-20001)',10000)+2;
     prefix_values=zeros(numel(prefix_time_s),numel(names));extended_values=zeros(numel(extended_time_s),numel(names));
     for k=1:numel(names)
         name=names{k};old=evalin('base',name);v=old.Data(:);
         assert(isa(old,'timeseries') && isequal(old.Time(:),prefix_time_s) && numel(v)==numel(prefix_time_s) && all(isfinite(v)));
         assert(v(1)==0 && v(10001)==0 && v(end)==0 && isequal(typecast(v(10002:end),'uint64'),typecast(v(2:10001),'uint64')));
-        extended=timeseries([v;v(2:10001)],extended_time_s);
+        extended=timeseries([v;v(period_index)],extended_time_s);
         assert(isequal(typecast(extended.Time(1:20001),'uint64'),typecast(old.Time(:),'uint64')) && ...
             isequal(typecast(extended.Data(1:20001),'uint64'),typecast(v,'uint64')) && ...
             strcmp(extended.DataInfo.Interpolation.Name,old.DataInfo.Interpolation.Name) && ...
             strcmp(extended.TimeInfo.Units,old.TimeInfo.Units));
         prefix_values(:,k)=v;extended_values(:,k)=extended.Data(:);
-        horizons.(name)=[0 30];assignin('base',name,extended);
+        if ~isempty(prior)
+            assert(isequal(prior.names,names) && isequal(prior.extended_time_s,extended_time_s(1:30001)) && ...
+                isequal(typecast(prior.extended_values(:,k),'uint64'),typecast(extended.Data(1:30001),'uint64')));
+        end
+        horizons.(name)=[0 extended_time_s(end)];assignin('base',name,extended);
     end
-    assert(all(cellfun(@(h)h(1)<=0 && h(2)>=30,struct2cell(horizons))), 'Uncovered forcing after C2');
+    assert(all(cellfun(@(h)h(1)<=0 && h(2)>=extended_time_s(end),struct2cell(horizons))), 'Uncovered forcing after C2');
     file=fullfile(folder,'SE_command_extension_witness.mat');
     save(file,'names','prefix_time_s','prefix_values','extended_time_s','extended_values','-v7');
-    evidence=struct('path',file,'sha256',file_hash(file),'prefix_tick_count',20001,'extended_tick_count',30001, ...
+    evidence=struct('path',file,'sha256',file_hash(file),'prefix_tick_count',20001,'extended_tick_count',last_tick+1, ...
         'unchanged_prefix_and_periodic_tail_checked',true,'modified_commands',{names});
+end
+
+function p=read_command_witness(parent)
+    c=parent.command_extension;
+    verify(c.path,c.sha256);
+    p=load(c.path,'names','extended_time_s','extended_values');
+end
+
+function values=logging_settings(model,keys)
+    values=struct();
+    for k=1:numel(keys),values.(keys{k})=get_param(model,keys{k});end
+end
+
+function values=read_reset_window(ticks,reference)
+    s=evalin('base','SMA_pressure_feedback_reset_command');
+    assert(isa(s,'timeseries') && reference.two_cycle_program.existing_input_horizons_s.SMA_pressure_feedback_reset_command(end)>=ticks(2)*.001);
+    t=s.Time(:);u=s.Data(:);sample=(ticks(1):ticks(2))'*.001;
+    values=interp1(t,u,sample+4*eps(sample),'previous');
+    assert(values(1)==1 && values(end)==0 && all(ismember(values,[0 1])));
 end
 
 function horizons=command_witness(model,frozen)
@@ -270,6 +339,23 @@ function proof=verified_warm_gate(repo,c3,s,base,src)
         'same_source_point_sha256',src.operating_point_sha256);
 end
 
+function [e,r,file]=checked_c3_source(repo,test,c3,run)
+    r=read_verified(fullfile(repo,test.scoped_review_relative_path),test.scoped_review_sha256);
+    assert(strcmp(r.schema,'ecc_se_native_c3_readback_v1') && strcmp(r.registration_sha256,test.c3_registration_sha256) && ...
+        strcmp(r.reference_execution_sha256,run.reference_execution_sha256) && r.overlap_bitwise_exact && ...
+        r.observed_mechanism_and_design.observed_scope_pass && r.requires_separate_native_terminal_restore && ...
+        isempty(r.failed_diagnostic_gates) && ~r.rejected_diagnostic && ~r.periodic_steady_state && ...
+        ~r.endpoint_eligible_for_bounded_followon_audit && ~r.production_recovery_allowed && ...
+        r.terminal_reset_context.reset_at_tick==30000 && ~r.terminal_reset_context.native_endpoint_restore_verified);
+    file=r.execution_path;e=read_verified(file,r.execution_sha256);
+    assert(strcmp(e.schema,'ecc_se_native_c3_execution_v1') && strcmp(e.arm,'cycle3') && ...
+        e.collection_complete && e.physical_simulation_completed && strcmp(e.stop_event,'ReachedStopTime') && ...
+        ~e.source_state_modified && e.used_complete_operating_point && ~e.used_C200_or_C2_terminal_state && ...
+        ~e.production_recovery_allowed && strcmp(e.model_sha256,run.model_sha256) && ...
+        strcmp(e.registration_sha256,test.c3_registration_sha256) && strcmp(e.reference_execution_sha256,run.reference_execution_sha256) && ...
+        isequal(e.window_s(:).',[c3.overlap_ticks(1) c3.new_cycle_ticks(2)]*.001) && e.process_pid~=run.process_pid);
+end
+
 function [op,src]=admitted_candidate(path,digest,run,s,snapshot)
     r=read_verified(path,digest);
     assert(strcmp(r.schema,s.readback_schema) && strcmp(r.arm,s.arm) && ...
@@ -282,14 +368,18 @@ function [op,src]=admitted_candidate(path,digest,run,s,snapshot)
         e.used_complete_operating_point==strcmp(s.arm,'bridge') && strcmp(e.model_sha256,run.model_sha256) && ...
         strcmp(e.registration_sha256,s.registration_sha256) && ...
         strcmp(e.reference_execution_sha256,run.reference_execution_sha256) && e.process_pid~=run.process_pid && e.window_s(end)==snapshot);
+    [op,src]=load_candidate(e,r.execution_path,path,digest,r,run,s.registration_sha256,s.candidate_name,snapshot);
+end
+
+function [op,src]=load_candidate(e,execution_path,path,digest,r,run,registration_sha,candidate_name,snapshot)
     c=e.candidate;verify(c.path,c.sha256);
     [parent,name,ext]=fileparts(c.path);
-    assert(strcmp([name ext],s.candidate_name) && strcmpi(parent,fileparts(r.execution_path)) && ...
+    assert(strcmp([name ext],candidate_name) && strcmpi(parent,fileparts(execution_path)) && ...
         strcmp(c.sha256,r.candidate_sha256) && c.snapshot_s==snapshot && ~c.production_recovery_allowed);
     x=load(c.path,'operating_point','metadata');op=x.operating_point;m=x.metadata;
     assert(isa(op,'Simulink.op.ModelOperatingPoint') && op.snapshotTime==snapshot && ...
         op.loggedStates.numElements==73 && m.global_time_s==snapshot && m.process_pid==e.process_pid && ...
-        strcmp(m.model_sha256,run.model_sha256) && strcmp(m.registration_sha256,s.registration_sha256) && ~m.production_recovery_allowed);
+        strcmp(m.model_sha256,run.model_sha256) && strcmp(m.registration_sha256,registration_sha) && ~m.production_recovery_allowed);
     src=struct('prefix_review_path',path,'prefix_review_sha256',digest,'prefix_execution_sha256',r.execution_sha256, ...
         'prefix_process_pid',e.process_pid,'operating_point_path',c.path,'operating_point_sha256',c.sha256,'snapshot_s',snapshot);
 end

@@ -2,6 +2,8 @@ import unittest
 
 import numpy as np
 
+from Review_HeatDriveECC_SEEndpointCost import SETTING, checked_logging
+from Review_HeatDriveECC_SEPrechargedRestoreProbe import compare_packet
 from Review_HeatDriveECC_SEWarmC3 import COMMANDS, DT, trace_window, validate_command_array
 
 
@@ -51,6 +53,34 @@ class NativeSuccessorTest(unittest.TestCase):
         out = trace_window({key:dict(time_s=t,values=v,unit='K')},20000,30000,origin=10400,end=30000)[key]
         self.assertEqual(out['time_s'][900],t[10500])
         self.assertTrue(np.shares_memory(v,out['values']))
+
+    def test_advance_command_prefix_without_wrap_or_dropped_boundary(self):
+        a = witness()
+        a['extended_values'] = np.vstack((a['extended_values'],a['prefix_values'][1:1101]))
+        a['extended_time_s'] = np.arange(31101)*DT
+        validate_command_array(a,31100)
+        a['extended_values'][30001,0] = 1
+        with self.assertRaisesRegex(ValueError,'exact copy'):
+            validate_command_array(a,31100)
+
+    def test_comparison_indexes_relative_to_actual_reference_start(self):
+        k = ('pump','p')
+        t = np.arange(29999,30003)*DT
+        trace = dict(unit='Pa',time_s=t,values=np.arange(4,dtype=float)[:,None])
+        new = dict(unit='Pa',time_s=t[1:3],values=trace['values'][1:3])
+        r = compare_packet({k:trace},{k:new},30000,30001,reference_origin=29999)
+        self.assertEqual(r['bitwise_matching_trace_keys'],1)
+        self.assertEqual(r['scalar_values'],2)
+
+    def test_statistics_contrast_cannot_change_logging_decimation(self):
+        b = {SETTING:'on','SimscapeLogType':'all','SimscapeLogDecimation':1}
+        a = dict(b,**{SETTING:'off'})
+        e = dict(observation_settings_before=b,observation_settings_effective=a,
+                 vendor_wall_s={'initialize':10,'execute':2,'terminate':1,'total':13})
+        self.assertEqual(checked_logging(e,False),a)
+        a['SimscapeLogDecimation'] = 2
+        with self.assertRaisesRegex(ValueError,'more than'):
+            checked_logging(e,False)
 
 
 if __name__ == '__main__':

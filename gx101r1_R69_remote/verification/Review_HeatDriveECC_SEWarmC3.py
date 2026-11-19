@@ -68,36 +68,38 @@ def read_inputs(registration, digest):
     return s,base,reference,(pfile,ps,p,parent,op_hash),w,prior
 
 
-def validate_command_array(a):
+def validate_command_array(a, last_tick=30000):
     prefix,extended = a['prefix_values'],a['extended_values']
     checked_slice(a['prefix_time_s'],0,NEW[0])
-    checked_slice(a['extended_time_s'],0,NEW[1])
-    if (tuple(a['names']) != COMMANDS or prefix.shape != (20001,7) or extended.shape != (30001,7) or
+    checked_slice(a['extended_time_s'],0,last_tick)
+    indices = np.arange(last_tick-20000)%10000+1
+    if (last_tick < 30000 or tuple(a['names']) != COMMANDS or prefix.shape != (20001,7) or extended.shape != (last_tick+1,7) or
             prefix.dtype != np.float64 or extended.dtype != np.float64 or not np.isfinite(extended).all() or
             not np.array_equal(a['prefix_time_s'].view(np.uint64),a['extended_time_s'][:20001].view(np.uint64)) or
             not np.array_equal(prefix.view(np.uint64),extended[:20001].view(np.uint64)) or
             not np.all(extended[::10000] == 0) or
-            any(not np.array_equal(extended[i+1:i+10001].view(np.uint64),prefix[1:10001].view(np.uint64))
-                for i in (10000,20000))):
+            not np.array_equal(prefix[10001:].view(np.uint64),prefix[1:10001].view(np.uint64)) or
+            not np.array_equal(extended[20001:].view(np.uint64),prefix[indices].view(np.uint64))):
         raise ValueError('The seven commands were not extended by an exact copy of the first cycle')
     return prefix
 
 
-def command_evidence(e,execution,ref,d):
+def command_evidence(e,execution,ref,d,*,last_tick=30000):
     old = ref['two_cycle_program']['existing_input_horizons_s']
     if e['prior_absolute_command_horizons_s'] != old or any(old[n] != [0,20] for n in COMMANDS):
         raise ValueError('C2 command horizons changed before extension')
-    extended = dict(old,**{n:[0,30] for n in COMMANDS})
-    if any(start > 0 or stop < 30 for start,stop in extended.values()):
+    stop_expected = last_tick*DT
+    extended = dict(old,**{n:[0,stop_expected] for n in COMMANDS})
+    if any(start > 0 or stop < stop_expected for start,stop in extended.values()):
         raise ValueError('A command is not defined on the full continuation')
     r = e['command_extension']
     path = Path(r['path'])
     if (path.resolve() != execution.resolve().parent/'SE_command_extension_witness.mat' or
             sha256(path) != r['sha256'] or tuple(r['modified_commands']) != COMMANDS or
-            (r['prefix_tick_count'],r['extended_tick_count']) != (20001,30001) or
+            (r['prefix_tick_count'],r['extended_tick_count']) != (20001,last_tick+1) or
             not r['unchanged_prefix_and_periodic_tail_checked']):
         raise ValueError('Missing command witness')
-    prefix = validate_command_array(loadmat(path,simplify_cells=True))
+    prefix = validate_command_array(loadmat(path,simplify_cells=True),last_tick)
     measured = np.column_stack([scalar(d,DRIVE,'requested_speed','m/s'),
                                 *(scalar(d,DRIVE,f'opening{i}','1') for i in range(1,7))])
     error = abs(prefix-measured).max(axis=0)

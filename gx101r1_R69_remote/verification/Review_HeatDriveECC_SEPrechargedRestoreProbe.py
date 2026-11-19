@@ -26,11 +26,14 @@ def checked_slice(clock, start, stop):
         raise ValueError(f'Missing, duplicate, or shifted sample on absolute ticks {start}:{stop}')
 
 
-def compare_packet(reference, actual, start, stop, event_ticks=()):
+def compare_packet(reference, actual, start, stop, event_ticks=(), *, reference_origin=0):
     if reference.keys() != actual.keys():
         raise ValueError('Native trace identities changed')
     if len(set(event_ticks)) != len(event_ticks) or any(not start < t < stop for t in event_ticks):
         raise ValueError('Each event needs observed samples on both sides')
+    if start < reference_origin:
+        raise ValueError('Requested window begins before the reference')
+    indices = slice(start-reference_origin,stop+1-reference_origin)
     nvalues = 0
     matches = 0
     bit_matches = 0
@@ -40,10 +43,10 @@ def compare_packet(reference, actual, start, stop, event_ticks=()):
     event_matches = {t: 0 for t in event_ticks}
     for key, old in reference.items():
         new = actual[key]
-        original_clock = old['time_s'][start:stop+1]
+        original_clock = old['time_s'][indices]
         checked_slice(original_clock, start, stop)
         checked_slice(new['time_s'], start, stop)
-        a, b = old['values'][start:stop+1], new['values']
+        a, b = old['values'][indices], new['values']
         if old['unit'] != new['unit'] or a.shape != b.shape:
             raise ValueError(f'Unit or channel dimensions changed: {key}')
         nvalues += a.size
