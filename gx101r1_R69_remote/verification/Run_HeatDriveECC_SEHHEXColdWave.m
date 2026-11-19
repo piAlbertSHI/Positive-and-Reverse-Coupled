@@ -124,10 +124,12 @@ function [op,i,T]=move_initial_target(i,path)
     all=i.retained_public_targets;remove=strcmp({all.block_path},path);
     assert(sum(remove)==1 && strcmp(all(remove).state_name,'T') && strcmp(all(remove).unit,'K'));
     T=all(remove).value;i.retained_public_targets=all(~remove);
-    c=i.control_volumes;b=strcmp({c.storage_blocks.block_path},path);
+    c=i.control_volumes;blocks=c.storage_blocks;
+    if isstruct(blocks),blocks=num2cell(blocks);end
+    b=cellfun(@(r)strcmp(r.block_path,path),blocks);
     m=strcmp(c.storage_paths,path);type=strcmp(c.type_names,'Thermal Mass');
     assert(sum(b)==1 && sum(m)==1 && sum(type)==1);
-    c.storage_blocks=c.storage_blocks(~b);c.storage_paths=c.storage_paths(~m);
+    c.storage_blocks=blocks(~b);c.storage_paths=c.storage_paths(~m);
     c.type_counts(type)=c.type_counts(type)-1;i.control_volumes=c;
     op=simscape.op.OperatingPoint;
     for q=i.retained_public_targets(:).',op=set(op,q.path,simscape.op.Target(q.value,q.unit,q.priority));end
