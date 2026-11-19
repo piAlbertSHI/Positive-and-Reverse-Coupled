@@ -2,6 +2,8 @@
 import argparse
 from math import fsum
 from pathlib import Path
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 import numpy as np
 from scipy.io import loadmat
@@ -180,7 +182,7 @@ def control_volumes(record):
     return dict(absolute_window_s=[20,30], positive_sign='inward port transfer or increase in stored inventory',
                 inventory_rows={k:dict(components=[r['block_path'] for r in rows],
                     **{n:fsum(r[n] for r in rows) for n in columns}) for k,rows in sorted(groups.items())},
-                CHEX_sensor=dict(work_equivalent_J=10*metric['all_cycle_CHEX_sensor_W'],
+                CHEX_sensor=dict(integrated_interface_heat_J=10*metric['all_cycle_CHEX_sensor_W'],
                                  is_interface_heat_not_an_additional_source=True,
                                  native_wall_disagreement_max_W=metric['CHEX_sensor_minus_native_wall_max_abs_W']),
                 SMA_pump=dict(signed_hydraulic_work_J=energy['supplemental_SMA_hydraulic_signed_work_J'],
@@ -192,7 +194,51 @@ def control_volumes(record):
                 complete_drive_and_system_COP_qualified=False)
 
 
-def review(registration,digest,execution,execution_sha,output):
+def reset_port_proof(model_path):
+    with ZipFile(model_path) as model:
+        root = ElementTree.fromstring(model.read('simulink/systems/system_root.xml'))
+    blocks = {b.get('Name'):b for b in root.iter('Block')}
+    source = blocks['SMAPressureFeedbackResetFromWorkspace']
+    integral = blocks['SMAPressurePI_Integrator']
+    sink = blocks['ToWorkspace_cv_PI_sma_state']
+    params = lambda b: {p.get('Name'):p.text for p in b.findall('P')}
+    required = {source.get('SID')+'#out:1':integral.get('SID')+'#in:2',
+                integral.get('SID')+'#out:1':sink.get('SID')+'#in:1'}
+    found = {src:False for src in required}
+    for wire in root.iter('Line'):
+        src = wire.findtext("P[@Name='Src']")
+        if src in required:
+            found[src] |= any(p.text == required[src] for p in wire.iterfind(".//P[@Name='Dst']"))
+    if (not all(found.values()) or integral.get('BlockType') != 'Integrator' or
+            params(integral).get('ExternalReset') != 'level' or params(source).get('Interpolate') != 'off' or
+            params(source).get('VariableName') != 'SMA_pressure_feedback_reset_command' or
+            params(sink).get('VariableName') != 'cv_PI_sma_state'):
+        raise ValueError('The frozen native PI port does not match the checked reset semantics')
+    return required
+
+
+def checked_terminal_reset(e,plan,pi,proof_path,digest):
+    f = verified(proof_path,digest)
+    if (f['schema'] != 'ecc_se_terminal_reset_semantics_v1' or f['clock_s'] != DT or f['solver'] != 'ode3' or
+            f['MATLAB_release'] != e['MATLAB_release'] or f['external_reset'] != 'level' or
+            f['process_pid'] == e['process_pid'] or not f['reset_semantics_verified'] or
+            f['native_thermal_network_run'] or f['C3_checkpoint_loaded'] or not f['toy_event_readback_matches'] or
+            f['reset_program_path'] != plan['workspace_path'] or f['reset_program_sha256'] != plan['workspace_sha256'] or
+            sha256(Path(f['reset_program_path'])) != f['reset_program_sha256'] or
+            f['producer_sha256'] != sha256(REPO/'verification/Audit_HeatDriveECC_SETerminalResetSemantics.m')):
+        raise ValueError('Reset semantics are not verified by the scoped fixture and frozen native reset program')
+    scheduled = dict(zip(f['actual_program_ticks'],f['actual_program_values']))
+    if (any((scheduled[t-1],scheduled[t]) != (0,1) for t in (20000,25000,30000)) or
+            any(pi[i-1] == 0 or pi[i] != 0 for i in (5000,10000))):
+        raise ValueError('The sampled native PI output does not show the registered reset transition')
+    return dict(fixture_path=str(proof_path.resolve()),fixture_sha256=digest,
+        verified_wires=reset_port_proof(e['model_path']), reset_at_tick=30000,
+        reset_command_before_and_at=[scheduled[29999],scheduled[30000]],
+        standard_output_before_and_at=pi[-2:].tolist(),
+        standard_output_is_post_reset_not_checkpoint_storage=True, native_endpoint_restore_verified=False)
+
+
+def review(registration,digest,execution,execution_sha,output,*,reset_proof=None):
     s,base,reference,source,w,prior = read_inputs(registration,digest)
     ref,d,plan,init,design,liquid = reference
     e = verified(execution,execution_sha)
@@ -207,8 +253,10 @@ def review(registration,digest,execution,execution_sha,output):
         raise ValueError('The actual C3 process did not use the independently checked warm source')
     packets,actual,new_values = observations(e,d,execution)
     candidate = _candidate(e,execution,30,OP_NAME,require_nonzero_pi=False)
-    pi = float(packet_scalar(actual['workspace'],'cv_PI_sma_state','model-signal')[-1])
+    pi = packet_scalar(actual['workspace'],'cv_PI_sma_state','model-signal')
     memory = e['candidate']['named_memory']['SMAPressurePI_Integrator']
+    direct = memory['min'] == memory['max'] == float(pi[-1])
+    reset_context = None if reset_proof is None else checked_terminal_reset(e,plan,pi,*reset_proof)
     record,_ = evaluate_cycle(ref,actual,plan,init,design,liquid,cold_start=False,
                               expected_hex_routes=prior['transient_EQ9_EQ10']['channels'])
     metric = record['transient_EQ9_EQ10']
@@ -217,19 +265,24 @@ def review(registration,digest,execution,execution_sha,output):
     exact = all_bitwise(packets)
     gates = {**record['check_results'],
              'pressure_dose_and_full_blow_design':record['matched_precharge_and_phase_program']['diagnostic_capacity_conditions_met'],
-             'C2_overlap_exact':exact,'terminal_SMA_PI_matches_actual_state':memory['min'] == memory['max'] == pi}
+             'C2_overlap_exact':exact}
+    if reset_context is None:
+        gates['terminal_SMA_PI_matches_actual_state'] = direct
     failed = [k for k,v in gates.items() if not v]
     result = dict(schema=READBACK_SCHEMA, registration_sha256=digest, execution_sha256=execution_sha,
         execution_path=str(execution.resolve()), reviewer_sha256=sha256(Path(__file__)), process_pid=e['process_pid'],
         reference_execution_sha256=base['reference_execution_sha256'], reference_cycle_review_sha256=s['cycle2_review_sha256'],
-        source_operating_point_sha256=op_hash, candidate_sha256=candidate, terminal_actual_SMA_PI=pi,
+        source_operating_point_sha256=op_hash, candidate_sha256=candidate, terminal_actual_SMA_PI=float(pi[-1]),
+        terminal_saved_SMA_PI=memory['max'], terminal_port_equals_snapshot=direct,
+        terminal_reset_context=reset_context, requires_separate_native_terminal_restore=reset_context is not None,
         overlap_ticks=list(OVERLAP), new_cycle_ticks=list(NEW), command_extension=command, no_interpolation=True,
         clock_roundoff_bound_in_ulps=16,
         packet_comparisons=packets, overlap_scalar_values=sum(p['scalar_values'] for p in packets.values()),
         new_cycle_scalar_values=new_values, overlap_bitwise_exact=exact, observed_mechanism_and_design=record,
         control_volume_ledger=control_volumes(record), same_phase_C2_to_C3_drift=drift,
         diagnostic_gate_results=gates, failed_diagnostic_gates=failed, rejected_diagnostic=bool(failed),
-        endpoint_eligible_for_bounded_followon_audit=not failed, production_recovery_allowed=False,
+        endpoint_eligible_for_bounded_followon_audit=not failed and direct and reset_context is None,
+        production_recovery_allowed=False,
         periodic_steady_state=False, table4_eligible=False)
     write(output,result)
     return result
@@ -241,8 +294,13 @@ if __name__ == '__main__':
         parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--registration-sha256',required=True)
     parser.add_argument('--execution-sha256',required=True)
+    parser.add_argument('--terminal-reset-fixture',type=Path)
+    parser.add_argument('--terminal-reset-fixture-sha256')
     a = parser.parse_args()
-    result = review(a.registration,a.registration_sha256,a.execution,a.execution_sha256,a.output)
+    if bool(a.terminal_reset_fixture) != bool(a.terminal_reset_fixture_sha256):
+        parser.error('Pass both the reset fixture path and its hash')
+    proof = (a.terminal_reset_fixture,a.terminal_reset_fixture_sha256) if a.terminal_reset_fixture else None
+    result = review(a.registration,a.registration_sha256,a.execution,a.execution_sha256,a.output,reset_proof=proof)
     print({k:result[k] for k in ('overlap_scalar_values','new_cycle_scalar_values','overlap_bitwise_exact',
           'failed_diagnostic_gates','endpoint_eligible_for_bounded_followon_audit')})
     if result['rejected_diagnostic']:
