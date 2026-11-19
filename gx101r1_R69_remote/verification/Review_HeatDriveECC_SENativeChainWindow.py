@@ -76,6 +76,39 @@ def endpoint_values(data):
     return data_out
 
 
+def original_window_index(chain, sink_paths):
+    p = chain.reference[2]
+    opts = Path(p['source_root'])/'CV_options.mat'
+    if sha256(opts)!=p['source_options_sha256']:
+        raise ValueError('Independent MATLAB check must use the actual frozen options')
+    segments = []
+    for link in chain.reviews[-10:]:
+        r = verified(Path(link['path']),link['sha256'])
+        e = verified(Path(r['execution_path']),r['execution_sha256'])
+        segments.append(dict(absolute_ticks=r['absolute_cycle_ticks'],
+                             packets={g:e['packets'][g] for g in ('workspace','storage')}))
+    if len(segments)!=10 or any(a['absolute_ticks'][1]!=b['absolute_ticks'][0]
+                                for a,b in zip(segments,segments[1:])):
+        raise ValueError('Require ten measured consecutive cycle packets')
+    return dict(schema='ecc_se_native_rolling_window_index_v1',
+                absolute_ticks=[segments[0]['absolute_ticks'][0],segments[-1]['absolute_ticks'][1]],
+                sample_step_s=.001,sink_paths=sink_paths,options=info(opts,p['source_options_sha256']),
+                segments=segments,production_recovery_allowed=False)
+
+
+def original_sink_paths(labels):
+    sinks = {}
+    for p in labels[42:]:
+        name = ('SHEX' if p.endswith('/SHEX/HotSinkMass') else
+                'HHEX' if p.endswith('/HotSinkMass') else 'CHEX' if p.endswith('/ColdSinkMass') else None)
+        if name is None or name in sinks:
+            raise ValueError('Unexpected original thermal endpoint mapping')
+        sinks[name] = p
+    if set(sinks)!={'SHEX','HHEX','CHEX'}:
+        raise ValueError('Missing an originally observed thermal sink')
+    return sinks
+
+
 def prepare(a):
     chain = Chain(a.registration,a.registration_sha256)
     chain.resume(info(a.progress,a.progress_sha256))
@@ -96,17 +129,12 @@ def prepare(a):
     window = dict(sum_native_inventory_change_J=total,within_two_large_inventories_fraction=partition(total),
                   final_cycle_inventory_change_J=final_dU,final_cycle_two_inventory_fraction=partition(final_dU))
     _,_,_,labels = temperatures(data)
-    sinks = {}
+    sinks = original_sink_paths(labels)
+    by_path = {p:name for name,p in sinks.items()}
     drift = np.diff(np.stack([row['T'] for row in chain.history[-10:]]),axis=0)**2
     groups = {'SMA bed':slice(0,21),'SE bed':slice(21,42)}
     for j,p in enumerate(labels[42:],42):
-        name = ('SHEX' if p.endswith('/SHEX/HotSinkMass') else
-                'HHEX' if p.endswith('/HotSinkMass') else 'CHEX' if p.endswith('/ColdSinkMass') else None)
-        if name is None or name in sinks: raise ValueError('Unexpected original thermal endpoint mapping')
-        sinks[name] = p
-        groups[name+' sink'] = slice(j,j+1)
-    if set(sinks)!={'SHEX','HHEX','CHEX'}:
-        raise ValueError('Missing an originally observed thermal sink')
+        groups[by_path[p]+' sink'] = slice(j,j+1)
     shares = {k:float(drift[:,:,cols].sum()/drift.sum()) for k,cols in groups.items()}
     if not np.isclose(sum(shares.values()),1,rtol=0,atol=1e-13):
         raise ValueError('Temperature drift attribution does not partition the observed coordinates')
@@ -119,21 +147,9 @@ def prepare(a):
         all_observed_mechanisms_pass=True,scientific_steady_state_pass=False,table4_eligible=False,
         performance_claim='Measured native transient; the ten cycles were not taken after periodic steady state.',
         section='The inventory partition is an observed energy budget; it does not establish a parameter sensitivity.')
-    p = chain.reference[2]
-    opts = Path(p['source_root'])/'CV_options.mat'
-    if sha256(opts)!=p['source_options_sha256']:
-        raise ValueError('Independent MATLAB check must use the actual frozen options')
-    segments = []
-    for link in chain.reviews[-10:]:
-        q = verified(Path(link['path']),link['sha256'])
-        ex = verified(Path(q['execution_path']),q['execution_sha256'])
-        segments.append(dict(absolute_ticks=q['absolute_cycle_ticks'],
-                             packets={g:ex['packets'][g] for g in ('workspace','storage')}))
     a.output.mkdir()
     index = a.output/'thermal_window_index.json'
-    write(index,dict(schema='ecc_se_native_rolling_window_index_v1',absolute_ticks=[100000,200000],
-                     sample_step_s=.001,sink_paths=sinks,
-                     options=info(opts,p['source_options_sha256']),segments=segments,production_recovery_allowed=False))
+    write(index,original_window_index(chain,sinks))
     sp = a.output/'diagnostic_summary.json';write(sp,summary)
     columns = [s[0] for s in RMS_FIELDS]
     with (a.output/'cycle_metrics.csv').open('x',encoding='utf-8',newline='') as stream:
