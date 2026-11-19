@@ -8,8 +8,10 @@ function result=Run_HeatDriveECC_SEHHEXColdWave(model,repo,job,folder,spec,inven
         facts.capacity_J_K==cut.C27_shared_bus.shared_capacity_J_K);
     assert(strcmp(version('-release'),'2025b') && strcmp(numerics.after.LocalSolverChoice,'NE_BACKWARD_EULER_ADVANCER'));
     t=(job.cold_window_ticks(1):job.cold_window_ticks(2))'*.001;
+    fprintf('HHEX_SETUP_BEGIN verified interface and native cold inputs\n');
     [hhex,boundary]=split_hhex(model,cut,thermal,numerics.solver_path);
     [point,inventory,T0]=move_initial_target(inventory,cut.compiled_stock.block_path);
+    fprintf('HHEX_SETUP_COMPLETE two island boundary and original cold inventory\n');
     assignin('base','cold_public_targets',point);
     C=facts.capacity_J_K;G=sum(facts.conductance_W_K);tv=repmat(T0,numel(t),1);dt=diff(t);
     set_param(model,'SaveFinalState','off','SaveOperatingPoint','off');
@@ -72,23 +74,34 @@ function [parent,r]=split_hhex(model,proof,thermal,solver)
     a=[{key};proof.observed_conserving_cut.detached_interface_wire_ports(:)];
     handles=cellfun(@(n)current_handle(thermal,n),a);
     anchor=root_line(get_param(handles(1),'Line'));
-    assert(isequal(sort(wire_points(anchor)),sort(handles(:))),'The actual HHEX wire net differs from the proof.');
+    [points,seen]=wire_points(anchor);
+    assert(isequal(sort(points),sort(handles(:))),'The actual HHEX wire net differs from the proof.');
     blocks={side,[parent '/HotSinkFluidLink'],[parent '/HotSinkAmbientLink'],[parent '/HotSinkTempSensor']};
     assert(strcmp(get_param(root,'SourceFile'),'foundation.thermal.elements.mass'));
-    delete_line(anchor);delete_block(root);
+    % Physical line APIs can return peers and the queried handle itself, not a tree.
+    for step=1:numel(seen)
+        lines=arrayfun(@(h)get_param(h,'Line'),handles);
+        live=find(lines>0,1);if isempty(live),break;end
+        remaining=root_line(lines(live));endpoints=wire_points(remaining);
+        assert(~isempty(endpoints) && all(ismember(endpoints,handles)));
+        delete_line(remaining);
+    end
+    assert(all(arrayfun(@(h)get_param(h,'Line'),handles)<0),'The registered HHEX net was not fully isolated.');
+    delete_block(root);
     for k=1:numel(blocks),assert(get_param(current_handle(thermal,[blocks{k} ':A']),'Line')<0);end
     add_block('simulink/Sources/From Workspace',[parent '/HHEXTrial'], ...
         'VariableName','HHEX_trial_temperature','Interpolate','off','SampleTime','.001','OutputAfterFinalValue','Holding final value');
     src1=make_source(parent,'HHEX_SMA_wave');src2=make_source(parent,'HHEX_SE_wave');
-    simscape.addConnection(src1,'B',blocks{1},'A');
-    for k=2:4,simscape.addConnection(src2,'B',blocks{k},'A');end
+    simscape.addConnection(src1,'B',blocks{1},'A','autorouting','off');
+    for k=2:4,simscape.addConnection(src2,'B',blocks{k},'A','autorouting','off');end
     new_solver=[parent '/HHEX_SMA_Solver'];add_block(solver,new_solver);
-    simscape.addConnection(src1,'B',new_solver,only_port(new_solver));
+    simscape.addConnection(src1,'B',new_solver,only_port(new_solver),'autorouting','off');
     required={'UseLocalSolver','LocalSolverChoice','LocalSolverSampleTime','DoFixedCost', ...
         'ConsistencyTolSource','ConsistencyAbsTol','ConsistencyRelTol','ResidualTolerance'};
     for k=1:numel(required),assert(isequal(get_param(solver,required{k}),get_param(new_solver,required{k})));end
     assert(strcmp(bdroot(parent),model));
     r=struct('removed_stock',root,'kept_original_thermal_links',{blocks(1:3)}, ...
+        'original_net_port_count',numel(points),'original_net_distinct_segments',numel(seen), ...
         'two_native_solvers_requested',true,'SMA_solver',new_solver,'SE_solver',solver, ...
         'two_same_wave_T_sources',{{src1,src2}},'ambient_block_preserved',true,'model_file_saved',false);
 end
@@ -99,8 +112,8 @@ function src=make_source(parent,tag)
     add_block('fl_lib/Thermal/Thermal Elements/Thermal Reference',ref);
     add_block('nesl_utility/Simulink-PS Converter',converter,'Unit','K','FilteringAndDerivatives','zero','AffineConversion','off');
     add_line(parent,'HHEXTrial/1',[tag '_PS/1']);
-    simscape.addConnection(converter,only_port(converter),src,'S');
-    simscape.addConnection(src,'A',ref,only_port(ref));
+    simscape.addConnection(converter,only_port(converter),src,'S','autorouting','off');
+    simscape.addConnection(src,'A',ref,only_port(ref),'autorouting','off');
 end
 
 function [op,i,T]=move_initial_target(i,path)
@@ -141,13 +154,22 @@ end
 
 function r=root_line(line)
     r=line;assert(r>0);
-    p=get_param(r,'LineParent');while p>0,r=p;p=get_param(r,'LineParent');end
+    seen=[];
+    while true
+        assert(numel(seen)<16 && ~ismember(r,seen),'Unexpected physical line parent cycle.');
+        seen(end+1)=r; %#ok<AGROW>
+        p=get_param(r,'LineParent');if p<=0,return;end
+        r=p;
+    end
 end
 
-function h=wire_points(line)
-    pending=line;h=[];
+function [h,seen]=wire_points(line)
+    pending=line;h=[];seen=[];
     while ~isempty(pending)
         a=pending(end);pending(end)=[];
+        if ismember(a,seen),continue;end
+        assert(numel(seen)<16,'Unexpectedly large physical adjacency for this registered HHEX net.');
+        seen(end+1)=a; %#ok<AGROW>
         v=[get_param(a,'SrcPortHandle');reshape(get_param(a,'DstPortHandle'),[],1)];
         h=union(h,v(v>0));children=get_param(a,'LineChildren');children=children(children>0);
         pending=[pending(:);children(:)]; %#ok<AGROW>
