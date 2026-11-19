@@ -3,11 +3,12 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
     successor=strcmp(arm,'cycle4');
     chain=ismember(arm,{'chain_seam','chain_cycle'});chain_cycle=strcmp(arm,'chain_cycle');
     partition_probe=ismember(arm,{'partition_reference','partition_robust'});
+    hhex_wave=strcmp(arm,'hhex_wave_cold');
     endpoint=chain || successor || ismember(arm,{'c3_endpoint_on','c3_endpoint_off'});
     experiment=endpoint || strcmp(arm,'stats_replay');
-    assert((experiment || partition_probe || ismember(arm,{'prefix','restore','bridge','warm_restore','cycle3'})) && ~isfolder(folder));
+    assert((experiment || partition_probe || hhex_wave || ismember(arm,{'prefix','restore','bridge','warm_restore','cycle3'})) && ~isfolder(folder));
     third=strcmp(arm,'cycle3');warm=third || experiment || ismember(arm,{'bridge','warm_restore'});
-    restore=~strcmp(arm,'prefix') && ~partition_probe;
+    restore=~strcmp(arm,'prefix') && ~partition_probe && ~hhex_wave;
     external=chain_cycle || ismember(arm,{'restore','warm_restore'});
     assert((external && nargin==7) || (~external && nargin==5));
     s=read_verified(registration,digest);
@@ -18,6 +19,13 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
             strcmp(s.inactive_reference_partition_method,'FAST') && strcmp(s.candidate_partition_method,'ROBUST') && ...
             ~s.production_recovery_allowed && ~s.checkpoint_allowed);
         s=read_verified(fullfile(repo,s.cold_reference_relative_path),s.cold_reference_sha256);
+    end
+    if hhex_wave
+        wave=s;
+        assert(strcmp(wave.schema,'ecc_se_hhex_wave_cold_registration_v1') && ...
+            isequal(wave.cold_window_ticks(:).',[0 200]) && wave.step_s==.001 && wave.max_trials==3 && ...
+            ~wave.production_recovery_allowed && ~wave.checkpoint_allowed);
+        s=read_verified(fullfile(repo,wave.cold_reference_relative_path),wave.cold_reference_sha256);
     end
     warm_digest=digest;
     if chain
@@ -96,6 +104,8 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
                 end
             end
         end
+    elseif hhex_wave
+        ticks=wave.cold_window_ticks(:).';schema='ecc_se_hhex_wave_cold_execution_v1';
     elseif partition_probe
         ticks=[0 200];schema='ecc_se_native_partition_capability_v1';
     elseif restore
@@ -177,6 +187,14 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
             [horizons,run.command_extension]=extend_third_cycle(horizons,folder,last_tick,prior_command);
         end
         run.absolute_command_horizons_s=command_witness(model,horizons);
+        if hhex_wave
+            run.hhex_helper_sha256=file_hash(fullfile(v,'Run_HeatDriveECC_SEHHEXColdWave.m'));
+            run.hhex_wave=Run_HeatDriveECC_SEHHEXColdWave(model,repo,wave,folder,spec,reference,tl,thermal,numerics);
+            verify(run.model_path,run.model_sha256);verify(protected,reference.protected_model_sha256);
+            run.physical_simulation_completed=run.hhex_wave.last_trial_completed;
+            run.collection_complete=run.hhex_wave.converged_and_retained;
+            run.failure=run.hhex_wave.failure;
+        else
         if experiment
             settings={'SimscapeLogType','SimscapeLogSimulationStatistics','SimscapeLogLimitData', ...
                 'SimscapeLogDataHistory','SimscapeLogDecimation','SimscapeLogToSDI','SaveState'};
@@ -244,6 +262,7 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         verify(run.model_path,run.model_sha256);verify(protected,reference.protected_model_sha256);
         run.collection_complete=true;
         clear out observer cleanup_model
+        end
     catch failure
         run.failure=getReport(failure,'extended','hyperlinks','off');
         if partition_probe
