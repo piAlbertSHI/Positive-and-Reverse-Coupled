@@ -202,7 +202,7 @@ class Chain:
         packets = checked_packets(e,efile,w)
         return e,packets,info(efile,terminal['sha256'])
 
-    def run_case(self,matlab,case,n):
+    def run_case(self,matlab,case,n,reused_entry=None):
         case.mkdir()
         first = (n-1)*TICKS
         short,whole = (first,first+SEAM),(first,first+TICKS)
@@ -211,8 +211,19 @@ class Chain:
             chain_registration_sha256=self.digest,target_cycle=n,cycle_ticks=list(whole),entry_ticks=list(short),
             parent_review_path=parent['path'],parent_review_sha256=parent['sha256'],production_recovery_allowed=False)
         job_file = case/'job.json';write(job_file,job);jsha = sha256(job_file)
-        raw = run_worker(matlab,case,'chain_seam',job_file,jsha)
-        small,short_packets,small_link = self.execution(case,'chain_seam',job,jsha,short,raw)
+        entry_case = case
+        prior_link = None
+        if reused_entry:
+            old_seam_path = Path(reused_entry['path'])
+            prior_link = verified(old_seam_path,reused_entry['sha256'])
+            entry_case = old_seam_path.parent
+            if (old_seam_path.name!='seam_review.json' or not prior_link['bounded_full_cycle_may_start'] or
+                    sha256(entry_case/'job.json')!=jsha or prior_link['registration_sha256']!=jsha):
+                raise ValueError('Saved seam was not checked for this exact continuation job')
+            raw = read_worker_receipt(entry_case,'chain_seam')
+        else:
+            raw = run_worker(matlab,case,'chain_seam',job_file,jsha)
+        small,short_packets,small_link = self.execution(entry_case,'chain_seam',job,jsha,short,raw)
         old,previous,previous_packets,previous_cycle = self.previous
         if small.get('candidate'):
             raise ValueError('Do not save a scratch seam checkpoint')
@@ -228,7 +239,13 @@ class Chain:
         seam_file = case/'seam_review.json';write(seam_file,seam)
         if not passed:
             return 'seam_rejected'
-        seam_link = info(seam_file)
+        if prior_link is not None:
+            if seam!=prior_link:
+                raise ValueError('Independent readback of saved seam disagrees with the original receipt')
+            seam_link = reused_entry
+            write(case/'reused_seam.json',seam_link)
+        else:
+            seam_link = info(seam_file)
         raw = run_worker(matlab,case,'chain_cycle',job_file,jsha,seam_link)
         e,packets,execution = self.execution(case,'chain_cycle',job,jsha,whole,raw)
         if (e['process_pid']==small['process_pid'] or e['SMA_reset_command']!=small['SMA_reset_command'] or
@@ -288,15 +305,24 @@ def run_worker(matlab,case,arm,job_file,digest,entry=None):
     with out.open('xb') as stdout,err.open('xb') as stderr:
         result = subprocess.run([str(matlab),'-wait','-batch',code],cwd=case,stdout=stdout,stderr=stderr,check=False)
     write(logs/'terminal.json',dict(arm=arm,natural_exit_code=result.returncode,stdout=info(out),stderr=info(err)))
-    if result.returncode != 0:
-        raise RuntimeError(f'{arm} exited {result.returncode}; kept stderr, stdout and any execution receipt')
+    return read_worker_receipt(case,arm)
+
+
+def read_worker_receipt(case,arm):
+    logs = case/(arm+'_process')
+    out,err = logs/'matlab_stdout.log',logs/'matlab_stderr.log'
+    record = read(logs/'terminal.json')
+    if record['arm']!=arm or record['stdout']!=info(out) or record['stderr']!=info(err):
+        raise ValueError('Changed or substituted worker logs')
+    if record['natural_exit_code'] != 0:
+        raise RuntimeError(f"{arm} exited {record['natural_exit_code']}; kept stderr, stdout and any execution receipt")
     lines = [row for row in out.read_bytes().splitlines() if row.startswith(b'FINAL_JSON=')]
     if len(lines)!=1:
         raise ValueError('Expected one final JSON from the actual worker')
     return json.loads(lines[0].split(b'=',1)[1])
 
 
-def run_chain(chain,matlab,root,stop):
+def run_chain(chain,matlab,root,stop,reused_entry=None):
     start = chain.progress()['latest_mechanism_passed_cycle']+1
     if not start<=stop<=chain.spec['max_registered_cycle']:
         raise ValueError('Requested cycles out of the registered next interval')
@@ -307,7 +333,7 @@ def run_chain(chain,matlab,root,stop):
         for n in range(start,stop+1):
             case = root/f'C{n:03d}'
             print(f'NATIVE_CHAIN_BEGIN C{n} from C{n-1}',flush=True)
-            code = chain.run_case(matlab,case,n)
+            code = chain.run_case(matlab,case,n,reused_entry if n==start else None)
             print(f'NATIVE_CHAIN_CASE C{n} {code}',flush=True)
             if code!='accepted_transient':
                 result=code
@@ -340,10 +366,15 @@ if __name__ == '__main__':
     parser.add_argument('--stop-after',type=int,required=True)
     parser.add_argument('--resume-progress',type=Path)
     parser.add_argument('--resume-progress-sha256')
+    parser.add_argument('--reuse-seam',type=Path)
+    parser.add_argument('--reuse-seam-sha256')
     a = parser.parse_args()
     if bool(a.resume_progress)!=bool(a.resume_progress_sha256):
         parser.error('A resume needs an exact, previously sealed progress file and hash')
+    if bool(a.reuse_seam)!=bool(a.reuse_seam_sha256):
+        parser.error('Pass both the prior seam receipt and its hash')
     chain = Chain(a.registration,a.registration_sha256)
     if a.resume_progress:
         chain.resume(info(a.resume_progress,a.resume_progress_sha256))
-    raise SystemExit(run_chain(chain,a.matlab.resolve(strict=True),a.root.resolve(),a.stop_after))
+    reuse = info(a.reuse_seam,a.reuse_seam_sha256) if a.reuse_seam else None
+    raise SystemExit(run_chain(chain,a.matlab.resolve(strict=True),a.root.resolve(),a.stop_after,reuse))

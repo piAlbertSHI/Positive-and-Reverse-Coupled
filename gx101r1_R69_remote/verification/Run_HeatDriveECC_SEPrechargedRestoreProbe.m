@@ -64,7 +64,9 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
                 assert(ticks(1)==c3.overlap_ticks(1));
                 ticks=[c3.overlap_ticks(1) c3.new_cycle_ticks(2)];
                 schema='ecc_se_native_c3_execution_v1';capture_file='QUARANTINE_native_C3_operating_point.mat';
-                source_review=fullfile(repo,c3.bridge_review_relative_path);review_sha=c3.bridge_review_sha256;
+                if ~chain
+                    source_review=fullfile(repo,c3.bridge_review_relative_path);review_sha=c3.bridge_review_sha256;
+                end
                 if experiment
                     schema='ecc_se_native_endpoint_cost_execution_v1';capture_file='';
                     if endpoint,ticks=test.endpoint_probe_ticks(:).';else,ticks=test.known_replay_ticks(:).';end
@@ -451,7 +453,9 @@ end
 
 function result=checked_chain_entry(job,run,parent,prior,path,digest)
     r=read_verified(path,digest);
-    assert(strcmp(r.schema,'ecc_se_native_chain_seam_readback_v1') && r.bounded_full_cycle_may_start && ...
+    assert(strcmp(r.schema,'ecc_se_native_chain_seam_readback_v1') && r.bounded_full_cycle_may_start, ...
+        'Expected the passed short-window receipt for this actual cycle.');
+    assert( ...
         ~r.production_recovery_allowed && strcmp(r.registration_sha256,run.registration_sha256) && ...
         strcmp(r.parent_review_sha256,job.parent_review_sha256) && strcmp(r.parent_execution_sha256,prior.execution_sha256) && ...
         strcmp(r.source_operating_point_sha256,parent.candidate.sha256) && isequal(r.absolute_ticks(:).',job.entry_ticks(:).'));

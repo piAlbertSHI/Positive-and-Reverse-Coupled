@@ -63,7 +63,7 @@ class NativeChainTest(unittest.TestCase):
             def progress(self):
                 return dict(latest_mechanism_passed_cycle=4)
 
-            def run_case(self,matlab,case,n):
+            def run_case(self,matlab,case,n,reused_entry):
                 case.mkdir();self.seen.append(n)
                 return 'seam_rejected'
 
