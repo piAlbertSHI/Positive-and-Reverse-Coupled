@@ -8,7 +8,7 @@ import numpy as np
 
 from Run_HeatDriveECC_MechanicalMatrix import read
 from Run_HeatDriveECC_SENativeCycleChain import (
-    CYCLE_SCHEMA, require_command_prefix, require_passed_review, rolling_thermal, run_chain,
+    CYCLE_SCHEMA, extension_range, require_command_prefix, require_passed_review, rolling_thermal, run_chain,
 )
 
 
@@ -55,6 +55,8 @@ class NativeChainTest(unittest.TestCase):
     def test_stops_immediately_and_records_last_good_cycle_on_rejection(self):
         class Stub:
             spec = {'max_registered_cycle':20}
+            max_cycle = 20
+            extension = None
             protected = {}
 
             def __init__(self):
@@ -63,7 +65,7 @@ class NativeChainTest(unittest.TestCase):
             def progress(self):
                 return dict(latest_mechanism_passed_cycle=4)
 
-            def run_case(self,matlab,case,n,reused_entry):
+            def run_case(self,matlab,case,n,reused_entry,entry_only):
                 case.mkdir();self.seen.append(n)
                 return 'seam_rejected'
 
@@ -75,6 +77,14 @@ class NativeChainTest(unittest.TestCase):
             result = read(root/'C005'/'REJECTED_DO_NOT_RESUME.json')
             self.assertFalse(result['use_failed_candidate'])
             self.assertEqual(result['last_good']['latest_mechanism_passed_cycle'],4)
+
+    def test_extension_does_not_rewrite_the_base_registration_or_admit_a_different_prefix(self):
+        r = dict(schema='ecc_se_native_guarded_chain_extension_v1',base_registration_sha256='base',
+                 production_recovery_allowed=False,cycle_range=[21,32])
+        self.assertEqual(extension_range(r,'base',20),[21,32])
+        for different_base,latest in (('other',20),('base',19)):
+            with self.assertRaisesRegex(ValueError,'Invalid bounded extension'):
+                extension_range(r,different_base,latest)
 
 
 if __name__ == '__main__':

@@ -80,6 +80,16 @@ def require_passed_review(r,n,chain_sha):
         raise ValueError(f'C{n} is not a passed same-chain continuation source')
 
 
+def extension_range(ext,digest,previous):
+    """A new bounded range must not change the base chain registration."""
+    pair = ext['cycle_range']
+    if (ext['schema']!='ecc_se_native_guarded_chain_extension_v1' or ext['base_registration_sha256']!=digest or
+            ext['production_recovery_allowed'] or len(pair)!=2 or pair[0]!=previous+1 or
+            type(pair[1]) is not int or not pair[0]<=pair[1]<=32):
+        raise ValueError('Invalid bounded extension of this native chain')
+    return pair
+
+
 def protected_inputs(ref):
     f = read(REPO/'verification/c200_mainline_freeze_contract.json')
     return {str(REPO/f['result_relative_path']):f['result_sha256'],
@@ -127,6 +137,9 @@ class Chain:
         self.routes = prior['transient_EQ9_EQ10']['channels']
         self.protected = protected_inputs(ref)
         verify_protected(self.protected)
+        self.max_cycle = spec['max_registered_cycle']
+        self.extension = None
+        self.extension_anchor = None
         self.reviews = [info(REPO/spec['bootstrap_review_relative_path'],spec['bootstrap_review_sha256'])]
         start = self.read_passed(self.reviews[0],4)
         self.logging = checked_logging(start[1],True)
@@ -148,6 +161,10 @@ class Chain:
         ref,d,*_ = self.reference
         efile = Path(r['execution_path'])
         e = verified(efile,r['execution_sha256'])
+        if n>self.spec['max_registered_cycle'] and (not self.extension or
+                r.get('chain_extension_sha256')!=self.extension['sha256'] or
+                e.get('chain_extension_sha256')!=self.extension['sha256']):
+            raise ValueError('Earlier continuation used a different extension')
         if n==4:
             reg = self.spec['bootstrap_registration_sha256']
             verified(REPO/self.spec['bootstrap_registration_relative_path'],reg)
@@ -163,12 +180,28 @@ class Chain:
         packets = checked_packets(e,efile,w)
         return r,e,packets,local_cycle(d,packets)
 
+    def allow_extension(self,path,digest):
+        e = verified(path,digest)
+        first,last = extension_range(e,self.digest,self.max_cycle)
+        saved = verified(Path(e['sealed_source_progress_path']),e['sealed_source_progress_sha256'])
+        observed = verified(REPO/e['original_thermal_check_relative_path'],e['original_thermal_check_sha256'])
+        if (saved['schema']!=PROGRESS_SCHEMA or saved['chain_registration_sha256']!=self.digest or
+                saved['latest_mechanism_passed_cycle']!=first-1 or saved['production_recovery_allowed'] or
+                observed['schema']!='ecc_se_native_original_thermal_recheck_v1' or
+                observed['absolute_ticks']!=[(first-11)*TICKS,(first-1)*TICKS] or
+                observed['simulation_executed'] or observed['original_statistics']['periodic_steady_state']):
+            raise ValueError('Extension lacks the measured nonperiodic C20 evidence')
+        self.extension = info(path,digest)
+        self.extension_anchor = saved['completed_reviews']
+        self.max_cycle = last
+
     def resume(self,link):
         p = verified(Path(link['path']),link['sha256'])
         saved = p['completed_reviews']
         if (p['schema']!=PROGRESS_SCHEMA or p['chain_registration_sha256']!=self.digest or
                 p['latest_mechanism_passed_cycle']!=len(saved)+3 or len(saved)<=1 or saved[0]!=self.reviews[0] or
-                p['production_recovery_allowed']):
+                p['production_recovery_allowed'] or p['latest_mechanism_passed_cycle']>self.max_cycle or
+                (self.extension_anchor and saved[:len(self.extension_anchor)]!=self.extension_anchor)):
             raise ValueError('Not a verified prior prefix of this chain')
         for n,link in enumerate(saved[1:],5):
             current = self.read_passed(link,n)
@@ -193,6 +226,8 @@ class Chain:
         if (e['arm']!=arm or e['chain_registration_sha256']!=self.digest or e['target_cycle']!=job['target_cycle'] or
                 e['snapshot_error'] or checked_logging(e,True)!=self.logging):
             raise ValueError('Worker changed part of the physical or observation contract')
+        if 'extension' in job and e.get('chain_extension_sha256')!=job['extension']['sha256']:
+            raise ValueError('Worker did not accept the same registered extension')
         ref,d,*_ = self.reference
         horizons,_ = command_evidence(e,efile,ref,d,last_tick=w[1])
         check_execution(e,self.base,ref,d,job_sha,*w,EXEC_SCHEMA,True,command_horizons=horizons)
@@ -202,7 +237,7 @@ class Chain:
         packets = checked_packets(e,efile,w)
         return e,packets,info(efile,terminal['sha256'])
 
-    def run_case(self,matlab,case,n,reused_entry=None):
+    def run_case(self,matlab,case,n,reused_entry=None,entry_only=False):
         case.mkdir()
         first = (n-1)*TICKS
         short,whole = (first,first+SEAM),(first,first+TICKS)
@@ -210,6 +245,8 @@ class Chain:
         job = dict(schema='ecc_se_native_chain_cycle_job_v1',chain_registration_path=str(self.registration),
             chain_registration_sha256=self.digest,target_cycle=n,cycle_ticks=list(whole),entry_ticks=list(short),
             parent_review_path=parent['path'],parent_review_sha256=parent['sha256'],production_recovery_allowed=False)
+        if n>self.spec['max_registered_cycle']:
+            job['extension']=self.extension
         job_file = case/'job.json';write(job_file,job);jsha = sha256(job_file)
         entry_case = case
         prior_link = None
@@ -246,6 +283,8 @@ class Chain:
             write(case/'reused_seam.json',seam_link)
         else:
             seam_link = info(seam_file)
+        if entry_only:
+            return 'bounded_entry_verified'
         raw = run_worker(matlab,case,'chain_cycle',job_file,jsha,seam_link)
         e,packets,execution = self.execution(case,'chain_cycle',job,jsha,whole,raw)
         if (e['process_pid']==small['process_pid'] or e['SMA_reset_command']!=small['SMA_reset_command'] or
@@ -278,6 +317,8 @@ class Chain:
             terminal_saved_PI=e['candidate']['named_memory']['SMAPressurePI_Integrator']['max'],
             rejected_diagnostic=bool(failed),candidate_may_only_enter_bounded_native_restore_audit=not failed,
             production_recovery_allowed=False,periodic_steady_state=False,table4_eligible=False)
+        if 'extension' in job:
+            r['chain_extension_sha256']=job['extension']['sha256']
         path = case/'cycle_review.json';write(path,r)
         if failed:
             return 'cycle_rejected'
@@ -322,9 +363,10 @@ def read_worker_receipt(case,arm):
     return json.loads(lines[0].split(b'=',1)[1])
 
 
-def run_chain(chain,matlab,root,stop,reused_entry=None):
+def run_chain(chain,matlab,root,stop,reused_entry=None,entry_only=False):
     start = chain.progress()['latest_mechanism_passed_cycle']+1
-    if not start<=stop<=chain.spec['max_registered_cycle']:
+    if (not start<=stop<=chain.max_cycle or (chain.extension and start<=chain.spec['max_registered_cycle']) or
+            (entry_only and (stop!=start or reused_entry is not None))):
         raise ValueError('Requested cycles out of the registered next interval')
     root.mkdir()
     result = 'registered_bound_reached'
@@ -333,7 +375,7 @@ def run_chain(chain,matlab,root,stop,reused_entry=None):
         for n in range(start,stop+1):
             case = root/f'C{n:03d}'
             print(f'NATIVE_CHAIN_BEGIN C{n} from C{n-1}',flush=True)
-            code = chain.run_case(matlab,case,n,reused_entry if n==start else None)
+            code = chain.run_case(matlab,case,n,reused_entry if n==start else None,entry_only)
             print(f'NATIVE_CHAIN_CASE C{n} {code}',flush=True)
             if code!='accepted_transient':
                 result=code
@@ -355,7 +397,7 @@ def run_chain(chain,matlab,root,stop,reused_entry=None):
     path = root/'chain_final.json';write(path,final)
     print('FINAL_JSON='+json.dumps(dict(path=str(path),sha256=sha256(path),status=result,
                                       latest=final['final_verified_progress']['latest_mechanism_passed_cycle'])))
-    return 0 if result in ('registered_bound_reached','rolling_public_thermal_pass') else 2
+    return 0 if result in ('registered_bound_reached','rolling_public_thermal_pass','bounded_entry_verified') else 2
 
 
 if __name__ == '__main__':
@@ -368,13 +410,20 @@ if __name__ == '__main__':
     parser.add_argument('--resume-progress-sha256')
     parser.add_argument('--reuse-seam',type=Path)
     parser.add_argument('--reuse-seam-sha256')
+    parser.add_argument('--extension',type=Path)
+    parser.add_argument('--extension-sha256')
+    parser.add_argument('--entry-only',action='store_true')
     a = parser.parse_args()
     if bool(a.resume_progress)!=bool(a.resume_progress_sha256):
         parser.error('A resume needs an exact, previously sealed progress file and hash')
     if bool(a.reuse_seam)!=bool(a.reuse_seam_sha256):
         parser.error('Pass both the prior seam receipt and its hash')
+    if bool(a.extension)!=bool(a.extension_sha256):
+        parser.error('Pass both the extension registration and its hash')
     chain = Chain(a.registration,a.registration_sha256)
+    if a.extension:
+        chain.allow_extension(a.extension,a.extension_sha256)
     if a.resume_progress:
         chain.resume(info(a.resume_progress,a.resume_progress_sha256))
     reuse = info(a.reuse_seam,a.reuse_seam_sha256) if a.reuse_seam else None
-    raise SystemExit(run_chain(chain,a.matlab.resolve(strict=True),a.root.resolve(),a.stop_after,reuse))
+    raise SystemExit(run_chain(chain,a.matlab.resolve(strict=True),a.root.resolve(),a.stop_after,reuse,a.entry_only))

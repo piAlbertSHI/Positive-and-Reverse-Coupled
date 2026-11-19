@@ -17,8 +17,9 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
             strcmp(chain_plan.schema,'ecc_se_native_guarded_cycle_chain_v1') && ~chain_plan.production_recovery_allowed && ...
             chain_plan.bootstrap_cycle==4 && chain_plan.period_ticks==10000 && chain_plan.seam_ticks==200);
         n=job.target_cycle;first=(n-1)*chain_plan.period_ticks;
-        assert(n==round(n) && n>chain_plan.bootstrap_cycle && n<=chain_plan.max_registered_cycle && ...
+        assert(n==round(n) && n>chain_plan.bootstrap_cycle && ...
             isequal(job.cycle_ticks(:).',[first first+10000]) && isequal(job.entry_ticks(:).',[first first+200]));
+        if n>chain_plan.max_registered_cycle,check_chain_extension(job,chain_plan);end
         s=read_verified(fullfile(repo,chain_plan.endpoint_registration_relative_path),chain_plan.endpoint_registration_sha256);
     end
     if successor
@@ -144,6 +145,9 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
                     [parent,prior,parent_file,candidate_name]=checked_chain_parent(repo,job,chain_plan,run,ticks(1));
                     run.chain_registration_sha256=job.chain_registration_sha256;
                     run.target_cycle=job.target_cycle;
+                    if job.target_cycle>chain_plan.max_registered_cycle
+                        run.chain_extension_sha256=job.extension.sha256;
+                    end
                     if chain_cycle
                         run.entry_proof=checked_chain_entry(job,run,parent,prior,source_review,review_sha);
                     end
@@ -437,6 +441,9 @@ function [e,r,file,name]=checked_chain_parent(repo,job,plan,run,start_tick)
     else
         assert(strcmp(r.schema,'ecc_se_native_chain_cycle_readback_v1') && r.completed_cycle==job.target_cycle-1 && ...
             strcmp(r.chain_registration_sha256,job.chain_registration_sha256));
+        if r.completed_cycle>plan.max_registered_cycle
+            assert(strcmp(r.chain_extension_sha256,job.extension.sha256),'Prior OP came from a different extension.');
+        end
         name='QUARANTINE_native_chain_operating_point.mat';schema='ecc_se_native_chain_execution_v1';arm='chain_cycle';
     end
     g=struct2cell(r.diagnostic_gates);
@@ -449,6 +456,21 @@ function [e,r,file,name]=checked_chain_parent(repo,job,plan,run,start_tick)
         ~e.production_recovery_allowed && e.process_pid~=run.process_pid && ...
         isequal(e.window_s(:).',[start_tick-10000 start_tick]*.001) && ...
         e.command_extension.extended_tick_count==start_tick+1);
+end
+
+function check_chain_extension(job,plan)
+    d=job.extension;s=read_verified(d.path,d.sha256);limits=s.cycle_range(:).';
+    assert(strcmp(s.schema,'ecc_se_native_guarded_chain_extension_v1') && ...
+        strcmp(s.base_registration_sha256,job.chain_registration_sha256) && ~s.production_recovery_allowed && ...
+        numel(limits)==2 && limits(1)==plan.max_registered_cycle+1 && limits(2)<=32 && ...
+        job.target_cycle>=limits(1) && job.target_cycle<=limits(2));
+    p=read_verified(s.sealed_source_progress_path,s.sealed_source_progress_sha256);
+    assert(strcmp(p.schema,'ecc_se_native_chain_progress_v1') && p.latest_mechanism_passed_cycle==limits(1)-1 && ...
+        strcmp(p.chain_registration_sha256,job.chain_registration_sha256) && ~p.production_recovery_allowed);
+    if job.target_cycle==limits(1)
+        assert(strcmp(p.completed_reviews(end).path,job.parent_review_path) && ...
+            strcmp(p.completed_reviews(end).sha256,job.parent_review_sha256),'First extension must start at the sealed C20.');
+    end
 end
 
 function result=checked_chain_entry(job,run,parent,prior,path,digest)
