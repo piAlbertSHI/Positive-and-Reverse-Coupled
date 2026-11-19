@@ -76,9 +76,9 @@ def command_prefix(e,parent,execution,ref,d):
     return horizons
 
 
-def right_window(e,packets,plan):
+def right_window(e,packets,plan,window=ENDPOINT):
     u = np.asarray(e['SMA_reset_command'])
-    n = ENDPOINT[1]-ENDPOINT[0]+1
+    n = window[1]-window[0]+1
     if u.shape != (n,) or not np.isin(u,[0,1]).all() or u[0] != 1 or u[-1] != 0 or (np.diff(u) > 0).any():
         raise ValueError('Not the original scheduled single reset-and-release window')
     release = int(np.flatnonzero(u == 0)[0])
@@ -97,7 +97,7 @@ def right_window(e,packets,plan):
         piston_pressure_in_design_corridor=plan['design_corridor_Pa'][0] <= p[0] <= p[1] <= plan['design_corridor_Pa'][1],
         observed_phase_in_bounds=bool(((phase >= -1e-9)&(phase <= 1+1e-9)).all()),
         native_continuous_histories_advance=bool((t != t[0]).any() and (constitutive[-1] != constitutive[0]).any()))
-    return dict(checks=gates,passed=all(gates.values()),absolute_reset_release_tick=ENDPOINT[0]+release,
+    return dict(checks=gates,passed=all(gates.values()),absolute_reset_release_tick=window[0]+release,
                 PI_samples=[float(pi[0]),float(pi[release]),float(pi[-1])],piston_pressure_min_max_Pa=p,
                 phase_min_max=[float(phase.min()),float(phase.max())],
                 piston_A_initial_and_final_temperature_K=t[[0,-1]].tolist(),not_a_full_cycle_mechanism_check=True)

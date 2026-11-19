@@ -1,14 +1,26 @@
 function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,folder,arm,source_review,review_sha)
 % Bounded same-model disk handoffs and one registered native successor cycle.
     successor=strcmp(arm,'cycle4');
-    endpoint=successor || ismember(arm,{'c3_endpoint_on','c3_endpoint_off'});
+    chain=ismember(arm,{'chain_seam','chain_cycle'});chain_cycle=strcmp(arm,'chain_cycle');
+    endpoint=chain || successor || ismember(arm,{'c3_endpoint_on','c3_endpoint_off'});
     experiment=endpoint || strcmp(arm,'stats_replay');
     assert((experiment || ismember(arm,{'prefix','restore','bridge','warm_restore','cycle3'})) && ~isfolder(folder));
     third=strcmp(arm,'cycle3');warm=third || experiment || ismember(arm,{'bridge','warm_restore'});restore=~strcmp(arm,'prefix');
-    external=ismember(arm,{'restore','warm_restore'});
+    external=chain_cycle || ismember(arm,{'restore','warm_restore'});
     assert((external && nargin==7) || (~external && nargin==5));
     s=read_verified(registration,digest);
     warm_digest=digest;
+    if chain
+        job=s;
+        chain_plan=read_verified(job.chain_registration_path,job.chain_registration_sha256);
+        assert(strcmp(job.schema,'ecc_se_native_chain_cycle_job_v1') && ~job.production_recovery_allowed && ...
+            strcmp(chain_plan.schema,'ecc_se_native_guarded_cycle_chain_v1') && ~chain_plan.production_recovery_allowed && ...
+            chain_plan.bootstrap_cycle==4 && chain_plan.period_ticks==10000 && chain_plan.seam_ticks==200);
+        n=job.target_cycle;first=(n-1)*chain_plan.period_ticks;
+        assert(n==round(n) && n>chain_plan.bootstrap_cycle && n<=chain_plan.max_registered_cycle && ...
+            isequal(job.cycle_ticks(:).',[first first+10000]) && isequal(job.entry_ticks(:).',[first first+200]));
+        s=read_verified(fullfile(repo,chain_plan.endpoint_registration_relative_path),chain_plan.endpoint_registration_sha256);
+    end
     if successor
         advance=s;
         assert(strcmp(advance.schema,'ecc_se_native_successor_probe_v1') && ~advance.production_recovery_allowed && ...
@@ -59,6 +71,14 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
                     if successor
                         ticks=advance.native_ticks(:).';schema='ecc_se_native_c4_execution_v1';
                         capture_file='QUARANTINE_native_C4_operating_point.mat';
+                    end
+                    if chain
+                        schema='ecc_se_native_chain_execution_v1';
+                        if chain_cycle
+                            ticks=job.cycle_ticks(:).';capture_file='QUARANTINE_native_chain_operating_point.mat';
+                        else
+                            ticks=job.entry_ticks(:).';
+                        end
                     end
                 end
             end
@@ -118,8 +138,17 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
             run.prior_absolute_command_horizons_s=horizons;
             last_tick=30000;prior_command=[];
             if endpoint
-                [parent,prior,parent_file]=checked_c3_source(repo,test,c3,run);
-                if successor,run.entry_proof=checked_successor_entry(repo,advance,test,prior,parent);end
+                if chain
+                    [parent,prior,parent_file,candidate_name]=checked_chain_parent(repo,job,chain_plan,run,ticks(1));
+                    run.chain_registration_sha256=job.chain_registration_sha256;
+                    run.target_cycle=job.target_cycle;
+                    if chain_cycle
+                        run.entry_proof=checked_chain_entry(job,run,parent,prior,source_review,review_sha);
+                    end
+                else
+                    [parent,prior,parent_file]=checked_c3_source(repo,test,c3,run);
+                    if successor,run.entry_proof=checked_successor_entry(repo,advance,test,prior,parent);end
+                end
                 prior_command=read_command_witness(parent);
                 last_tick=ticks(2);
             end
@@ -132,12 +161,14 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
             logging_before=logging_settings(model,settings);
             assert(strcmp(logging_before.SimscapeLogType,'all') && strcmp(logging_before.SimscapeLogSimulationStatistics,'on') && ...
                 Resolve_HeatDriveECC_ObservationCount(logging_before.SimscapeLogDecimation)==1);
-            if ~successor && ~strcmp(arm,'c3_endpoint_on'),set_param(model,test.only_altered_setting,'off');end
+            if ~chain && ~successor && ~strcmp(arm,'c3_endpoint_on'),set_param(model,test.only_altered_setting,'off');end
             run.observation_settings_before=logging_before;
             run.observation_settings_effective=logging_settings(model,settings);
             later=Configure_HeatDriveECC_NativeConsistencyProbe(model,'inherited');
             assert(isequaln(later.after,numerics.after),'Logging change affected numerics.');
-            if endpoint
+            if chain
+                run.SMA_reset_command=read_reset_window(job.entry_ticks(:).',reference);
+            elseif endpoint
                 run.SMA_reset_command=read_reset_window(test.endpoint_probe_ticks(:).',reference);
             end
         end
@@ -145,7 +176,10 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         input=input.setVariable('cold_public_targets',point).setVariable('SE_compliant_requested_velocity', ...
             evalin('base','SE_compliant_requested_velocity'));
         if restore
-            if endpoint
+            if chain
+                [op,src]=load_candidate(parent,parent_file,job.parent_review_path,job.parent_review_sha256,prior,run, ...
+                    prior.registration_sha256,candidate_name,window(1));
+            elseif endpoint
                 [op,src]=load_candidate(parent,parent_file,fullfile(repo,test.scoped_review_relative_path), ...
                     test.scoped_review_sha256,prior,run,test.c3_registration_sha256,'QUARANTINE_native_C3_operating_point.mat',window(1));
             else
@@ -171,7 +205,7 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         run.physical_simulation_completed=strcmp(run.stop_event,'ReachedStopTime') && isempty(out.ErrorMessage);
         run.snapshot_error='';
         if ~isempty(capture_file) && run.physical_simulation_completed
-            [run.candidate,run.snapshot_error]=save_candidate(out,folder,model,stop,run,capture_file,~(third || successor));
+            [run.candidate,run.snapshot_error]=save_candidate(out,folder,model,stop,run,capture_file,~(third || successor || chain));
         end
         [run.packets,run.boundary,run.capture_errors]=Capture_HeatDriveECC_SECyclePackets(out,model,spec,reference,tl,thermal,folder);
         assert(run.physical_simulation_completed,'Probe stopped early: %s',out.ErrorMessage);
@@ -260,8 +294,10 @@ function [horizons,evidence]=extend_third_cycle(horizons,folder,last_tick,prior)
             strcmp(extended.TimeInfo.Units,old.TimeInfo.Units));
         prefix_values(:,k)=v;extended_values(:,k)=extended.Data(:);
         if ~isempty(prior)
-            assert(isequal(prior.names,names) && isequal(prior.extended_time_s,extended_time_s(1:30001)) && ...
-                isequal(typecast(prior.extended_values(:,k),'uint64'),typecast(extended.Data(1:30001),'uint64')));
+            n=numel(prior.extended_time_s);
+            assert(n>=30001 && n<=numel(extended_time_s) && isequal(prior.names,names) && ...
+                isequal(prior.extended_time_s,extended_time_s(1:n)) && ...
+                isequal(typecast(prior.extended_values(:,k),'uint64'),typecast(extended.Data(1:n),'uint64')));
         end
         horizons.(name)=[0 extended_time_s(end)];assignin('base',name,extended);
     end
@@ -384,6 +420,48 @@ function result=checked_successor_entry(repo,advance,test,prior,parent)
         isequal(e.window_s(:).',advance.entry_compare_ticks(:).'* .001) && ...
         strcmp(e.observation_settings_effective.SimscapeLogSimulationStatistics,'on'));
     result=struct('review_sha256',advance.endpoint_review_sha256,'entry_sha256',a.sha256, ...
+        'source_operating_point_sha256',r.source_operating_point_sha256);
+end
+
+function [e,r,file,name]=checked_chain_parent(repo,job,plan,run,start_tick)
+    r=read_verified(job.parent_review_path,job.parent_review_sha256);
+    assert(~r.rejected_diagnostic && r.candidate_may_only_enter_bounded_native_restore_audit && ...
+        ~r.production_recovery_allowed && isequal(r.absolute_cycle_ticks(:).',[start_tick-10000 start_tick]));
+    if job.target_cycle==plan.bootstrap_cycle+1
+        p=char(java.io.File(fullfile(repo,plan.bootstrap_review_relative_path)).getCanonicalPath());
+        assert(strcmpi(job.parent_review_path,p) && strcmp(job.parent_review_sha256,plan.bootstrap_review_sha256) && ...
+            strcmp(r.schema,'ecc_se_native_c4_readback_v1') && strcmp(r.registration_sha256,plan.bootstrap_registration_sha256));
+        name='QUARANTINE_native_C4_operating_point.mat';schema='ecc_se_native_c4_execution_v1';arm='cycle4';
+    else
+        assert(strcmp(r.schema,'ecc_se_native_chain_cycle_readback_v1') && r.completed_cycle==job.target_cycle-1 && ...
+            strcmp(r.chain_registration_sha256,job.chain_registration_sha256));
+        name='QUARANTINE_native_chain_operating_point.mat';schema='ecc_se_native_chain_execution_v1';arm='chain_cycle';
+    end
+    g=struct2cell(r.diagnostic_gates);
+    assert(numel(g)==15 && all(cellfun(@(x)islogical(x) && isscalar(x) && x,g)));
+    file=r.execution_path;e=read_verified(file,r.execution_sha256);
+    assert(strcmp(e.schema,schema) && strcmp(e.arm,arm) && e.collection_complete && e.physical_simulation_completed && ...
+        strcmp(e.stop_event,'ReachedStopTime') && strcmp(e.registration_sha256,r.registration_sha256) && ...
+        strcmp(e.reference_execution_sha256,run.reference_execution_sha256) && strcmp(e.model_sha256,run.model_sha256) && ...
+        e.used_complete_operating_point && ~e.used_C200_or_C2_terminal_state && ~e.source_state_modified && ...
+        ~e.production_recovery_allowed && e.process_pid~=run.process_pid && ...
+        isequal(e.window_s(:).',[start_tick-10000 start_tick]*.001) && ...
+        e.command_extension.extended_tick_count==start_tick+1);
+end
+
+function result=checked_chain_entry(job,run,parent,prior,path,digest)
+    r=read_verified(path,digest);
+    assert(strcmp(r.schema,'ecc_se_native_chain_seam_readback_v1') && r.bounded_full_cycle_may_start && ...
+        ~r.production_recovery_allowed && strcmp(r.registration_sha256,run.registration_sha256) && ...
+        strcmp(r.parent_review_sha256,job.parent_review_sha256) && strcmp(r.parent_execution_sha256,prior.execution_sha256) && ...
+        strcmp(r.source_operating_point_sha256,parent.candidate.sha256) && isequal(r.absolute_ticks(:).',job.entry_ticks(:).'));
+    e=read_verified(r.execution_path,r.execution_sha256);
+    assert(strcmp(e.schema,'ecc_se_native_chain_execution_v1') && strcmp(e.arm,'chain_seam') && ...
+        e.collection_complete && e.physical_simulation_completed && strcmp(e.stop_event,'ReachedStopTime') && ...
+        strcmp(e.registration_sha256,run.registration_sha256) && strcmp(e.model_sha256,run.model_sha256) && ...
+        strcmp(e.source.operating_point_sha256,parent.candidate.sha256) && ...
+        ~e.source_state_modified && ~e.production_recovery_allowed && e.process_pid~=run.process_pid);
+    result=struct('review_sha256',digest,'entry_sha256',r.execution_sha256, ...
         'source_operating_point_sha256',r.source_operating_point_sha256);
 end
 
