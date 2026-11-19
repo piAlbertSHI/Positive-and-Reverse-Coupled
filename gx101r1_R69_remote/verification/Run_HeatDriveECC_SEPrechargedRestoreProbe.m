@@ -1,7 +1,8 @@
 function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,folder,arm,source_review,review_sha)
 % Bounded same-model disk handoffs and one registered native successor cycle.
     successor=strcmp(arm,'cycle4');
-    chain=ismember(arm,{'chain_seam','chain_cycle'});chain_cycle=strcmp(arm,'chain_cycle');
+    replay=strcmp(arm,'chain_replay');
+    chain=replay || ismember(arm,{'chain_seam','chain_cycle'});chain_cycle=strcmp(arm,'chain_cycle');
     partition_probe=ismember(arm,{'partition_reference','partition_robust'});
     hhex_full=strcmp(arm,'hhex_wave_c1');
     hhex_wave=hhex_full || strcmp(arm,'hhex_wave_cold');
@@ -13,6 +14,16 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
     external=chain_cycle || ismember(arm,{'restore','warm_restore'});
     assert((external && nargin==7) || (~external && nargin==5));
     s=read_verified(registration,digest);
+    if replay
+        piece=s;
+        assert(strcmp(piece.schema,'ecc_se_native_disk_replay_piece_v1') && ~piece.production_recovery_allowed);
+        replay_plan=read_verified(piece.replay_registration_path,piece.replay_registration_sha256);
+        assert(strcmp(replay_plan.schema,'ecc_se_native_disk_replay_registration_v1') && ~replay_plan.production_recovery_allowed);
+        split=replay_plan.segment_ticks(:).';stage=piece.segment_index;
+        assert(numel(split)==4 && all(split==round(split)) && all(diff(split)>=2500 & diff(split)<=4000) && ...
+            isscalar(stage) && ismember(stage,1:3));
+        s=read_verified(replay_plan.source_job_path,replay_plan.source_job_sha256);
+    end
     if partition_probe
         assert(strcmp(s.schema,'ecc_se_native_partition_registration_v2') && ...
             isequal(s.cold_window_ticks(:).',[0 200]) && s.step_s==.001 && ...
@@ -45,6 +56,7 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         n=job.target_cycle;first=(n-1)*chain_plan.period_ticks;
         assert(n==round(n) && n>chain_plan.bootstrap_cycle && ...
             isequal(job.cycle_ticks(:).',[first first+10000]) && isequal(job.entry_ticks(:).',[first first+200]));
+        if replay,assert(isequal(split([1 end]),job.cycle_ticks(:).'));end
         if n>chain_plan.max_registered_cycle,check_chain_extension(job,chain_plan);end
         s=read_verified(fullfile(repo,chain_plan.endpoint_registration_relative_path),chain_plan.endpoint_registration_sha256);
     end
@@ -103,7 +115,10 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
                     end
                     if chain
                         schema='ecc_se_native_chain_execution_v1';
-                        if chain_cycle
+                        if replay
+                            ticks=split(stage:stage+1);schema='ecc_se_native_disk_replay_execution_v1';
+                            capture_file='QUARANTINE_native_replay_operating_point.mat';
+                        elseif chain_cycle
                             ticks=job.cycle_ticks(:).';capture_file='QUARANTINE_native_chain_operating_point.mat';
                         else
                             ticks=job.entry_ticks(:).';
@@ -174,10 +189,29 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         horizons=command_witness(model,reference.two_cycle_program.existing_input_horizons_s);
         if third || endpoint
             run.prior_absolute_command_horizons_s=horizons;
-            last_tick=30000;prior_command=[];
+            last_tick=30000;prior_command=[];reuse_command=[];
             if endpoint
                 if chain
-                    [parent,prior,parent_file,candidate_name]=checked_chain_parent(repo,job,chain_plan,run,ticks(1));
+                    parent_review=job.parent_review_path;parent_sha=job.parent_review_sha256;
+                    if replay
+                        parent_review=piece.parent_review_path;parent_sha=piece.parent_review_sha256;
+                        if stage==1
+                            assert(strcmp(parent_review,job.parent_review_path) && strcmp(parent_sha,job.parent_review_sha256));
+                            [parent,prior,parent_file,candidate_name]=checked_chain_parent(repo,job,chain_plan,run,ticks(1));
+                            assert(strcmp(parent.candidate.sha256,replay_plan.source_operating_point_sha256));
+                        else
+                            [parent,prior,parent_file,candidate_name]=checked_replay_handoff(piece,run,split);
+                        end
+                        target=checked_replay_reference(replay_plan,job,run);
+                        prior_command=read_command_witness(target);
+                        reuse_command=target.command_extension;
+                        last_tick=split(end);
+                        run.replay_registration_sha256=piece.replay_registration_sha256;
+                        run.replay_piece_index=stage;
+                        run.replay_reference_execution_sha256=replay_plan.reference_execution_sha256;
+                    else
+                        [parent,prior,parent_file,candidate_name]=checked_chain_parent(repo,job,chain_plan,run,ticks(1));
+                    end
                     run.chain_registration_sha256=job.chain_registration_sha256;
                     run.target_cycle=job.target_cycle;
                     if job.target_cycle>chain_plan.max_registered_cycle
@@ -190,10 +224,12 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
                     [parent,prior,parent_file]=checked_c3_source(repo,test,c3,run);
                     if successor,run.entry_proof=checked_successor_entry(repo,advance,test,prior,parent);end
                 end
-                prior_command=read_command_witness(parent);
-                last_tick=ticks(2);
+                if ~replay
+                    prior_command=read_command_witness(parent);
+                    last_tick=ticks(2);
+                end
             end
-            [horizons,run.command_extension]=extend_third_cycle(horizons,folder,last_tick,prior_command);
+            [horizons,run.command_extension]=extend_third_cycle(horizons,folder,last_tick,prior_command,reuse_command);
         end
         run.absolute_command_horizons_s=command_witness(model,horizons);
         if hhex_wave
@@ -226,7 +262,7 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
             evalin('base','SE_compliant_requested_velocity'));
         if restore
             if chain
-                [op,src]=load_candidate(parent,parent_file,job.parent_review_path,job.parent_review_sha256,prior,run, ...
+                [op,src]=load_candidate(parent,parent_file,parent_review,parent_sha,prior,run, ...
                     prior.registration_sha256,candidate_name,window(1));
             elseif endpoint
                 [op,src]=load_candidate(parent,parent_file,fullfile(repo,test.scoped_review_relative_path), ...
@@ -259,6 +295,9 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         run.snapshot_error='';
         if ~isempty(capture_file) && run.physical_simulation_completed
             [run.candidate,run.snapshot_error]=save_candidate(out,folder,model,stop,run,capture_file,~(third || successor || chain));
+        end
+        if replay && stage==3 && run.physical_simulation_completed && isempty(run.snapshot_error)
+            run.public_terminal_state_comparison=compare_replay_public_state(out,target,stop);
         end
         [run.packets,run.boundary,run.capture_errors]=Capture_HeatDriveECC_SECyclePackets(out,model,spec,reference,tl,thermal,folder);
         assert(run.physical_simulation_completed,'Probe stopped early: %s',out.ErrorMessage);
@@ -364,7 +403,7 @@ function names=se_command_names()
     names=[{'SE_compliant_requested_velocity'},arrayfun(@(k)sprintf('SE_PhaseSynchronousValve_%d',k),1:6,'UniformOutput',false)];
 end
 
-function [horizons,evidence]=extend_third_cycle(horizons,folder,last_tick,prior)
+function [horizons,evidence]=extend_third_cycle(horizons,folder,last_tick,prior,reuse)
     names=se_command_names();
     prefix_time_s=(0:20000)'*.001;extended_time_s=(0:last_tick)'*.001;
     period_index=mod((0:last_tick-20001)',10000)+2;
@@ -388,6 +427,13 @@ function [horizons,evidence]=extend_third_cycle(horizons,folder,last_tick,prior)
         horizons.(name)=[0 extended_time_s(end)];assignin('base',name,extended);
     end
     assert(all(cellfun(@(h)h(1)<=0 && h(2)>=extended_time_s(end),struct2cell(horizons))), 'Uncovered forcing after C2');
+    if ~isempty(reuse)
+        assert(~isempty(prior) && reuse.extended_tick_count==last_tick+1 && ...
+            numel(prior.extended_time_s)==numel(extended_time_s) && reuse.unchanged_prefix_and_periodic_tail_checked);
+        verify(reuse.path,reuse.sha256);
+        evidence=reuse;
+        return
+    end
     file=fullfile(folder,'SE_command_extension_witness.mat');
     save(file,'names','prefix_time_s','prefix_values','extended_time_s','extended_values','-v7');
     evidence=struct('path',file,'sha256',file_hash(file),'prefix_tick_count',20001,'extended_tick_count',last_tick+1, ...
@@ -398,6 +444,65 @@ function p=read_command_witness(parent)
     c=parent.command_extension;
     verify(c.path,c.sha256);
     p=load(c.path,'names','extended_time_s','extended_values');
+end
+
+function e=checked_replay_reference(plan,job,run)
+    r=read_verified(plan.reference_review_path,plan.reference_review_sha256);
+    assert(strcmp(r.schema,'ecc_se_native_chain_cycle_readback_v1') && ...
+        strcmp(r.registration_sha256,plan.source_job_sha256) && strcmp(r.execution_sha256,plan.reference_execution_sha256) && ...
+        strcmp(r.parent_review_sha256,job.parent_review_sha256) && ...
+        strcmp(r.source_operating_point_sha256,plan.source_operating_point_sha256) && ...
+        isequal(r.absolute_cycle_ticks(:).',job.cycle_ticks(:).') && ~r.rejected_diagnostic && ...
+        r.candidate_may_only_enter_bounded_native_restore_audit && ~r.production_recovery_allowed);
+    e=read_verified(r.execution_path,r.execution_sha256);
+    assert(strcmp(e.arm,'chain_cycle') && strcmp(e.model_sha256,run.model_sha256) && ...
+        e.collection_complete && e.used_complete_operating_point && ~e.source_state_modified && ...
+        strcmp(e.candidate.sha256,r.candidate_sha256) && e.physical_simulation_completed && ...
+        strcmp(e.stop_event,'ReachedStopTime') && ~e.production_recovery_allowed);
+end
+
+function [e,r,file,name]=checked_replay_handoff(piece,run,split)
+    k=piece.segment_index;
+    r=read_verified(piece.parent_review_path,piece.parent_review_sha256);
+    assert(strcmp(r.schema,'ecc_se_native_disk_replay_piece_readback_v1') && ...
+        strcmp(r.replay_registration_sha256,piece.replay_registration_sha256) && r.segment_index==k-1 && ...
+        isequal(r.absolute_ticks(:).',split(k-1:k)) && r.matches_archived_reference_bitwise && ...
+        r.may_enter_next_replay_piece && ~r.production_recovery_allowed);
+    file=r.execution_path;e=read_verified(file,r.execution_sha256);
+    assert(strcmp(e.arm,'chain_replay') && strcmp(e.schema,'ecc_se_native_disk_replay_execution_v1') && ...
+        strcmp(e.registration_sha256,r.registration_sha256) && ...
+        strcmp(e.replay_registration_sha256,piece.replay_registration_sha256) && e.replay_piece_index==k-1 && ...
+        e.process_pid~=run.process_pid && strcmp(e.model_sha256,run.model_sha256) && ...
+        isequal(e.window_s(:).',split(k-1:k)*.001) && e.collection_complete && e.physical_simulation_completed && ...
+        strcmp(e.stop_event,'ReachedStopTime') && e.used_complete_operating_point && ...
+        ~e.source_state_modified && ~e.production_recovery_allowed);
+    name='QUARANTINE_native_replay_operating_point.mat';
+end
+
+function evidence=compare_replay_public_state(out,reference,t)
+    % Compare the terminal public rows; the opaque state is carried by the native OP, not reconstructed.
+    c=reference.candidate;verify(c.path,c.sha256);
+    x=load(c.path,'operating_point','metadata');new=out.get('quarantine_final');
+    assert(isa(new,'Simulink.op.ModelOperatingPoint') && new.snapshotTime==t && ...
+        isa(x.operating_point,'Simulink.op.ModelOperatingPoint') && x.operating_point.snapshotTime==t && ...
+        x.metadata.global_time_s==t && strcmp(x.metadata.model_sha256,reference.model_sha256));
+    a=Extract_HeatDriveECC_ObservedStates(x.operating_point.loggedStates,10,1);
+    b=Extract_HeatDriveECC_ObservedStates(new.loggedStates,10,1);
+    assert(a.logged_state_group_count==73 && b.logged_state_group_count==73);
+    exact=0;values=0;different={};
+    for k=1:numel(a.states)
+        old=a.states{k};now=b.states{k};
+        assert(strcmp(old.block_path,now.block_path) && strcmp(old.state_name,now.state_name) && ...
+            strcmp(old.unit,now.unit) && old.channel_count==now.channel_count && old.time_s(end)==now.time_s(end));
+        values=values+old.channel_count;
+        if isequal(typecast(old.values(end,:),'uint64'),typecast(now.values(end,:),'uint64'))
+            exact=exact+1;
+        else
+            different{end+1}=old.block_path; %#ok<AGROW>
+        end
+    end
+    evidence=struct('reference_candidate_sha256',c.sha256,'groups',73,'bitwise_groups',exact, ...
+        'scalar_values',values,'different_groups',{different},'private_state_bytes_compared',false);
 end
 
 function values=logging_settings(model,keys)
