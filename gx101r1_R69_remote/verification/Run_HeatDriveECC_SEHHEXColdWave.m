@@ -72,23 +72,27 @@ function [parent,r]=split_hhex(model,proof,thermal,solver)
     side=[parent '/HotSinkSMAFluidLink'];key=[side ':A'];
     assert(strcmp(proof.observed_conserving_cut.detached_interface,key));
     a=[{key};proof.observed_conserving_cut.detached_interface_wire_ports(:)];
-    handles=cellfun(@(n)current_handle(thermal,n),a);
-    anchor=root_line(get_param(handles(1),'Line'));
-    [points,seen]=wire_points(anchor);
-    assert(isequal(sort(points),sort(handles(:))),'The actual HHEX wire net differs from the proof.');
+    ids=cellfun(@(n)vertex_index(thermal,n),a);v=thermal.vertices(ids);
+    handles=arrayfun(@current_handle,v);handles=handles(:);
+    for k=1:numel(ids)
+        witness=thermal.port_connectivity(ids(k));
+        [found,local]=ismember(witness.destination_indices(:),ids);
+        assert(all(found) && isequal(sort(physical_peers(v(k))),sort(handles(local))), ...
+            'Live typed HHEX connectivity differs from its frozen counterpart.');
+    end
     blocks={side,[parent '/HotSinkFluidLink'],[parent '/HotSinkAmbientLink'],[parent '/HotSinkTempSensor']};
     assert(strcmp(get_param(root,'SourceFile'),'foundation.thermal.elements.mass'));
-    % Physical line APIs can return peers and the queried handle itself, not a tree.
-    for step=1:numel(seen)
+    % Re-query live endpoints: deleting an undirected segment invalidates old handles.
+    line_count=0;
+    for step=1:numel(handles)
         lines=arrayfun(@(h)get_param(h,'Line'),handles);
         live=find(lines>0,1);if isempty(live),break;end
-        remaining=root_line(lines(live));endpoints=wire_points(remaining);
-        assert(~isempty(endpoints) && all(ismember(endpoints,handles)));
-        delete_line(remaining);
+        assert(all(ismember(physical_peers(v(live)),handles)));
+        delete_line(root_line(lines(live)));line_count=line_count+1;
     end
     assert(all(arrayfun(@(h)get_param(h,'Line'),handles)<0),'The registered HHEX net was not fully isolated.');
     delete_block(root);
-    for k=1:numel(blocks),assert(get_param(current_handle(thermal,[blocks{k} ':A']),'Line')<0);end
+    for k=1:numel(blocks),assert(isempty(physical_peers(thermal.vertices(vertex_index(thermal,[blocks{k} ':A'])))));end
     add_block('simulink/Sources/From Workspace',[parent '/HHEXTrial'], ...
         'VariableName','HHEX_trial_temperature','Interpolate','off','SampleTime','.001','OutputAfterFinalValue','Holding final value');
     src1=make_source(parent,'HHEX_SMA_wave');src2=make_source(parent,'HHEX_SE_wave');
@@ -101,7 +105,7 @@ function [parent,r]=split_hhex(model,proof,thermal,solver)
     for k=1:numel(required),assert(isequal(get_param(solver,required{k}),get_param(new_solver,required{k})));end
     assert(strcmp(bdroot(parent),model));
     r=struct('removed_stock',root,'kept_original_thermal_links',{blocks(1:3)}, ...
-        'original_net_port_count',numel(points),'original_net_distinct_segments',numel(seen), ...
+        'original_net_port_count',numel(handles),'original_net_deleted_line_objects',line_count, ...
         'two_native_solvers_requested',true,'SMA_solver',new_solver,'SE_solver',solver, ...
         'two_same_wave_T_sources',{{src1,src2}},'ambient_block_preserved',true,'model_file_saved',false);
 end
@@ -147,9 +151,17 @@ function v=series(log,path,name,target,t)
     assert(strcmp(target,'W') && strcmp(unit,'kg*m^2/s^3'),'Observed unit is not the required %s.',target);
 end
 
-function h=current_handle(topology,key)
-    v=topology.vertices;n=find(strcmp({v.key},key));assert(isscalar(n));row=v(n);
+function n=vertex_index(topology,key)
+    n=find(strcmp({topology.vertices.key},key));assert(isscalar(n));
+end
+
+function h=current_handle(row)
     p=get_param(row.block_path,'PortHandles');h=p.(row.side)(row.index);
+end
+
+function h=physical_peers(row)
+    p=get_param(row.block_path,'PortConnectivity');p=p(strcmp({p.Type},[row.side num2str(row.index)]));
+    assert(isscalar(p));h=p.DstPort(:);
 end
 
 function r=root_line(line)
@@ -161,20 +173,6 @@ function r=root_line(line)
         p=get_param(r,'LineParent');if p<=0,return;end
         r=p;
     end
-end
-
-function [h,seen]=wire_points(line)
-    pending=line;h=[];seen=[];
-    while ~isempty(pending)
-        a=pending(end);pending(end)=[];
-        if ismember(a,seen),continue;end
-        assert(numel(seen)<16,'Unexpectedly large physical adjacency for this registered HHEX net.');
-        seen(end+1)=a; %#ok<AGROW>
-        v=[get_param(a,'SrcPortHandle');reshape(get_param(a,'DstPortHandle'),[],1)];
-        h=union(h,v(v>0));children=get_param(a,'LineChildren');children=children(children>0);
-        pending=[pending(:);children(:)]; %#ok<AGROW>
-    end
-    h=h(:);
 end
 
 function name=only_port(block)
