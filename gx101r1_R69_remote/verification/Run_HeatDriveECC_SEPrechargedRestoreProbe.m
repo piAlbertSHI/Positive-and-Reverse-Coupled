@@ -3,7 +3,8 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
     successor=strcmp(arm,'cycle4');
     chain=ismember(arm,{'chain_seam','chain_cycle'});chain_cycle=strcmp(arm,'chain_cycle');
     partition_probe=ismember(arm,{'partition_reference','partition_robust'});
-    hhex_wave=strcmp(arm,'hhex_wave_cold');
+    hhex_full=strcmp(arm,'hhex_wave_c1');
+    hhex_wave=hhex_full || strcmp(arm,'hhex_wave_cold');
     endpoint=chain || successor || ismember(arm,{'c3_endpoint_on','c3_endpoint_off'});
     experiment=endpoint || strcmp(arm,'stats_replay');
     assert((experiment || partition_probe || hhex_wave || ismember(arm,{'prefix','restore','bridge','warm_restore','cycle3'})) && ~isfolder(folder));
@@ -24,8 +25,14 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         wave=s;
         ordinary=strcmp(wave.schema,'ecc_se_hhex_wave_cold_registration_v1') && wave.max_trials==3;
         corrective=strcmp(wave.schema,'ecc_se_hhex_wave_cold_ambient_corrector_v1') && wave.max_trials==1;
-        assert((ordinary || corrective) && isequal(wave.cold_window_ticks(:).',[0 200]) && wave.step_s==.001 && ...
-            ~wave.production_recovery_allowed && ~wave.checkpoint_allowed);
+        if hhex_full
+            assert(strcmp(wave.schema,'ecc_se_hhex_wave_c1_registration_v1') && ...
+                wave.max_trials==3 && isequal(wave.cold_window_ticks(:).',[0 10000]) && ...
+                isequal(wave.phase_end_ticks(:).',[3500 5000 8500 10000]));
+        else
+            assert((ordinary || corrective) && isequal(wave.cold_window_ticks(:).',[0 200]));
+        end
+        assert(wave.step_s==.001 && ~wave.production_recovery_allowed && ~wave.checkpoint_allowed);
         s=read_verified(fullfile(repo,wave.cold_reference_relative_path),wave.cold_reference_sha256);
     end
     warm_digest=digest;
@@ -107,6 +114,7 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         end
     elseif hhex_wave
         ticks=wave.cold_window_ticks(:).';schema='ecc_se_hhex_wave_cold_execution_v1';
+        if hhex_full,schema='ecc_se_hhex_wave_c1_execution_v1';end
     elseif partition_probe
         ticks=[0 200];schema='ecc_se_native_partition_capability_v1';
     elseif restore

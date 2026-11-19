@@ -7,7 +7,8 @@ function result=Run_HeatDriveECC_SEHHEXColdWave(model,repo,job,folder,spec,inven
         strcmp(facts.source_model.sha256,inventory.model_sha256) && cut.observed_conserving_cut.sides_separate && ...
         facts.capacity_J_K==cut.C27_shared_bus.shared_capacity_J_K);
     assert(strcmp(version('-release'),'2025b') && strcmp(numerics.after.LocalSolverChoice,'NE_BACKWARD_EULER_ADVANCER'));
-    t=(job.cold_window_ticks(1):job.cold_window_ticks(2))'*.001;
+    t=(job.cold_window_ticks(1):job.cold_window_ticks(2))'*job.step_s;
+    full_cycle=strcmp(job.schema,'ecc_se_hhex_wave_c1_registration_v1');
     fprintf('HHEX_SETUP_BEGIN verified interface and native cold inputs\n');
     [hhex,boundary]=split_hhex(model,cut,thermal,numerics.solver_path);
     [point,inventory,T0]=move_initial_target(inventory,cut.compiled_stock.block_path);
@@ -17,6 +18,8 @@ function result=Run_HeatDriveECC_SEHHEXColdWave(model,repo,job,folder,spec,inven
     init=struct('type','original_constant_cold_target','imposed_physical_parameters_changed',false);
     if strcmp(job.schema,'ecc_se_hhex_wave_cold_ambient_corrector_v1')
         [tv,G,init]=corrected_trial(job,inventory,facts,t,T0);
+    elseif full_cycle
+        [tv,G,init]=native_trace_guess(job,repo,inventory,facts,cut.compiled_stock.block_path,t,T0);
     end
     set_param(model,'SaveFinalState','off','SaveOperatingPoint','off');
     result=struct('topology_change',boundary,'single_external_storage_J_K',C,'cold_T0_K',T0, ...
@@ -32,7 +35,7 @@ function result=Run_HeatDriveECC_SEHHEXColdWave(model,repo,job,folder,spec,inven
         try
             HeatDriveECC_ObserverContext('register',model,fullfile(arm,'solver_time.json'));
             observer=onCleanup(@() HeatDriveECC_ObserverContext('clear',model));
-            i=Simulink.SimulationInput(model).setModelParameter('CaptureErrors','on','StopTime','0.2');
+            i=Simulink.SimulationInput(model).setModelParameter('CaptureErrors','on','StopTime',sprintf('%.17g',t(end)));
             i=i.setVariable('cold_public_targets',point).setVariable('HHEX_trial_temperature',timeseries(tv,t));
             fprintf('SCIENTIFIC_SEGMENT_START HHEX native cold trial %d\n',k);
             a=tic;out=sim(i);r.sim_wall_s=toc(a);meta=out.SimulationMetadata;
@@ -40,11 +43,17 @@ function result=Run_HeatDriveECC_SEHHEXColdWave(model,repo,job,folder,spec,inven
             timing=meta.TimingInfo;r.execution_s=timing.ExecutionElapsedWallTime;r.initialization_s=timing.InitializationElapsedWallTime;
             assert(strcmp(r.stop_event,'ReachedStopTime') && isempty(out.ErrorMessage),'%s',out.ErrorMessage);
             r.complete=true;
+            result.full_cycle_executed=full_cycle;
             [T,Q,src]=bus_readback(out.simlog,hhex,t);
             r.max_two_side_power_residual_W=max(abs([Q(:,1),sum(Q(:,2:3),2)]-src),[],'all');
             r.max_temperature_application_error_K=max(abs(T-tv),[],'all');
             delta=C*diff(T(:,2))+dt.*sum(Q(2:end,:),2);
             r.BE_closure_J=sum(delta);r.BE_max_step_error_J=max(abs(delta));
+            r.BE_max_prefix_error_J=max(abs(cumsum(delta)));
+            if full_cycle
+                edges=[0;job.phase_end_ticks(:)];
+                r.BE_phase_residual_J=arrayfun(@(k)sum(delta(edges(k)+1:edges(k+1))),1:numel(edges)-1);
+            end
             trace=fullfile(arm,'interface_trace.mat');save(trace,'t','T','Q','src','delta','tv','-v7');
             r.interface_trace=struct('path',trace,'sha256',file_hash(trace));
             v=facts.software_fidelity;
@@ -69,6 +78,30 @@ function result=Run_HeatDriveECC_SEHHEXColdWave(model,repo,job,folder,spec,inven
         if ~isempty(r.failure) || result.converged_and_retained,return;end
     end
     result.failure='The registered native HHEX waveform limit was reached without the unchanged closure limits.';
+end
+
+function [tv,G,record]=native_trace_guess(job,repo,inventory,facts,path,t,T0)
+    prior=read_verified(fullfile(repo,job.short_review_relative_path),job.short_review_sha256);
+    assert(strcmp(prior.schema,'ecc_se_hhex_cold_wave_readback_v1') && ...
+        prior.short_scope_subchecks_pass && ~prior.full_cycle_gates_evaluated);
+    % This one scalar trace is a numerical trial, never an initial state or an output substitute.
+    witness=inventory.packets.storage;
+    assert(strcmp(file_hash(witness.path),witness.sha256));
+    x=load(witness.path,'packet');packet=x.packet;
+    assert(strcmp(packet.schema,'heatdrive_ecc_shared_clock_trace_columns_v1') && ...
+        ~packet.time_interpolation_performed && ~packet.state_values_modified && packet.not_an_OP_or_restart_state);
+    rows=[packet.rows{:}];
+    row=rows(strcmp({rows.block_path},path) & strcmp({rows.state_name},'T'));
+    assert(isscalar(row) && strcmp(row.unit,'K') && row.channel_count==1);
+    clock=packet.time_grids{row.grid_index};
+    assert(clock.grid_index==row.grid_index && clock.time_s(1)==0 && numel(clock.time_s)>=numel(t));
+    n=(1:numel(t)).';assert(max(abs(clock.time_s(n)-t))<=16*eps(t(end)));
+    tv=row.values(n);
+    assert(all(isfinite(tv)) && tv(1)==T0);
+    G=facts.conductance_W_K(3);
+    record=struct('type','frozen_native_first_C1_HHEX_temperature_guess_only', ...
+        'reference_observation',witness,'temperature_path',path,'reference_clock_s',[t(1) t(end)], ...
+        'loaded_operating_point',false,'imposed_physical_parameters_changed',false);
 end
 
 function [wave,G,record]=corrected_trial(job,inventory,facts,t,T0)
@@ -176,7 +209,7 @@ end
 function v=series(log,path,name,target,t)
     node=simscape.logging.findNode(log,path);assert(~isempty(node),'Missing actual native path: %s',path);
     [ts,v,unit]=Read_HeatDriveECC_NativeSeries(node.child(name));
-    assert(isequal(size(v),size(t)) && numel(ts)==numel(t) && max(abs(ts(:)-t))<=16*eps(.2));
+    assert(isequal(size(v),size(t)) && numel(ts)==numel(t) && max(abs(ts(:)-t))<=16*eps(t(end)));
     if strcmp(unit,target),return;end
     if strcmp(target,'W') && strcmp(unit,'kW'),v=v*1000;return;end
     assert(strcmp(target,'W') && strcmp(unit,'kg*m^2/s^3'),'Observed unit is not the required %s.',target);
