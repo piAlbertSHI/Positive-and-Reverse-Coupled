@@ -1,4 +1,4 @@
-function result=Run_HeatDriveECC_SEHHEXSyncFixture(contract_file,digest,folder)
+function result=Run_HeatDriveECC_SEHHEXSyncFixture(contract_file,digest,folder,prior_path,prior_digest)
 % Two actual Simscape thermal fixtures, only one shared HHEX capacity in each.
     assert(strcmp(version('-release'),'2025b') && ~isfolder(folder));
     assert(strcmp(file_hash(contract_file),digest));
@@ -17,20 +17,47 @@ function result=Run_HeatDriveECC_SEHHEXSyncFixture(contract_file,digest,folder)
         'producer_sha256',file_hash([mfilename('fullpath') '.m']),'pid',feature('getpid'),'release',version('-release'), ...
         'new_physical_capacity_J_K',0,'cold_or_C27_OP_loaded',false,'OP_saved',false, ...
         'real_cycle_executed',false,'allowed_to_resume_native_chain',false,'fixed_Tc_eligible',false);
-    result.reference=run_arm('shared',folder,d,plan);
-    if result.reference.implementation_fidelity_pass
-        result.split=run_arm('split',folder,d,plan);
+    if nargin==5
+        assert(strcmp(file_hash(prior_path),prior_digest));old=jsondecode(fileread(prior_path));
+        assert(strcmp(old.schema,result.schema) && strcmp(old.contract_sha256,digest) && ...
+            old.reference.implementation_fidelity_pass && ~old.split.physical_step_executed && ...
+            strcmp(old.split.stop_event,'DiagnosticError') && old.split.execution_s==0 && ...
+            strcmp(file_hash(old.reference.trace.path),old.reference.trace.sha256));
+        result.prior_direct_loop_failure=struct('path',prior_path,'sha256',prior_digest);
+        [result.waveform_trials,result.admitted_two_island_waveform_fixture]=waveform_relaxation(folder,d,plan);
+        completed=result.admitted_two_island_waveform_fixture;
+    else
+        assert(nargin==3);result.reference=run_arm('shared',folder,d,plan,[]);
+        if result.reference.implementation_fidelity_pass
+            result.split=run_arm('split',folder,d,plan,[]);
+        end
+        result.same_step_two_island_fixture_pass=isfield(result,'split') && result.split.implementation_fidelity_pass;
+        completed=result.same_step_two_island_fixture_pass;
     end
-    result.same_step_two_island_fixture_pass=isfield(result,'split') && result.split.implementation_fidelity_pass;
     f=fullfile(folder,'fixture_execution.json');write_json(f,result);
     fprintf('FINAL_JSON=%s\n',jsonencode(struct('file',f,'sha256',file_hash(f), ...
-        'same_step_two_island_fixture_pass',result.same_step_two_island_fixture_pass)));
-    assert(result.same_step_two_island_fixture_pass,'HeatDriveECC:HHEXSyncFixtureNotAdmitted', ...
+        'requested_fixture_pass',completed)));
+    assert(completed,'HeatDriveECC:HHEXSyncFixtureNotAdmitted', ...
         'One or both thermal fixture arms did not pass. Inspect the exact receipt before changing the design.');
 end
 
-function r=run_arm(tag,folder,d,p)
-    model=['ecc_hhex_sync_' tag]; split=strcmp(tag,'split');
+function [rows,pass]=waveform_relaxation(folder,d,p)
+    trial=repmat(p.temperature_initial_K,numel(d.local_time_s),1);
+    rows={};pass=false;G=d.conductance_W_K(:);h=p.sample_step_s;
+    for k=1:3
+        target=fullfile(folder,sprintf('trial_%d',k));mkdir(target);
+        r=run_arm('waveform',target,d,p,trial);rows{end+1}=r; %#ok<AGROW>
+        if ~r.physical_step_executed || ~isfield(r,'trace'),return;end
+        if r.implementation_fidelity_pass,pass=true;return;end
+        o=load(r.trace.path,'Q');assert(isequal(size(o.Q),[numel(trial) 3]));
+        % Move the three constant link slopes to the implicit stock equation.
+        source=sum(G)*trial-sum(o.Q,2);
+        for i=2:numel(trial),trial(i)=(p.capacity_J_K*trial(i-1)+h*source(i))/(p.capacity_J_K+h*sum(G));end
+    end
+end
+
+function r=run_arm(tag,folder,d,p,trial)
+    model=['ecc_hhex_sync_' tag]; wave=strcmp(tag,'waveform');split=wave || strcmp(tag,'split');
     r=struct('arm',tag,'solver_nodes',1+split,'same_tick_backward_euler_requested',true, ...
         'one_storage_J_K',p.capacity_J_K,'cold_or_C27_OP_loaded',false,'physical_step_executed',false, ...
         'implementation_fidelity_pass',false,'failure','');
@@ -42,12 +69,18 @@ function r=run_arm(tag,folder,d,p)
         add_block([thermal 'Thermal Elements/Thermal Reference'],ref1);
         if split
             add_block([thermal 'Thermal Elements/Thermal Reference'],ref2);
-            add_block('simulink/Discrete/Discrete-Time Integrator',[model '/OneBus'], ...
-                'IntegratorMethod','Integration: Backward Euler','gainval',num2str(1/p.capacity_J_K,17), ...
-                'SampleTime','.001','InitialCondition',num2str(p.temperature_initial_K,17),'InitialConditionSetting','Output', ...
-                'InitialConditionSource','internal','ExternalReset','none');
-            add_block('simulink/Math Operations/Sum',[model '/NetIntoBus'],'Inputs','---');
-            add_line(model,'NetIntoBus/1','OneBus/1');
+            if wave
+                assert(numel(trial)==numel(d.local_time_s) && trial(1)==p.temperature_initial_K);
+                add_replay(model,'OneBus','trial_bus_temperature');
+                r.thermal_waveform_is_fixed_during_this_trial=true;
+            else
+                add_block('simulink/Discrete/Discrete-Time Integrator',[model '/OneBus'], ...
+                    'IntegratorMethod','Integration: Backward Euler','gainval',num2str(1/p.capacity_J_K,17), ...
+                    'SampleTime','.001','InitialCondition',num2str(p.temperature_initial_K,17),'InitialConditionSetting','Output', ...
+                    'InitialConditionSource','internal','ExternalReset','none');
+                add_block('simulink/Math Operations/Sum',[model '/NetIntoBus'],'Inputs','---');
+                add_line(model,'NetIntoBus/1','OneBus/1');
+            end
             anc1=imposed_temperature(model,'BusSMA',ref1,'OneBus');
             anc2=imposed_temperature(model,'BusSE',ref2,'OneBus');
             port='B';
@@ -63,10 +96,10 @@ function r=run_arm(tag,folder,d,p)
         measure_temperature(model,'ObservedSE',anc2,port);
         refs={ref1,ref2,ref2}; anchors={anc1,anc2,anc2}; names={'SMA','SE','Ambient'};
         input=Simulink.SimulationInput(model);input=input.setModelParameter('CaptureErrors','on');
+        if wave,input=input.setVariable('trial_bus_temperature',timeseries(trial,d.local_time_s));end
         for j=1:3
             side=names{j}; from=['Replay_' side]; variable=['wall_' side];
-            add_block('simulink/Sources/From Workspace',[model '/' from],'VariableName',variable, ...
-                'Interpolate','off','SampleTime','.001','OutputAfterFinalValue','Holding final value');
+            add_replay(model,from,variable);
             wall=imposed_temperature(model,['Wall' side],refs{j},from);
             link=[model '/G' side];
             add_block([thermal 'Thermal Elements/Conductive Heat Transfer'],link, ...
@@ -77,7 +110,7 @@ function r=run_arm(tag,folder,d,p)
             simscape.addConnection(anchors{j},port,sensor,'A');
             simscape.addConnection(sensor,'B',link,'A');simscape.addConnection(link,'B',wall,'B');
             conv=convert_output(model,['Outward' side],sensor,'H','W');
-            if split,add_line(model,[conv '/1'],sprintf('NetIntoBus/%d',j));end
+            if split && ~wave,add_line(model,[conv '/1'],sprintf('NetIntoBus/%d',j));end
             input=input.setVariable(variable,timeseries(d.side_temperature_K(:,j),d.local_time_s));
         end
         tic_run=tic;out=sim(input);r.sim_wall_s=toc(tic_run);
@@ -106,6 +139,11 @@ function r=run_arm(tag,folder,d,p)
     catch failure
         r.failure=getReport(failure,'extended','hyperlinks','off');r.failure_identifier=failure.identifier;
     end
+end
+
+function add_replay(model,name,variable)
+    add_block('simulink/Sources/From Workspace',[model '/' name],'VariableName',variable, ...
+        'Interpolate','off','SampleTime','.001','OutputAfterFinalValue','Holding final value');
 end
 
 function add_solver(model,name,anchor,port)
