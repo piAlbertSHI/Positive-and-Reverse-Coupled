@@ -104,13 +104,16 @@ def command_evidence(e,execution,ref,d):
     return extended, dict(r,original_C2_drive_max_abs_error_by_command=dict(zip(COMMANDS,error.tolist())))
 
 
-def trace_window(packet, first, last, *, origin, end, clock):
+def trace_window(packet, first, last, *, origin, end):
+    if not origin <= first <= last <= end:
+        raise ValueError('Requested an unobserved native window')
+    sl = slice(first-origin,last-origin+1)
     rows = {}
     for key,r in packet.items():
-        if not np.array_equal(r['time_s'],clock) or r['values'].shape[0] != end-origin+1:
-            raise ValueError(f'Trace not on the complete native clock: {key}')
-        sl = slice(first-origin,last-origin+1)
-        rows[key] = dict(r,time_s=clock[sl],values=r['values'][sl])
+        checked_slice(r['time_s'],origin,end)
+        if r['values'].shape[0] != end-origin+1:
+            raise ValueError(f'Incomplete samples on the native clock: {key}')
+        rows[key] = dict(r,time_s=r['time_s'][sl],values=r['values'][sl])
     return rows
 
 
@@ -122,7 +125,7 @@ def observations(e,d,execution):
     local = np.arange(10001)*DT
     actual['time'] = local
     after = 0
-    clock = None
+    canonical = np.arange(OVERLAP[0],NEW[1]+1)*DT
     for group,count in GROUPS.items():
         item = e['packets'][group]
         path = Path(item['path'])
@@ -135,13 +138,12 @@ def observations(e,d,execution):
                 r['unit'] != reference[k]['unit'] or r['values'].shape[1] != reference[k]['values'].shape[1]
                 for k,r in packet.items()):
             raise ValueError('Changed observed channel identity, width or unit: '+group)
-        if clock is None:
-            clock = next(iter(packet.values()))['time_s']
-            checked_slice(clock,OVERLAP[0],NEW[1])
-        args = dict(origin=OVERLAP[0],end=NEW[1],clock=clock)
+        args = dict(origin=OVERLAP[0],end=NEW[1])
         overlap = trace_window(packet,*OVERLAP,**args)
         comparisons[group] = compare_packet(reference,overlap,*OVERLAP,EVENTS)
         window = trace_window(packet,*NEW,**args)
+        comparisons[group]['full_record_clock_max_roundoff_s'] = max(
+            float(abs(r['time_s']-canonical).max()) for r in packet.values())
         actual[dest] = {k:dict(r,time_s=local) for k,r in window.items()}
         after += sum(r['values'].size for r in window.values())
     return comparisons, actual, after
@@ -222,6 +224,7 @@ def review(registration,digest,execution,execution_sha,output):
         reference_execution_sha256=base['reference_execution_sha256'], reference_cycle_review_sha256=s['cycle2_review_sha256'],
         source_operating_point_sha256=op_hash, candidate_sha256=candidate, terminal_actual_SMA_PI=pi,
         overlap_ticks=list(OVERLAP), new_cycle_ticks=list(NEW), command_extension=command, no_interpolation=True,
+        clock_roundoff_bound_in_ulps=16,
         packet_comparisons=packets, overlap_scalar_values=sum(p['scalar_values'] for p in packets.values()),
         new_cycle_scalar_values=new_values, overlap_bitwise_exact=exact, observed_mechanism_and_design=record,
         control_volume_ledger=control_volumes(record), same_phase_C2_to_C3_drift=drift,

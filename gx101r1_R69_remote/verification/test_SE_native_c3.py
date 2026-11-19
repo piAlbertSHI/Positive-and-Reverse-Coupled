@@ -29,7 +29,7 @@ class NativeSuccessorTest(unittest.TestCase):
         t = np.arange(10400,30001)*DT
         key = ('probe','T')
         v = np.arange(t.size,dtype=float)[:,None]
-        window = trace_window({key:dict(time_s=t,values=v,unit='K')},20000,30000,origin=10400,end=30000,clock=t)
+        window = trace_window({key:dict(time_s=t,values=v,unit='K')},20000,30000,origin=10400,end=30000)
         self.assertEqual(window[key]['values'].shape,(10001,1))
         self.assertTrue(np.shares_memory(v,window[key]['values']))
         self.assertEqual(window[key]['time_s'][[0,-1]].tolist(),[20,30])
@@ -39,9 +39,18 @@ class NativeSuccessorTest(unittest.TestCase):
         t = np.arange(10400,30001)*DT
         v = np.zeros((t.size,1))
         for changed in (t[:-1],t+DT,t[::-1]):
-            with self.subTest(n=len(changed)), self.assertRaisesRegex(ValueError,'native clock'):
+            with self.subTest(n=len(changed)), self.assertRaisesRegex(ValueError,'absolute ticks'):
                 trace_window({('probe','T'):dict(time_s=changed,values=v,unit='K')},20000,30000,
-                             origin=10400,end=30000,clock=t)
+                             origin=10400,end=30000)
+
+    def test_clock_representation_is_not_a_signal_change(self):
+        t = np.arange(10400,30001)*DT
+        t[10500] = np.nextafter(t[10500],np.inf)
+        key = ('probe','T')
+        v = np.ones((t.size,1))
+        out = trace_window({key:dict(time_s=t,values=v,unit='K')},20000,30000,origin=10400,end=30000)[key]
+        self.assertEqual(out['time_s'][900],t[10500])
+        self.assertTrue(np.shares_memory(v,out['values']))
 
 
 if __name__ == '__main__':
