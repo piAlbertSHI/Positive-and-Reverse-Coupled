@@ -2,13 +2,22 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
 % Bounded same-model disk handoffs and one registered native successor cycle.
     successor=strcmp(arm,'cycle4');
     chain=ismember(arm,{'chain_seam','chain_cycle'});chain_cycle=strcmp(arm,'chain_cycle');
+    partition_probe=ismember(arm,{'partition_reference','partition_robust'});
     endpoint=chain || successor || ismember(arm,{'c3_endpoint_on','c3_endpoint_off'});
     experiment=endpoint || strcmp(arm,'stats_replay');
-    assert((experiment || ismember(arm,{'prefix','restore','bridge','warm_restore','cycle3'})) && ~isfolder(folder));
-    third=strcmp(arm,'cycle3');warm=third || experiment || ismember(arm,{'bridge','warm_restore'});restore=~strcmp(arm,'prefix');
+    assert((experiment || partition_probe || ismember(arm,{'prefix','restore','bridge','warm_restore','cycle3'})) && ~isfolder(folder));
+    third=strcmp(arm,'cycle3');warm=third || experiment || ismember(arm,{'bridge','warm_restore'});
+    restore=~strcmp(arm,'prefix') && ~partition_probe;
     external=chain_cycle || ismember(arm,{'restore','warm_restore'});
     assert((external && nargin==7) || (~external && nargin==5));
     s=read_verified(registration,digest);
+    if partition_probe
+        assert(strcmp(s.schema,'ecc_se_native_partition_registration_v1') && ...
+            isequal(s.cold_window_ticks(:).',[0 200]) && s.step_s==.001 && ...
+            strcmp(s.only_altered_solver_setting,'LocalSolverChoice') && ...
+            strcmp(s.partition_method,'ROBUST') && ~s.production_recovery_allowed && ~s.checkpoint_allowed);
+        s=read_verified(fullfile(repo,s.cold_reference_relative_path),s.cold_reference_sha256);
+    end
     warm_digest=digest;
     if chain
         job=s;
@@ -86,6 +95,8 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
                 end
             end
         end
+    elseif partition_probe
+        ticks=[0 200];schema='ecc_se_native_partition_capability_v1';
     elseif restore
         ticks=[base.snapshot_tick base.stop_tick];
     else
@@ -136,6 +147,9 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         numerics=Configure_HeatDriveECC_NativeConsistencyProbe(model,'inherited');
         assert(isequaln(numerics.after,reference.execution_numerics),'Frozen C2 numerics changed.');
         run.checksum_policy='error/error';
+        if partition_probe
+            run=partition_settings(run,model,numerics,arm);
+        end
         horizons=command_witness(model,reference.two_cycle_program.existing_input_horizons_s);
         if third || endpoint
             run.prior_absolute_command_horizons_s=horizons;
@@ -201,7 +215,7 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         observer=onCleanup(@() HeatDriveECC_ObserverContext('clear',model));
         fprintf('SCIENTIFIC_SEGMENT_START native_SE_%s=%.3f..%.3f\n',arm,run.window_s);
         timer=tic;out=sim(input);run.sim_wall_s=toc(timer);
-        if experiment
+        if experiment || partition_probe
             timing=out.SimulationMetadata.TimingInfo;
             run.vendor_wall_s=struct('initialize',timing.InitializationElapsedWallTime, ...
                 'execute',timing.ExecutionElapsedWallTime,'terminate',timing.TerminationElapsedWallTime, ...
@@ -209,6 +223,10 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         end
         run.stop_event=out.SimulationMetadata.ExecutionInfo.StopEvent;
         run.physical_simulation_completed=strcmp(run.stop_event,'ReachedStopTime') && isempty(out.ErrorMessage);
+        if partition_probe
+            run.sim_error_message=out.ErrorMessage;
+            assert(run.physical_simulation_completed,'HeatDriveECC:NativePartitionSimulationError','%s',out.ErrorMessage);
+        end
         run.snapshot_error='';
         if ~isempty(capture_file) && run.physical_simulation_completed
             [run.candidate,run.snapshot_error]=save_candidate(out,folder,model,stop,run,capture_file,~(third || successor || chain));
@@ -226,11 +244,41 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         clear out observer cleanup_model
     catch failure
         run.failure=getReport(failure,'extended','hyperlinks','off');
+        if partition_probe
+            run.failure_identifier=failure.identifier;
+            if exist('timer','var') && ~isfield(run,'sim_wall_s'),run.sim_wall_s=toc(timer);end
+        end
     end
     result=fullfile(folder,[arm '_execution.json']);write_json(result,run);
     fprintf('FINAL_JSON=%s\n',jsonencode(struct('arm',arm,'collection_complete',run.collection_complete, ...
         'file',result,'sha256',file_hash(result),'failure',run.failure)));
     assert(run.collection_complete,'HeatDriveECC:SEPrechargedRestoreProbeIncomplete','%s',run.failure);
+end
+
+function run=partition_settings(run,model,numerics,arm)
+    % Compare only engine feasibility; neither arm can write a final state.
+    solver=numerics.solver_path;
+    assert(strcmp(version('-release'),'2025b'));
+    set_param(model,'SaveFinalState','off','SaveOperatingPoint','off');
+    run.checkpoint_requested=false;run.full_cycle_or_periodic_evidence=false;
+    run.reference_numerics=numerics.after;
+    if strcmp(arm,'partition_robust')
+        set_param(solver,'LocalSolverChoice','NE_PARTITIONING_ADVANCER','PartitionMethod','ROBUST');
+    end
+    run.partition_settings=struct('LocalSolverChoice',get_param(solver,'LocalSolverChoice'), ...
+        'PartitionMethod',get_param(solver,'PartitionMethod'), ...
+        'PartitionStorageMethod',get_param(solver,'PartitionStorageMethod'), ...
+        'LocalSolverSampleTime',get_param(solver,'LocalSolverSampleTime'), ...
+        'DoFixedCost',get_param(solver,'DoFixedCost'),'global_Solver',get_param(model,'Solver'), ...
+        'global_FixedStep',get_param(model,'FixedStep'));
+    expected='NE_BACKWARD_EULER_ADVANCER';
+    if strcmp(arm,'partition_robust'),expected='NE_PARTITIONING_ADVANCER';end
+    assert(strcmp(run.partition_settings.LocalSolverChoice,expected) && strcmp(run.partition_settings.PartitionMethod,'ROBUST') && ...
+        strcmp(run.partition_settings.PartitionStorageMethod,'AS_NEEDED'));
+    assert(strcmp(run.partition_settings.DoFixedCost,'off') && ...
+        strcmp(run.partition_settings.LocalSolverSampleTime,'0.001') && ...
+        strcmp(run.partition_settings.global_FixedStep,'0.001') && strcmp(run.partition_settings.global_Solver,'ode3') && ...
+        strcmp(get_param(model,'LoadInitialState'),'off') && strcmp(get_param(model,'SaveFinalState'),'off'));
 end
 
 function point=load_inputs(repo,s,e)
