@@ -153,7 +153,7 @@ def observations(e,d,execution):
     return comparisons, actual, after
 
 
-def control_volumes(record):
+def control_volumes(record, window=(20,30)):
     data = record['native_balance']
     metric = record['transient_EQ9_EQ10']
     energy = record['energy_boundaries']
@@ -181,10 +181,10 @@ def control_volumes(record):
             }.items()):
         raise ValueError('Inventory partition does not cover the same compiled control volumes')
     columns = ('BE_port_mass_kg','endpoint_mass_change_kg','BE_port_energy_J','endpoint_energy_change_J')
-    return dict(absolute_window_s=[20,30], positive_sign='inward port transfer or increase in stored inventory',
+    return dict(absolute_window_s=list(window), positive_sign='inward port transfer or increase in stored inventory',
                 inventory_rows={k:dict(components=[r['block_path'] for r in rows],
                     **{n:fsum(r[n] for r in rows) for n in columns}) for k,rows in sorted(groups.items())},
-                CHEX_sensor=dict(integrated_interface_heat_J=10*metric['all_cycle_CHEX_sensor_W'],
+                CHEX_sensor=dict(integrated_interface_heat_J=(window[1]-window[0])*metric['all_cycle_CHEX_sensor_W'],
                                  is_interface_heat_not_an_additional_source=True,
                                  native_wall_disagreement_max_W=metric['CHEX_sensor_minus_native_wall_max_abs_W']),
                 SMA_pump=dict(signed_hydraulic_work_J=energy['supplemental_SMA_hydraulic_signed_work_J'],
