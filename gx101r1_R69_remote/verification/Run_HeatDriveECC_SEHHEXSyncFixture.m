@@ -66,7 +66,7 @@ function r=run_arm(tag,folder,d,p)
         for j=1:3
             side=names{j}; from=['Replay_' side]; variable=['wall_' side];
             add_block('simulink/Sources/From Workspace',[model '/' from],'VariableName',variable, ...
-                'Interpolate','off','SampleTime','.001');
+                'Interpolate','off','SampleTime','.001','OutputAfterFinalValue','Holding final value');
             wall=imposed_temperature(model,['Wall' side],refs{j},from);
             link=[model '/G' side];
             add_block([thermal 'Thermal Elements/Conductive Heat Transfer'],link, ...
