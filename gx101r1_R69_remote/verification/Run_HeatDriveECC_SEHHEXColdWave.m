@@ -14,8 +14,13 @@ function result=Run_HeatDriveECC_SEHHEXColdWave(model,repo,job,folder,spec,inven
     fprintf('HHEX_SETUP_COMPLETE two island boundary and original cold inventory\n');
     assignin('base','cold_public_targets',point);
     C=facts.capacity_J_K;G=sum(facts.conductance_W_K);tv=repmat(T0,numel(t),1);dt=diff(t);
+    init=struct('type','original_constant_cold_target','imposed_physical_parameters_changed',false);
+    if strcmp(job.schema,'ecc_se_hhex_wave_cold_ambient_corrector_v1')
+        [tv,G,init]=corrected_trial(job,inventory,facts,t,T0);
+    end
     set_param(model,'SaveFinalState','off','SaveOperatingPoint','off');
     result=struct('topology_change',boundary,'single_external_storage_J_K',C,'cold_T0_K',T0, ...
+        'numerical_preconditioner_W_K',G,'waveform_initialization',init, ...
         'modified_public_target_count',1,'remaining_original_public_targets',numel(inventory.retained_public_targets), ...
         'provenance_fixture_sha256',job.fixture_execution_sha256,'last_trial_completed',false, ...
         'converged_and_retained',false,'used_native_periodic_or_cold_OP',false,'full_cycle_executed',false, ...
@@ -45,8 +50,7 @@ function result=Run_HeatDriveECC_SEHHEXColdWave(model,repo,job,folder,spec,inven
             v=facts.software_fidelity;
             r.energy_converged=r.max_two_side_power_residual_W<=1e-8 && r.max_temperature_application_error_K<=v.temperature_K && ...
                 abs(r.BE_closure_J)<=v.closure_J && r.BE_max_step_error_J<=v.closure_J;
-            next=tv;drive=G*tv-sum(Q,2);
-            for j=2:numel(next),next(j)=(C*next(j-1)+dt(j-1)*drive(j))/(C+dt(j-1)*G);end
+            next=correct_wave(tv,Q,C,G,dt);
             r.max_next_interface_correction_K=max(abs(next-tv));
             if r.energy_converged
                 [result.packets,result.original_source_boundary,result.capture_errors]= ...
@@ -64,7 +68,32 @@ function result=Run_HeatDriveECC_SEHHEXColdWave(model,repo,job,folder,spec,inven
         result.last_trial_completed=r.complete;
         if ~isempty(r.failure) || result.converged_and_retained,return;end
     end
-    result.failure='The registered three-trial native HHEX waveform limit was reached without the unchanged closure limits.';
+    result.failure='The registered native HHEX waveform limit was reached without the unchanged closure limits.';
+end
+
+function [wave,G,record]=corrected_trial(job,inventory,facts,t,T0)
+    prior=read_verified(job.prior_execution_path,job.prior_execution_sha256);
+    assert(strcmp(prior.schema,'ecc_se_hhex_wave_cold_execution_v1') && ...
+        strcmp(prior.registration_sha256,job.prior_registration_sha256) && strcmp(prior.model_sha256,inventory.model_sha256) && ...
+        isequal(prior.window_s(:).',[0 .2]) && ~prior.used_complete_operating_point && ~prior.collection_complete);
+    z=prior.hhex_wave;assert(z.last_trial_completed && ~z.converged_and_retained && z.cold_T0_K==T0 && ...
+        z.single_external_storage_J_K==facts.capacity_J_K && numel(z.trials)==3);
+    if iscell(z.trials),q=z.trials{end};else,q=z.trials(end);end
+    assert(q.trial==3 && q.complete && ~q.energy_converged && strcmp(file_hash(q.interface_trace.path),q.interface_trace.sha256));
+    x=load(q.interface_trace.path,'t','tv','Q');
+    assert(isequal(t,x.t) && x.tv(1)==T0 && isequal(size(x.Q),[numel(t) 3]));
+    G=facts.conductance_W_K(3);
+    wave=correct_wave(x.tv,x.Q,facts.capacity_J_K,G,diff(t));
+    record=struct('type','ambient_derivative_residual_correction_only','prior_observation',q.interface_trace, ...
+        'maximum_correction_K',max(abs(wave-x.tv)),'loaded_only_time_temperature_heat_columns',true, ...
+        'loaded_operating_point',false,'imposed_physical_parameters_changed',false);
+end
+
+function next=correct_wave(tv,Q,C,G,dt)
+    next=tv;q=sum(Q,2);
+    for j=2:numel(next)
+        next(j)=next(j-1)+dt(j-1)*(G*(tv(j)-next(j-1))-q(j))/(C+dt(j-1)*G);
+    end
 end
 
 function [parent,r]=split_hhex(model,proof,thermal,solver)

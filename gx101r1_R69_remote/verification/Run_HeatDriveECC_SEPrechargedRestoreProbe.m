@@ -22,8 +22,9 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
     end
     if hhex_wave
         wave=s;
-        assert(strcmp(wave.schema,'ecc_se_hhex_wave_cold_registration_v1') && ...
-            isequal(wave.cold_window_ticks(:).',[0 200]) && wave.step_s==.001 && wave.max_trials==3 && ...
+        ordinary=strcmp(wave.schema,'ecc_se_hhex_wave_cold_registration_v1') && wave.max_trials==3;
+        corrective=strcmp(wave.schema,'ecc_se_hhex_wave_cold_ambient_corrector_v1') && wave.max_trials==1;
+        assert((ordinary || corrective) && isequal(wave.cold_window_ticks(:).',[0 200]) && wave.step_s==.001 && ...
             ~wave.production_recovery_allowed && ~wave.checkpoint_allowed);
         s=read_verified(fullfile(repo,wave.cold_reference_relative_path),wave.cold_reference_sha256);
     end
