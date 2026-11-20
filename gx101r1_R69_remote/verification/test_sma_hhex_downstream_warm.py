@@ -28,11 +28,20 @@ class DownstreamWarmTests(unittest.TestCase):
             with (patch.object(m,'launch',return_value=dict(completed=True)) as runner,
                   patch.object(m,'review_entry',side_effect=ValueError('wrong actual entry')),
                   patch('builtins.print')):
-                self.assertEqual(m.schedule(a,r,s,reg,dict(protected={}),{}),2)
+                self.assertEqual(m.schedule(a,r,s,reg,dict(protected={}),{},{}),2)
             self.assertEqual(runner.call_count,1)
             self.assertFalse(Path(r['fresh_output_root']).exists())
             output=Path(s['fresh_output_root'])/'warm_C2_result.json'
             self.assertEqual(m.record(m.info(output))['entry_readback_error'],'ValueError: wrong actual entry')
+
+    def test_diagnostic_report_failure_cannot_change_terminal_admission(self):
+        decision=dict(C2_scope_pass=True,candidate_written=True)
+        with patch.object(m,'write_diagnostics',side_effect=KeyError('cycle_review')) as report:
+            m.attach_diagnostics(decision,Path('.'),dict(full_cycle_mechanism_evaluated=True),{},{},{})
+        report.assert_called_once()
+        self.assertTrue(decision['C2_scope_pass'])
+        self.assertTrue(decision['candidate_written'])
+        self.assertEqual(decision['cycle_diagnostics_error'],"KeyError: 'cycle_review'")
 
 
 if __name__=='__main__':

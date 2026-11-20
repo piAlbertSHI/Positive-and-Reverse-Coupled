@@ -11,7 +11,7 @@ from Review_HeatDriveECC_SECompliantCycle import check_producer
 from Review_HeatDriveECC_SEPrechargedRestoreProbe import MEMORY_WIDTHS, compare_packet
 from Review_HeatDriveECC_SMARoutedColdProbe import read_trace
 from Review_HeatDriveECC_SMARoutedCycle import check_cycle, routed_drift
-from Run_HeatDriveECC_MechanicalMatrix import write
+from Run_HeatDriveECC_MechanicalMatrix import commit, write
 from Run_HeatDriveECC_ReservoirBracket import verified
 from Run_HeatDriveECC_SMARoutedWarmC3 import compact_numbers, local_cycle, mechanism_context
 from Run_HeatDriveECC_SMARoutedWarmHandoff import (
@@ -143,56 +143,57 @@ def reference_entry(r,s,entry_reg,x,c1,ref):
     return e,full
 
 
-def audit(a,r,s,entry_reg,x,old,c1):
+def cycle_view(x,c1,template,e,path):
+    t,full,clock=arm_packets(e,path.parent,*CYCLE_TICKS,groups=GROUPS|{'workspace':37})
+    shifted=dict(template,tl=c1['tl'],thermal=c1['thermal'],boundary=record(c1['e']['boundary']))
+    now=local_cycle(x,common_rows(x,full),10000,10000,shifted)
+    return t,full,clock,shifted,now
+
+
+def audit(a,r,s,entry_reg,x,old,c1,source,output,*,prior_cycle=None):
     path=Path(r['fresh_output_root'])/CYCLE/'execution.json'
-    if a.execution.resolve()!=path.resolve():
+    if Path(source['path']).resolve()!=path.resolve():
         raise ValueError('Wrong immutable warm C2 execution')
-    e=verified(path,a.execution_sha256)
-    result=dict(schema='ecc_sma_hhex_downstream_warm_C2_readback_v1',source=info(path,a.execution_sha256),
+    e=record(source)
+    post_exit=prior_cycle is not None
+    result=dict(schema='ecc_sma_hhex_downstream_warm_C2_readback_v1',source=source,
                 registration=info(a.registration,a.registration_sha256),C2_scope_pass=False,
                 C2_original_and_routed_mechanism_pass=False,C2_capacity_pass=False,full_cycle_mechanism_evaluated=False,
                 candidate_may_be_quarantined_for_separate_next_seam_audit=False,restart_eligible=False,
                 native_periodic_steady_state_qualified=False,independent_steady_window_verified=False,
-                production_recovery_allowed=False,Table4_eligible=False)
+                post_exit_evidence_only=post_exit,production_recovery_allowed=False,Table4_eligible=False)
     if e['collection_complete']:
         e,digest=arm_output(path,CYCLE,CYCLE_TICKS,a.registration_sha256,s['source_operating_point'],c1)
-        if (digest!=a.execution_sha256 or not e['terminal_state_held_in_memory_until_review']
-                or sha256(Path(__file__))!=e['independent_readback_source_sha256']):
+        if (digest!=source['sha256'] or not e['terminal_state_held_in_memory_until_review'] or
+                (not post_exit and sha256(Path(__file__))!=e['independent_readback_source_sha256'])):
             raise ValueError('Changed warm-cycle observer or memory policy')
         check_producer(Path(__file__).name,e['execution_commit'],e['independent_readback_source_sha256'])
         h,witness=reference_entry(r,s,entry_reg,x,c1,e['entry_readback'])
         if h['process_pid']==e['process_pid']:
             raise ValueError('Warm C2 did not use a fresh process')
-        t,full,clock=arm_packets(e,path.parent,*CYCLE_TICKS,groups=GROUPS|{'workspace':37})
+        _,template,plan,init,design,expected,prior,_=mechanism_context(old,x)
+        t,full,clock,_,now=cycle_view(x,c1,template,e,path)
         newhead={k:dict(row,time_s=row['time_s'][:501],values=row['values'][:501]) for k,row in full.items()}
         prefix=compare_packet(witness,newhead,*ENTRY_TICKS,reference_origin=10000)
         first=compare_packet(c1['data'],first_sample(full),10000,10000)
-        former,template,plan,init,design,expected,prior,_=mechanism_context(old,x)
-        shifted=dict(template,tl=c1['tl'],thermal=c1['thermal'],boundary=record(c1['e']['boundary']))
-        old_cycle=local_cycle(x,common_rows(x,c1['data']),0,0,shifted)
-        now=local_cycle(x,common_rows(x,full),10000,10000,shifted)
         g,_=check_cycle(c1['e'],now,plan,init,design,x['design'],expected,cold_start=False,stock_faces=FACES)
         if len(g['checks'])!=15 or set(g['checks'])!=set(prior['checks']):
             raise ValueError('A registered original warm mechanism gate changed')
         m=bool(all(g['checks'].values()))
         cap=bool(g['original_diagnostic_capacity_conditions_met'])
         passed=bool(exact(prefix,COLS) and prefix['window_samples']==501 and exact(first,COLS) and m and cap)
-        n=next(z for z in x['design']['routes'] if z['tag']=='hhex_sma')
-        rv=lambda w:read_trace(w['workspace'],MODEL,'cv_hhex_sma_b_T_K','model-signal',w['time'])[:,0]
-        ck=lambda w,t,y,moved:cooling_observations(w,t,n,y,moved)
-        comp=dict(upstream_C2=ck(former,former['time'],rv(former),False),
-                  downstream_C1=ck(old_cycle,c1['t'],c1['data'][MODEL,RETURN]['values'][:,0],True),
-                  downstream_C2=ck(now,t,full[MODEL,RETURN]['values'][:,0],True))
         cycle=path.with_name('cycle_02_physics_review.json')
         g['absolute_window_s']=[10,20]
-        write(cycle,g)
+        if post_exit:
+            if Path(prior_cycle['path']).resolve()!=cycle.resolve() or record(prior_cycle)!=g:
+                raise ValueError('Post-exit readback differs from the original physical ledger')
+        else:
+            write(cycle,g)
         result.update(C2_scope_pass=passed,C2_original_and_routed_mechanism_pass=m,C2_capacity_pass=cap,
-            candidate_may_be_quarantined_for_separate_next_seam_audit=passed,rejected_diagnostic=not passed,
+            candidate_may_be_quarantined_for_separate_next_seam_audit=passed and not post_exit,rejected_diagnostic=not passed,
             full_cycle_mechanism_evaluated=True,C2_cycle_checks=g['checks'],C2_failed_cycle_checks=g['failed_mechanism_checks'],
             exact_C1_terminal_entry=first,exact_warm_prefix=prefix,cycle_review=info(cycle),
             max_native_clock_roundoff_from_storage_s=clock,sample_count=len(t),named_channels=len(full),
-            downstream_C1_to_C2_drift=routed_drift(old_cycle,now,x['design']),C2_cooling_comparisons=comp,
-            C1_transient=compact_numbers(c1['review']),upstream_C2_transient=compact_numbers(prior),C2_transient=compact_numbers(g),
             sim_wall_s=e['sim_wall_s'],vendor_wall_s=e['vendor_wall_s'])
     else:
         result.update(rejected_diagnostic=True,failure=e['failure'],simulation_calls=e['simulation_calls'],
@@ -200,13 +201,40 @@ def audit(a,r,s,entry_reg,x,old,c1):
                       sim_error=e.get('sim_error'),capture_issues=e.get('capture_issues'))
     verify_protected(x['protected'])
     result['protected_inputs_unchanged']=True
-    output=path.with_name(CYCLE_REVIEW)
     write(output,result)
-    print('C2_READBACK_JSON='+json.dumps(info(output)|{'C2_scope_pass':result['C2_scope_pass']}))
-    return 0 if result['C2_scope_pass'] else 2
+    return result
 
 
-def schedule(a,r,s,entry_reg,x,c1):
+def write_diagnostics(output,proof,x,old,c1):
+    source=proof['source']
+    e=record(source)
+    former,template,_,_,_,_,prior,_=mechanism_context(old,x)
+    t,full,_,shifted,now=cycle_view(x,c1,template,e,Path(source['path']))
+    before=local_cycle(x,common_rows(x,c1['data']),0,0,shifted)
+    route=next(z for z in x['design']['routes'] if z['tag']=='hhex_sma')
+    old_return=read_trace(former['workspace'],MODEL,'cv_hhex_sma_b_T_K','model-signal',former['time'])[:,0]
+    comp=dict(upstream_C2=cooling_observations(former,former['time'],route,old_return,False),
+              downstream_C1=cooling_observations(before,c1['t'],route,c1['data'][MODEL,RETURN]['values'][:,0],True),
+              downstream_C2=cooling_observations(now,t,route,full[MODEL,RETURN]['values'][:,0],True))
+    write(output,dict(schema='ecc_sma_hhex_downstream_warm_C2_diagnostics_v1',source=source,
+        cycle_review=proof['cycle_review'],downstream_C1_to_C2_drift=routed_drift(before,now,x['design']),
+        C2_cooling_comparisons=comp,C1_transient=c1['review']['downstream_transient'],
+        upstream_C2_transient=compact_numbers(prior),C2_transient=compact_numbers(record(proof['cycle_review'])),
+        periodic_gate_evaluated=False,production_recovery_allowed=False,Table4_eligible=False))
+
+
+def attach_diagnostics(result,root,proof,x,old,c1):
+    if not proof['full_cycle_mechanism_evaluated']:
+        return
+    path=root/'C2_diagnostics.json'
+    try:
+        write_diagnostics(path,proof,x,old,c1)
+        result['cycle_diagnostics']=info(path)
+    except Exception as error:
+        result['cycle_diagnostics_error']=f'{type(error).__name__}: {error}'
+
+
+def schedule(a,r,s,entry_reg,x,old,c1):
     entry_root=Path(s['fresh_output_root'])
     cycle_root=Path(r['fresh_output_root'])
     if entry_root.exists() or cycle_root.exists():
@@ -234,7 +262,8 @@ def schedule(a,r,s,entry_reg,x,c1):
         read,decision=scope/CYCLE_REVIEW,scope/'terminal_state_decision.json'
         if read.is_file():
             result['cycle_readback']=info(read)
-            result['C2_scope_pass']=record(result['cycle_readback'])['C2_scope_pass']
+            proof=record(result['cycle_readback'])
+            result['C2_scope_pass']=proof['C2_scope_pass']
         if decision.is_file():
             result['terminal_decision']=info(decision)
             q=record(result['terminal_decision'])
@@ -246,6 +275,8 @@ def schedule(a,r,s,entry_reg,x,c1):
                     and same_record(result['cycle_readback'],{'path':q['readback_path'],'sha256':q['readback_sha256']})
                     and q['snapshot_s']==20 and Path(q['path']).resolve()==(scope/TERMINAL).resolve()
                     and sha256(Path(q['path']))==q['sha256'] and not q['restart_eligible'] and not q['production_recovery_allowed'])
+        if read.is_file():
+            attach_diagnostics(result,scope,proof,x,old,c1)
     verify_protected(x['protected'])
     out=(cycle_root if cycle_root.exists() else entry_root)/'warm_C2_result.json'
     write(out,result)
@@ -253,14 +284,64 @@ def schedule(a,r,s,entry_reg,x,c1):
     return 0 if result['candidate_written'] else 2
 
 
+def recover(a,r,s,entry_reg,x,old,c1):
+    h=verified(a.recover_post_exit,a.recovery_sha256)
+    producer,readback_source=commit(),sha256(Path(__file__))
+    check_producer(Path(__file__).name,producer,readback_source)
+    run_root=Path(r['fresh_output_root'])
+    scope=run_root/CYCLE
+    lineage,terminal=h['original_run_result'],h['terminal_decision']
+    run,decision=record(lineage),record(terminal)
+    source=run['cycle_matlab']['execution']
+    if (h['schema']!='ecc_sma_hhex_warm_C2_post_exit_recovery_v1' or h['launch_allowed']
+            or not same_record(run['registration'],info(a.registration,a.registration_sha256))
+            or not run['entry_pass'] or run['C2_scope_pass'] or run['candidate_written']
+            or run['cycle_matlab']['process_exit']!=1 or run['cycle_matlab']['completed']
+            or Path(lineage['path']).resolve()!=(run_root/'warm_C2_result.json').resolve()
+            or not same_record(terminal,run['terminal_decision'])
+            or Path(terminal['path']).resolve()!=(scope/'terminal_state_decision.json').resolve()
+            or decision['written'] or decision['restart_eligible'] or decision['scope_pass']
+            or decision['execution_sha256']!=source['sha256'] or decision['readback_exit']!=1
+            or not decision['readback_message'].strip().endswith("KeyError: 'cycle_review'")
+            or (scope/CYCLE_REVIEW).exists() or any(scope.glob('QUARANTINE_*.mat'))):
+        raise ValueError('Not the completed warm C2 with a report error and no exported state')
+    original=record(source)
+    if (not original['collection_complete'] or not original['physics_completed']
+            or not same_record(original['entry_readback'],run['entry_readback'])):
+        raise ValueError('Recovery cannot qualify an incomplete physical integration')
+    keep={k['path']:k['sha256'] for k in (lineage,terminal,h['prior_cycle_review'],run['cycle_matlab']['logfile'])}
+    verify_protected(keep)
+    x['protected'].update(keep)
+    root=Path(h['fresh_output_root'])
+    root.mkdir()
+    output=root/CYCLE_REVIEW
+    proof=audit(a,r,s,entry_reg,x,old,c1,source,output,prior_cycle=h['prior_cycle_review'])
+    manifest=dict(schema='ecc_sma_hhex_warm_C2_post_exit_result_v1', C2_scope_pass=proof['C2_scope_pass'],
+        original_run_result=lineage,terminal_decision=terminal,recovery_registration=info(a.recover_post_exit,a.recovery_sha256),
+        readback_commit=producer,readback_source_sha256=readback_source,
+        cycle_readback=info(output),new_simulation_calls=0,candidate_written=False,
+        restart_eligible=False,periodic_gate_evaluated=False,production_recovery_allowed=False,Table4_eligible=False)
+    attach_diagnostics(manifest,root,proof,x,old,c1)
+    verify_protected(x['protected'])
+    out=root/'post_exit_result.json'
+    write(out,manifest)
+    print('FINAL_JSON='+json.dumps(info(out)|{k:manifest[k] for k in ('C2_scope_pass','new_simulation_calls','candidate_written')}))
+    return 0 if proof['C2_scope_pass'] else 2
+
+
 def main(a):
     r,s,e,x,old,c1=verified_sources(a)
     if a.execution:
-        return audit(a,r,s,e,x,old,c1)
+        output=a.execution.with_name(CYCLE_REVIEW)
+        proof=audit(a,r,s,e,x,old,c1,info(a.execution,a.execution_sha256),output)
+        print('C2_READBACK_JSON='+json.dumps(info(output)|{'C2_scope_pass':proof['C2_scope_pass']}))
+        return 0 if proof['C2_scope_pass'] else 2
+    if a.recover_post_exit:
+        return recover(a,r,s,e,x,old,c1)
     if a.preflight:
         print(f'PREFLIGHT_DOWNSTREAM_C2_VERIFIED: {len(c1["data"])} C1 traces, one complete 10 s point, immutable model and commands.')
         return 0
-    return schedule(a,r,s,e,x,c1)
+    return schedule(a,r,s,e,x,old,c1)
 
 
 if __name__=='__main__':
@@ -271,9 +352,13 @@ if __name__=='__main__':
     mode.add_argument('--execution',type=Path)
     mode.add_argument('--matlab',type=Path)
     mode.add_argument('--preflight',action='store_true')
+    mode.add_argument('--recover-post-exit',type=Path)
     cli.add_argument('--execution-sha256')
+    cli.add_argument('--recovery-sha256')
     a=cli.parse_args()
     if bool(a.execution)!=bool(a.execution_sha256):
         cli.error('An independent readback needs the exact execution digest')
+    if bool(a.recover_post_exit)!=bool(a.recovery_sha256):
+        cli.error('Post-exit recovery needs the exact recovery registration digest')
     a.registration=a.registration.resolve(strict=True)
     raise SystemExit(main(a))
