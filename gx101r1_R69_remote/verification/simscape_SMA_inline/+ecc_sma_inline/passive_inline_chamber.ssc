@@ -36,6 +36,10 @@ variables (Access = protected)
     Q_H = {0, 'W'};
 end
 
+annotations
+    [p_I,T_I] : ExternalAccess = observe;
+end
+
 branches
     mdot_A : A.mdot -> *;
     mdot_B : B.mdot -> *;

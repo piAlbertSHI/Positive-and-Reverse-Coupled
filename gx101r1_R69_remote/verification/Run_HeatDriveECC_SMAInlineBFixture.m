@@ -32,8 +32,8 @@ function record=Run_HeatDriveECC_SMAInlineBFixture(repo,registration,digest,fold
         cleanup_original=onCleanup(@() close_system(original,0));
         settings=[original '/SMA_ThermalLiquidSettings'];
         assert(strcmp(get_param(settings,'SourceFile'),'foundation.thermal_liquid.utilities.thermal_liquid_settings'));
-        source_solver=find_system(original,'LookUnderMasks','all','FollowLinks','on','MaskType','Solver Configuration');
-        assert(isscalar(source_solver));
+        source_solver=sprintf('%s/Solver\nConfiguration',original);
+        assert(strcmp(get_param(source_solver,'MaskType'),'Solver Configuration'));
         record.fluid_settings=actual_settings(settings,ref);
         build=fullfile(folder,'component_build');pkg=fullfile(build,'+ecc_sma_inline');mkdir(pkg);
         component=fullfile(repo,'verification','simscape_SMA_inline','+ecc_sma_inline','passive_inline_chamber.ssc');
@@ -51,7 +51,7 @@ function record=Run_HeatDriveECC_SMAInlineBFixture(repo,registration,digest,fold
         assert(~bdIsLoaded(model) && ~bdIsLoaded(scratch));new_system(model);new_system(scratch);
         cleanup_model=onCleanup(@() close_system(model,0));cleanup_scratch=onCleanup(@() close_system(scratch,0));
         load_system('fl_lib');load_system('nesl_utility');
-        assemble(model,scratch,component{1},settings,source_solver{1},geometry,ref.execution_numerics,plan.duration_s);
+        assemble(model,scratch,component{1},settings,source_solver,geometry,ref.execution_numerics,plan.duration_s);
         assert(isequaln(actual_settings([model '/Settings'],ref),record.fluid_settings));
         record.fixture_template_path=fullfile(folder,[model '.slx']);save_system(model,record.fixture_template_path);
         record.fixture_template_sha256=file_hash(record.fixture_template_path);
@@ -160,9 +160,7 @@ end
 function assemble(model,scratch,source,liquid,solver,g,n,stop)
     c=[model '/Chamber'];add_block(source,c,'nominal_volume',num(g.nominal_volume_m3),'nominal_volume_unit','m^3', ...
         'port_area',num(g.area_m2),'port_area_unit','m^2','compliance',num(g.compliance_m3_Pa),'compliance_unit','m^3/Pa', ...
-        'p_reference',num(g.p_reference_Pa),'p_reference_unit','Pa','T_reference',num(g.T_reference_K),'T_reference_unit','K', ...
-        'p_I_specify','on','p_I_priority','High','p_I',num(g.p_reference_Pa),'p_I_unit','Pa', ...
-        'T_I_specify','on','T_I_priority','High','T_I',num(g.T_reference_K),'T_I_unit','K');
+        'p_reference',num(g.p_reference_Pa),'p_reference_unit','Pa','T_reference',num(g.T_reference_K),'T_reference_unit','K');
     add_block(liquid,[model '/Settings']);add_block(solver,[model '/Solver']);
     simscape.addConnection(c,'A',[model '/Settings'],only_port([model '/Settings']));
     simscape.addConnection(c,'A',[model '/Solver'],only_port([model '/Solver']));
