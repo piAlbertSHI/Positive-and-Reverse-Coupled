@@ -134,7 +134,7 @@ function temp_port=assemble(model,arm,g,src)
     simscape.addConnection(bath,'B',h,'A');simscape.addConnection(h,'B',hx,'H');
     command(model,[arm.name '_InputFlow'],'fixture_flow','kg/s',drive,'M');
     ports=simscape.connectionPortProperties(inlet);
-    control=ports(~strcmp({ports.Name},'A'));
+    control=ports(arrayfun(@(q) string(q.Type.InterfaceType)=="Input",ports));
     assert(numel(ports)==2 && isscalar(control),'Expected a single controlled reservoir signal input.');
     temp_port=char(control.Name);
     command(model,[arm.name '_InputTemp'],'fixture_inlet_T','K',inlet,temp_port);
