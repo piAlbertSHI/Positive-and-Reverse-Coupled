@@ -4,6 +4,7 @@ import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
 from Prepare_HeatDriveECC_SMARoutedInventory import pressure_design, stock_restart_free_recipe
+from Review_HeatDriveECC_SMARoutedColdProbe import merged_route_heat
 
 
 def water():
@@ -46,3 +47,13 @@ class SMARoutedInventoryTests(unittest.TestCase):
             self.assertGreater(row['frozen_preload_datum_J'],0)
             self.assertAlmostEqual(row['liquid_U0_J']+row['auxiliary_U0_J']+row['frozen_preload_datum_J'],
                                    row['E0_J'],places=11)
+
+    def test_joined_route_energy_counts_shared_enthalpy_once(self):
+        stock={'Phi_A':np.array([0.,-5.,-8.]),'Phi_B':np.array([0.,3.,4.]),'Q_H':np.zeros(3)}
+        tube={'Phi_A':-stock['Phi_A'],'Phi_B':np.array([0.,-9.,-10.]),'Q_H':np.array([0.,2.,7.])}
+        r=merged_route_heat(np.array([0.,.5,1.5]),'shex',tube,stock)
+        self.assertEqual(r['common_face_energy_rate_max_W'],0.)
+        self.assertEqual(r['merged_external_enthalpy_J'],-9.)
+        self.assertEqual(r['HEX_wall_to_liquid_J'],8.)
+        self.assertEqual(r['merged_total_port_input_J'],-1.)
+        self.assertEqual(r['HX_advective_plus_wall_J']+r['stock_advective_plus_wall_J'],-1.)

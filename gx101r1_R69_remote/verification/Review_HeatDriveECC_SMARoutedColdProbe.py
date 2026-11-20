@@ -66,6 +66,22 @@ def peak(values):
     return float(np.max(abs(values)))
 
 
+def merged_route_heat(t, route, tube, stock):
+    """Join the two measured CVs, cancelling their actual common liquid face."""
+    assert len(t)>1
+    integrate=lambda q: float(np.diff(t)@q[1:])
+    common=tube['Phi_A']+stock['Phi_A']
+    cut=stock['Phi_B']+tube['Phi_B']
+    routed=tube['Phi_A']+tube['Phi_B']+tube['Q_H']
+    return dict(tag=route, merged_external_enthalpy_J=integrate(cut),
+                HEX_wall_to_liquid_J=integrate(tube['Q_H']),
+                HX_advective_plus_wall_J=integrate(routed),
+                stock_advective_plus_wall_J=integrate(stock['Phi_A']+stock['Phi_B']+stock['Q_H']),
+                merged_total_port_input_J=integrate(cut+tube['Q_H']+stock['Q_H']),
+                common_face_energy_rate_max_W=peak(common),
+                not_independent_full_plant_first_law=True)
+
+
 def main(a):
     design=verified(a.design,a.design_sha256)
     e=verified(a.execution,a.execution_sha256)
@@ -105,7 +121,7 @@ def main(a):
     obs=lambda pack,p,k,u: read_trace(pack,p,k,u,t)
     left,right=design['pressure_design']['original_pressure_box_Pa']
     ranges=lambda x:[float(np.min(x)),float(np.max(x))]
-    all_M=[];all_P=[];all_E=[];reports=[]
+    all_M=[];all_P=[];all_E=[];reports=[];linked=[]
     for r in design['routes']:
         p=r['block_path']
         P,T,V,dV,M,E,U,W,A=(get(p,k,u) for k,u in (('p_I','Pa'),('T_I','K'),('volume','m^3'),
@@ -136,6 +152,14 @@ def main(a):
             mass0=compare_initial(m,r['mass0_kg']),expanded_E0=compare_initial(e0,r['E0_J']),
             signed_A_volume_mass_integral_kg=float(DT*mdA[1:].sum()),mdot_A_range_kg_s=ranges(mdA),
             signed_A_enthalpy_J=float(DT*phiA[1:].sum()),expanded_E_change_J=float(E[-1]-E[0])))
+        keys=('Phi_A','Phi_B','Q_H')
+        new_hx={k:get(hx,k,'W') for k in keys}
+        old_hx={k:obs(original_storage,hx,k,'W') for k in keys}
+        combo=merged_route_heat(t,r['tag'],new_hx,dict(zip(keys,(phiA,phiB,Q))))
+        linked.append(dict(combined_route_CV=combo,
+            former_HX_wall_to_fluid_J=float(np.diff(t)@old_hx['Q_H'][1:]),
+            former_HX_advective_plus_wall_J=float(np.diff(t)@sum(old_hx.values())[1:]),
+            route_stock_measured_change_J=float(E[-1]-E[0])))
         all_M.append(M);all_P.append(P);all_E.append(E)
     wanted=old['initialization_admission']
     new_M=float(sum(x[0] for x in all_M))
@@ -185,14 +209,19 @@ def main(a):
                                  signed_reference_integral=float(DT*before[1:].sum()),signed_current_integral=float(DT*after[1:].sum()))
     verify_protected(protected_inputs(ref))
     admitted=all(checks.values())
+    b_low=int(np.argmin(pb))
+    common=obs(original_storage,design['retired'],'stored_energy','J')
     result=dict(schema='ecc_sma_routed_inventory_cold_prefix_readback_v1',design=info(a.design,a.design_sha256),
-                source=info(a.execution,a.execution_sha256),checks=checks,scope_pass=admitted,
+                source=info(a.execution,a.execution_sha256),reviewer=info(Path(__file__)),checks=checks,scope_pass=admitted,
                 cases=reports,cold_match=dict(mass_error_kg=cold_mass_error,expanded_energy_error_J=cold_E_error,
                     new_mass_kg=new_M,new_expanded_energy_J=new_E,basis=wanted,other_chambers=retained_chambers),
                 closed_sma_mass_span_kg=mass_span,phase_range=ranges(phases),sma_pump_range_Pa=[ranges(pa),ranges(pb)],
                 se_piston_pressure_Pa=[ranges(x) for x in se_pressure],signed_prefix_signals=driving_signals,
                 nominal_sma_hydraulic_work_J=dict(original=float(DT*old_hydro[1:].sum()),current=float(DT*hydro[1:].sum())),
                 pump_modeled_energy_injected_J=float(DT*pmodel[1:].sum()),pump_volume_work_is_not_electrical_or_full_first_law=True,
+                supplementary_port_resolved_HEX_heat=linked,baseline_common_stock_change_J=float(common[-1]-common[0]),
+                minimum_suction_witness=dict(time_s=float(t[b_low]),p_B_Pa=float(pb[b_low]),
+                    p_A_Pa=float(pa[b_low]),reference_p_B_Pa=float(fb[b_low])),
                 second_active_SMA_leg_not_reached=True,full_cycle_eligible=False,
                 rejected_diagnostic=not admitted,production_recovery_allowed=False,table4_eligible=False)
     write(a.output,result)
