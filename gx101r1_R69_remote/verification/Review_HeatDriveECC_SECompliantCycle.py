@@ -286,7 +286,7 @@ def wall_balance(t,p,spring,wall,rate,damping,C,tau,p0,*,cold_start=True):
     return row
 
 
-def compliant_terms(data,plan,init,*,cold_start=True):
+def compliant_terms(data,plan,init,*,cold_start=True,whole_cycle=True):
     t=data['time'];get=lambda n,u:scalar(data,PISTON,n,u)
     shaft=lambda n,u:scalar(data,DRIVE,n,u)
     x,v=get('x','m'),get('v','m/s')
@@ -329,21 +329,22 @@ def compliant_terms(data,plan,init,*,cold_start=True):
             initial.append(dict(unit='K',path=name,**compare_initial(T[0],t0)))
         volumes.append(q/g('face_rho','kg/m^3'));drives.append(w)
     pos_error=float(abs(x-x[0]-np.r_[0.,np.cumsum(np.diff(t)*v[1:])]).max())
-    pos_out=float(abs(x[5000]-x[3500]-plan['request_travel_m']))
-    pos_back=float(abs(x[10000]-x[8500]+plan['request_travel_m']))
     motion=dict(x_end_m=float(x[-1]),max_travel_m=float(x.max()-x.min()),
-        stage2_sweep_mL=float(1e6*(x[5000]-x[3500])*plan['piston_area_m2']),
-        stage4_sweep_mL=float(1e6*(x[8500]-x[10000])*plan['piston_area_m2']),
-        native_x_error_m=pos_error,forward_travel_error_m=pos_out,reverse_travel_error_m=pos_back,
+        native_x_error_m=pos_error,
         max_physical_interlock_error_m_s=max(float(abs(expected-v).max()),float(abs(drive_v-v).max())),
         force_balance_max_N=float(abs(get('effort','N')+drive_f).max()),
         shaft_vs_chambers_max_W=float(abs(power-drives[0]-drives[1]).max()),
         drive_energy_signed_J=right_integral(t,power),drive_energy_positive_J=right_integral(t,np.maximum(power,0.)),
         phase_transition_interlock_verified_on_requested_actual_clocks=True)
+    if whole_cycle:
+        motion.update(stage2_sweep_mL=float(1e6*(x[5000]-x[3500])*plan['piston_area_m2']),
+            stage4_sweep_mL=float(1e6*(x[8500]-x[10000])*plan['piston_area_m2']),
+            forward_travel_error_m=float(abs(x[5000]-x[3500]-plan['request_travel_m'])),
+            reverse_travel_error_m=float(abs(x[10000]-x[8500]+plan['request_travel_m'])))
     return stocks,locals_,initial,motion,power,openings,volumes
 
 
-def stage_flow(data, core, stage_id, elapsed):
+def stage_flow(data, core, stage_id, elapsed, *, completed=(1,2,3,4)):
     o=data['options'];v=o['validation'];b=o['branch'];t=data['time']
     sma=.5*(b['m_dot_sma_shex_kg_per_s']+b['m_dot_sma_the_kg_per_s'])
     se=.5*(b['m_dot_se_the_kg_per_s']+b['m_dot_se_chex_kg_per_s'])
@@ -351,6 +352,8 @@ def stage_flow(data, core, stage_id, elapsed):
     q_sma=signal(data,'mass_flow_sma_stage13_kgps')[:,0]
     cols=[];checks=[]
     for k,(a,z) in enumerate(WINDOWS,1):
+        if k not in completed:
+            continue
         is_sma=k in (1,3);target=sma if is_sma else se
         limit=1. if is_sma else v['se_settled_guard_s']+.001
         sig=q_sma if is_sma else values[0 if k==2 else 1]

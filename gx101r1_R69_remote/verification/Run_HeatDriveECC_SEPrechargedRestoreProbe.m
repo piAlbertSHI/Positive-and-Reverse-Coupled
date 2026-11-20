@@ -2,7 +2,8 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
 % Bounded same-model disk handoffs and one registered native successor cycle.
     successor=strcmp(arm,'cycle4');
     replay=strcmp(arm,'chain_replay');
-    chain=replay || ismember(arm,{'chain_seam','chain_cycle'});chain_cycle=strcmp(arm,'chain_cycle');
+    advance_disk=strcmp(arm,'chain_advance_disk');
+    chain=replay || advance_disk || ismember(arm,{'chain_seam','chain_cycle'});chain_cycle=strcmp(arm,'chain_cycle');
     partition_probe=ismember(arm,{'partition_reference','partition_robust'});
     hhex_full=strcmp(arm,'hhex_wave_c1');
     hhex_wave=hhex_full || strcmp(arm,'hhex_wave_cold');
@@ -23,6 +24,13 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         assert(numel(split)==4 && all(split==round(split)) && all(diff(split)>=2500 & diff(split)<=4000) && ...
             isscalar(stage) && ismember(stage,1:3));
         s=read_verified(replay_plan.source_job_path,replay_plan.source_job_sha256);
+    elseif advance_disk
+        piece=s;
+        assert(strcmp(piece.schema,'ecc_se_native_disk_advance_piece_v1') && ~piece.production_recovery_allowed);
+        advance_plan=read_verified(piece.advance_registration_path,piece.advance_registration_sha256);
+        s=read_disk_advance_plan(repo,advance_plan);
+        split=advance_plan.segment_ticks(:).';stage=piece.segment_index;
+        assert(isscalar(stage) && ismember(stage,0:3));
     end
     if partition_probe
         assert(strcmp(s.schema,'ecc_se_native_partition_registration_v2') && ...
@@ -56,7 +64,7 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
         n=job.target_cycle;first=(n-1)*chain_plan.period_ticks;
         assert(n==round(n) && n>chain_plan.bootstrap_cycle && ...
             isequal(job.cycle_ticks(:).',[first first+10000]) && isequal(job.entry_ticks(:).',[first first+200]));
-        if replay,assert(isequal(split([1 end]),job.cycle_ticks(:).'));end
+        if replay || advance_disk,assert(isequal(split([1 end]),job.cycle_ticks(:).'));end
         if n>chain_plan.max_registered_cycle,check_chain_extension(job,chain_plan);end
         s=read_verified(fullfile(repo,chain_plan.endpoint_registration_relative_path),chain_plan.endpoint_registration_sha256);
     end
@@ -118,6 +126,14 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
                         if replay
                             ticks=split(stage:stage+1);schema='ecc_se_native_disk_replay_execution_v1';
                             capture_file='QUARANTINE_native_replay_operating_point.mat';
+                        elseif advance_disk
+                            schema='ecc_se_native_disk_advance_execution_v1';
+                            if stage==0
+                                ticks=job.entry_ticks(:).';
+                            else
+                                ticks=split(stage:stage+1);
+                                capture_file='QUARANTINE_native_disk_advance_operating_point.mat';
+                            end
                         elseif chain_cycle
                             ticks=job.cycle_ticks(:).';capture_file='QUARANTINE_native_chain_operating_point.mat';
                         else
@@ -209,6 +225,26 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
                         run.replay_registration_sha256=piece.replay_registration_sha256;
                         run.replay_piece_index=stage;
                         run.replay_reference_execution_sha256=replay_plan.reference_execution_sha256;
+                    elseif advance_disk
+                        parent_review=piece.parent_review_path;parent_sha=piece.parent_review_sha256;
+                        if stage<=1
+                            assert(strcmpi(canonical_file(parent_review),canonical_file(job.parent_review_path)) && ...
+                                strcmp(parent_sha,job.parent_review_sha256));
+                            [parent,prior,parent_file,candidate_name]=checked_chain_parent(repo,job,chain_plan,run,ticks(1));
+                            assert(strcmp(parent.candidate.sha256,advance_plan.source_operating_point_sha256));
+                        else
+                            [parent,prior,parent_file,candidate_name]=checked_advance_handoff(piece,run,split);
+                        end
+                        if stage==0
+                            prior_command=read_command_witness(parent);
+                        else
+                            [entry,run.advance_entry_proof]=checked_advance_entry(piece,advance_plan,job,run);
+                            prior_command=read_command_witness(entry);
+                            reuse_command=entry.command_extension;
+                        end
+                        last_tick=split(end);
+                        run.advance_registration_sha256=piece.advance_registration_sha256;
+                        run.advance_piece_index=stage;
                     else
                         [parent,prior,parent_file,candidate_name]=checked_chain_parent(repo,job,chain_plan,run,ticks(1));
                     end
@@ -224,7 +260,7 @@ function run=Run_HeatDriveECC_SEPrechargedRestoreProbe(repo,registration,digest,
                     [parent,prior,parent_file]=checked_c3_source(repo,test,c3,run);
                     if successor,run.entry_proof=checked_successor_entry(repo,advance,test,prior,parent);end
                 end
-                if ~replay
+                if ~replay && ~advance_disk
                     prior_command=read_command_witness(parent);
                     last_tick=ticks(2);
                 end
@@ -444,6 +480,68 @@ function p=read_command_witness(parent)
     c=parent.command_extension;
     verify(c.path,c.sha256);
     p=load(c.path,'names','extended_time_s','extended_values');
+end
+
+function p=canonical_file(path)
+    p=char(java.io.File(path).getCanonicalPath());
+end
+
+function job=read_disk_advance_plan(repo,plan)
+    assert(strcmp(plan.schema,'ecc_se_native_disk_advance_registration_v1') && ...
+        ~plan.production_recovery_allowed && ~plan.physical_change_allowed);
+    job=plan.native_job;
+    job.chain_registration_path=fullfile(repo,job.chain_registration_relative_path);
+    job.extension.path=fullfile(repo,job.extension.relative_path);
+    split=plan.segment_ticks(:).';
+    assert(job.target_cycle==28 && isequal(split,[270000 273560 276800 280000]));
+    ready=read_verified(fullfile(repo,plan.source_steady_review_relative_path),plan.source_steady_review_sha256);
+    proof=read_verified(fullfile(repo,plan.replay_readback_relative_path),plan.replay_readback_sha256);
+    assert(strcmp(ready.schema,'ecc_se_native_steady_admission_v1') && ready.public_thermal_pass && ...
+        ready.native_mechanism_scope_pass && ~ready.complete_native_internal_periodicity_verified && ...
+        ~ready.qualified_fixed_Tc_outer && ~ready.production_recovery_allowed && ...
+        strcmp(ready.current_bounded_candidate.sha256,plan.source_operating_point_sha256));
+    assert(strcmp(proof.schema,'ecc_se_native_disk_replay_closeout_v1') && strcmp(proof.status,'fidelity_confirmed') && ...
+        proof.target_cycle==27 && ~proof.replay_advanced_physical_cycle && proof.demonstrated_lower_total_wall && ...
+        ~proof.production_recovery_allowed && strcmp(proof.original_cycle.sha256,plan.source_execution_sha256));
+end
+
+function [e,link]=checked_advance_entry(piece,plan,job,run)
+    r=read_verified(piece.entry_review_path,piece.entry_review_sha256);
+    assert(strcmp(r.schema,'ecc_se_native_disk_advance_entry_readback_v1') && r.bounded_segments_may_start && ...
+        ~r.production_recovery_allowed && strcmp(r.advance_registration_sha256,piece.advance_registration_sha256) && ...
+        strcmp(r.parent_review_sha256,job.parent_review_sha256) && ...
+        strcmp(r.source_operating_point_sha256,plan.source_operating_point_sha256) && ...
+        isequal(r.absolute_ticks(:).',job.entry_ticks(:).'));
+    e=read_verified(r.execution_path,r.execution_sha256);
+    assert(strcmp(e.schema,'ecc_se_native_disk_advance_execution_v1') && strcmp(e.arm,'chain_advance_disk') && ...
+        e.advance_piece_index==0 && strcmp(e.advance_registration_sha256,piece.advance_registration_sha256) && ...
+        strcmp(e.registration_sha256,r.registration_sha256) && strcmp(e.model_sha256,run.model_sha256) && ...
+        strcmp(e.source.operating_point_sha256,plan.source_operating_point_sha256) && ...
+        isequal(e.window_s(:).',job.entry_ticks(:).'* .001) && e.process_pid~=run.process_pid && ...
+        e.collection_complete && e.physical_simulation_completed && ~e.source_state_modified && ...
+        e.used_complete_operating_point && ~isfield(e,'candidate') && ~e.production_recovery_allowed);
+    link=struct('review_sha256',piece.entry_review_sha256,'execution_sha256',r.execution_sha256, ...
+        'source_operating_point_sha256',r.source_operating_point_sha256);
+end
+
+function [e,r,file,name]=checked_advance_handoff(piece,run,split)
+    k=piece.segment_index;
+    r=read_verified(piece.parent_review_path,piece.parent_review_sha256);
+    g=struct2cell(r.prefix_checks);
+    assert(strcmp(r.schema,'ecc_se_native_disk_advance_piece_readback_v1') && ...
+        strcmp(r.advance_registration_sha256,piece.advance_registration_sha256) && r.segment_index==k-1 && ...
+        isequal(r.absolute_ticks(:).',split(k-1:k)) && r.admitted_inside_this_cycle && ...
+        strcmp(r.entry_review_sha256,piece.entry_review_sha256) && ~r.production_recovery_allowed && ...
+        ~isempty(g) && all(cellfun(@(x)islogical(x) && isscalar(x) && x,g)));
+    file=r.execution_path;e=read_verified(file,r.execution_sha256);
+    assert(strcmp(e.arm,'chain_advance_disk') && strcmp(e.schema,'ecc_se_native_disk_advance_execution_v1') && ...
+        strcmp(e.registration_sha256,r.registration_sha256) && ...
+        strcmp(e.advance_registration_sha256,piece.advance_registration_sha256) && e.advance_piece_index==k-1 && ...
+        e.process_pid~=run.process_pid && strcmp(e.model_sha256,run.model_sha256) && ...
+        isequal(e.window_s(:).',split(k-1:k)*.001) && e.collection_complete && e.physical_simulation_completed && ...
+        strcmp(e.stop_event,'ReachedStopTime') && e.used_complete_operating_point && ...
+        ~e.source_state_modified && ~e.production_recovery_allowed);
+    name='QUARANTINE_native_disk_advance_operating_point.mat';
 end
 
 function e=checked_replay_reference(plan,job,run)
