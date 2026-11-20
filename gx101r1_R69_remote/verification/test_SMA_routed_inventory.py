@@ -86,3 +86,14 @@ class SMARoutedInventoryTests(unittest.TestCase):
         self.assertFalse(r['bitwise_entire_prefix'])
         self.assertEqual((r['exact_before_terminal'],r['exact_at_terminal']),(1,0))
         self.assertEqual(r['differences'][0]['max_abs_at_terminal'],.5)
+
+    def test_full_prefix_requires_bitwise_equality_including_zero_sign(self):
+        k=('phase','x')
+        first=dict(unit='1',time_s=np.array([0.,.001,.002]),values=np.array([[0.],[.1],[.5]]))
+        full=dict(unit='1',time_s=np.array([0.,.001,.002,.003,.004]),
+                  values=np.array([[-0.],[.1],[.5],[.3],[.1]]))
+        r=prefix_parity({k:first},{k:full},ticks=2)
+        self.assertEqual(r['samples'],3)
+        self.assertFalse(r['bitwise_entire_prefix'])
+        self.assertEqual(r['exact_at_terminal'],1)
+        self.assertEqual(r['differences'][0]['max_abs_before_terminal'],0.)

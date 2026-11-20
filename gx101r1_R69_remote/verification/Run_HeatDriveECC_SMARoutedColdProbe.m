@@ -1,7 +1,7 @@
-function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,cycle_file,cycle_digest)
-% Cold prefix, or one complete cycle through the sealed prefix model.
+function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,cycle_file,cycle_digest,python)
+% Fresh cold solve; C2 keeps its terminal state in memory until the readback.
     assert(~isfolder(folder),'Require a new isolated output root.');
-    assert(nargin==4 || nargin==6);
+    assert(any(nargin==[4 6 7]));
     d=read_verified(design_file,digest);
     assert(strcmp(d.schema,'ecc_sma_routed_inventory_cold_prefix_v1') && ...
         isequal([d.start_s d.stop_s d.step_s],[0 .5 .001]) && ...
@@ -26,12 +26,20 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
         'window_s',[0 d.stop_s],'reference_execution_sha256',d.reference.sha256, ...
         'full_state_imported_or_saved',false,'collection_complete',false,'physics_completed',false, ...
         'restart_eligible',false,'Table4_eligible',false,'simulation_calls',0,'failure','');
-    whole=nargin==6;stop=d.stop_s;result_name='routed_prefix_execution.json';
+    whole=nargin>=6;two=nargin==7;stop=d.stop_s;result_name='routed_prefix_execution.json';out=[];
     if whole
         stop=10;result_name='routed_cycle_execution.json';
         run.schema='ecc_sma_routed_inventory_cold_C1_execution_v1';
         run.window_s=[0 stop];run.cycle_registration_sha256=cycle_digest;
         run.collector_sha256=file_hash(fullfile(v,'Capture_HeatDriveECC_SECyclePackets.m'));
+    end
+    if two
+        stop=20;result_name='routed_double_cycle_execution.json';
+        run.schema='ecc_sma_routed_inventory_cold_C2_execution_v1';run.window_s=[0 stop];
+        run=rmfield(run,'full_state_imported_or_saved');
+        run.complete_state_imported=false;run.terminal_state_held_in_memory_until_audit=true;
+        validator=fullfile(v,'Review_HeatDriveECC_SMARoutedCycle.py');
+        run.independent_readback_source_sha256=file_hash(validator);
     end
     try
         protected=fullfile(repo,'heatdrive_ecc_coupled_se21.slx');
@@ -39,6 +47,11 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
         [~,model]=fileparts(ref.model_path);assert(~bdIsLoaded(model));
         if whole
             plan=read_verified(cycle_file,cycle_digest);
+            if two
+                [plan,c1,entry]=sealed_C1(repo,plan,digest);
+                run.C1_execution_sha256=entry.C1_execution.sha256;
+                run.C1_readback_sha256=entry.C1_readback.sha256;
+            end
             [prefix,after]=sealed_prefix(plan,digest);
             target=prefix.model_path;
             run.prefix_execution_sha256=plan.prefix_execution.sha256;
@@ -53,6 +66,7 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
             target=fullfile(folder,[model '.slx']);copyfile(ref.model_path,target);
         end
         load_inputs(v,s,ref,target,folder);
+        if two,addpath(fileparts(target),'-begin');end
         load_system(target);cleanup_model=onCleanup(@() close_system(model,0));
         assert(strcmpi(get_param(model,'FileName'),char(java.io.File(target).getCanonicalPath())));
         run.numerics=Configure_HeatDriveECC_NativeConsistencyProbe(model,'inherited');
@@ -63,6 +77,7 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
         run.pump_power_spec=get_param(pump,'power_spec');
         if whole
             assert(isequaln(run.commands,prefix.commands) && strcmp(run.pump_power_spec,prefix.pump_power_spec));
+            if two,assert(isequaln(run.commands,c1.commands));end
             assert(isequal(root_nets(after),root_nets(Export_HeatDriveECC_TLConnectivity(model))));
             thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
             tfile=fullfile(folder,'routed_thermal_topology.json');write_json(tfile,thermal);
@@ -112,13 +127,24 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
                 assert(strcmp(get_param(model,field{1}),'off'),'Never load or save a private state.');
             end
             assert(strcmp(get_param(model,'SimscapeOperatingPoint'),'cold_public_targets'));
-            run.simulation_input_overrides={'StopTime=10','CaptureErrors=on'};
+            run.simulation_input_overrides={['StopTime=' num(stop)],'CaptureErrors=on'};
+            if two
+                run.simulation_input_overrides=[run.simulation_input_overrides ...
+                    {'SaveFinalState=on','SaveOperatingPoint=on','FinalStateName=routed_pending_terminal'}];
+                [code,message]=system([readback_command(python,validator,cycle_file,cycle_digest) ' --preflight']);
+                assert(code==0 && contains(message,'PREFLIGHT_C2_INPUTS_VERIFIED'),'%s',message);
+                run.independent_entry_preflight_pass=true;
+            end
         end
         registration=run;write_json(fullfile(folder,'preintegration_registry.json'),registration);
         HeatDriveECC_ObserverContext('register',model,fullfile(folder,'solver_time.json'));
         observer=onCleanup(@() HeatDriveECC_ObserverContext('clear',model));
         input=Simulink.SimulationInput(model).setVariable('cold_public_targets',point) ...
             .setModelParameter('CaptureErrors','on','StopTime',num(stop));
+        if two
+            input=input.setModelParameter('SaveFinalState','on','SaveOperatingPoint','on', ...
+                'FinalStateName','routed_pending_terminal');
+        end
         run.simulation_calls=1;fprintf('SCIENTIFIC_SEGMENT_START full_coupled_cold_routed_inventory=0..%.3f\n',stop);
         timer=tic;out=sim(input);run.sim_wall_s=toc(timer);
         run.solver_event=out.SimulationMetadata.ExecutionInfo.StopEvent;
@@ -144,14 +170,102 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
         if whole,verify(plan.component_library.path,plan.component_library.sha256);end
         run.collection_complete=run.physics_completed && isempty(issues);
         assert(run.collection_complete,'Incomplete native test or capture: %s (see capture_issues)',run.sim_error);
-        clear observer out cleanup_model cleanup_lib
+        clear observer
+        if ~two,clear out cleanup_model cleanup_lib;end
     catch problem
         run.failure=getReport(problem,'extended','hyperlinks','off');
     end
     f=fullfile(folder,result_name);write_json(f,run);
+    if two
+        terminal=decide_terminal(out,folder,model_name(ref),run,f,python,validator,cycle_file,cycle_digest);
+        clear out cleanup_model
+        fprintf('FINAL_JSON=%s\n',jsonencode(terminal));
+        assert(terminal.written,'HeatDriveECC:SMARoutedC2NotAdmitted','%s',terminal.reason);
+        return
+    end
     fprintf('FINAL_JSON=%s\n',jsonencode(struct('file',f,'sha256',file_hash(f), ...
         'collection_complete',run.collection_complete,'failure',run.failure)));
     assert(run.collection_complete,'HeatDriveECC:SMARoutedPrefixIncomplete','%s',run.failure);
+end
+
+function [plan,e,s]=sealed_C1(repo,s,digest)
+    assert(strcmp(s.schema,'ecc_sma_routed_inventory_C2_registration_v1') && ...
+        isequal(s.window_s(:).',[0 20]) && s.native_step_s==.001 && ...
+        s.memory_only_until_both_cycle_gates_pass && ~s.production_recovery_allowed && ~s.table4_eligible);
+    plan=read_verified(fullfile(repo,s.C1_registration.path),s.C1_registration.sha256);
+    e=read_verified(s.C1_execution.path,s.C1_execution.sha256);
+    r=read_verified(s.C1_readback.path,s.C1_readback.sha256);
+    assert(e.collection_complete && e.physics_completed && isequal(e.window_s(:).',[0 10]) && ...
+        strcmp(e.registration_sha256,digest) && strcmp(e.cycle_registration_sha256,s.C1_registration.sha256) && ...
+        ~e.full_state_imported_or_saved && strcmp(e.model_sha256,plan.model.sha256) && ...
+        r.C1_scope_pass && r.original_diagnostic_capacity_conditions_met && ...
+        r.prefix_reproducibility.bitwise_entire_prefix && all(cellfun(@(x)isequal(x,true),struct2cell(r.checks))) && ...
+        strcmp(r.source.sha256,s.C1_execution.sha256) && strcmp(r.registration.sha256,s.C1_registration.sha256));
+end
+
+function r=decide_terminal(out,folder,model,run,execution,python,validator,registration,digest)
+    r=struct('schema','ecc_sma_routed_C2_terminal_state_decision_v1','written',false, ...
+        'execution_path',execution,'execution_sha256',file_hash(execution),'scope_pass',false, ...
+        'restart_eligible',false,'production_recovery_allowed',false,'reason','');
+    review=fullfile(folder,'independent_C2_readback.json');
+    try
+        verify(validator,run.independent_readback_source_sha256);
+        cmd=[readback_command(python,validator,registration,digest) sprintf( ...
+            ' --execution "%s" --execution-sha256 "%s" --output "%s"',execution,r.execution_sha256,review)];
+        [status,message]=system(cmd);
+        r.independent_readback_exit=status;
+        r.independent_readback_message=message;
+        if isfile(review)
+            r.readback_path=review;r.readback_sha256=file_hash(review);
+            proof=read_verified(review,r.readback_sha256);
+            assert(strcmp(proof.source.sha256,r.execution_sha256) && strcmp(proof.registration.sha256,digest));
+            r.scope_pass=proof.C2_scope_pass;
+        end
+        if status==0 && r.scope_pass
+            assert(run.collection_complete && proof.candidate_may_be_quarantined_for_same_model_handoff_test && ...
+                proof.both_original_and_routed_mechanism_pass && proof.exact_C1_prefix.bitwise_entire_prefix && ...
+                proof.exact_C1_prefix.channel_count==750 && proof.exact_C1_prefix.samples==10001 && ...
+                numel(proof.cycle_reviews)==2 && ~proof.restart_eligible && ~proof.production_recovery_allowed);
+            operating_point=out.get('routed_pending_terminal'); %#ok<NASGU>
+            assert(isa(operating_point,'Simulink.op.ModelOperatingPoint') && operating_point.snapshotTime==20);
+            assert(isa(operating_point.loggedStates,'Simulink.SimulationData.Dataset'));
+            states=Extract_HeatDriveECC_ObservedStates(operating_point.loggedStates,10,1);
+            required={'ECC_Constitutive21_StateDelay','ECC_Constitutive21_SE_TempDelay', ...
+                'ECC_Constitutive21_SMA_TempDelay','SMAPressurePI_Integrator'};
+            widths=[210 21 21 1];
+            for i=1:numel(required)
+                key=required{i};
+                find_row=states.states(cellfun(@(x)strcmp(x.block_path,[model '/' key]),states.states));
+                assert(isscalar(find_row) && find_row{1}.channel_count==widths(i),'Missing terminal memory: %s',key);
+                a=find_row{1}.values(end,:);assert(all(isfinite(a)));
+                r.named_public_memory.(key)=struct('width',numel(a),'min',min(a),'max',max(a));
+            end
+            r.public_state_group_count=states.logged_state_group_count;
+            file=fullfile(folder,'QUARANTINE_routed_C2_operating_point.mat');assert(~isfile(file));
+            metadata=struct('global_time_s',20,'model_sha256',run.model_sha256, ...
+                'cycle_registration_sha256',digest,'source_execution_sha256',r.execution_sha256, ...
+                'independent_readback_sha256',r.readback_sha256,'candidate_not_restore_authority',true, ...
+                'production_recovery_allowed',false); %#ok<NASGU>
+            save(file,'operating_point','metadata','-v7.3');
+            r.path=file;r.sha256=file_hash(file);r.snapshot_s=20;r.written=true;
+        elseif isfile(review)
+            r.reason='Readback did not authorize an end-state file. See the separate gate report.';
+        else
+            r.reason='No independent verdict was emitted; held memory was not exported.';
+        end
+    catch err
+        r.reason=getReport(err,'extended','hyperlinks','off');
+    end
+    r.decision_file=fullfile(folder,'terminal_state_decision.json');write_json(r.decision_file,r);
+end
+
+function n=model_name(ref),[~,n]=fileparts(ref.model_path);end
+
+function cmd=readback_command(python,validator,registration,digest)
+    assert(isfile(python) && isfile(validator) && isfile(registration));
+    args={python,validator,registration,digest};
+    assert(~any(cellfun(@(x)any(contains(x,{'"','%','!',newline,char(13)})),args)));
+    cmd=sprintf('"%s" "%s" --registration "%s" --registration-sha256 "%s"',args{:});
 end
 
 function [prefix,tl]=sealed_prefix(plan,digest)

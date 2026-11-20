@@ -48,13 +48,13 @@ def distribution(delta, labels, local_time):
                 peak_local_time_s=float(local_time[vmax[0]]))
 
 
-def temperatures(data):
+def temperatures(data, *, expected_storages=95):
     """Return the native storage temperatures and the legacy bed/sink subset."""
     labels = sorted((path, name) for (path, name) in data['native'] if name in ('T', 'T_I'))
     full = [native_value(data, path, name, 'K') for path, name in labels]
     sinks = [(path, name) for path, name in labels if name == 'T' and
              path.rsplit('/', 1)[-1] in ('HotSinkMass', 'ColdSinkMass')]
-    if len(full) != 95 or len(sinks) != 3 or not any(path.endswith('/SHEX/HotSinkMass') for path, _ in sinks):
+    if len(full) != expected_storages or len(sinks) != 3 or not any(path.endswith('/SHEX/HotSinkMass') for path, _ in sinks):
         raise ValueError('Incomplete storage and sink temperature coverage')
     full.extend(scalar(data, PISTON, n, 'K') for n in ('T_A', 'T_B'))
     names = [path for path, _ in labels]+[PISTON+':A', PISTON+':B']
@@ -67,10 +67,10 @@ def temperatures(data):
     return np.column_stack(full), names, legacy, legacy_names
 
 
-def observed_drift(first, second, *, endpoint_seconds=(10,20)):
+def observed_drift(first, second, *, endpoint_seconds=(10,20), expected_storages=95):
     t = first['time']; v = first['options']['validation']
-    a, labels, old_a, old_names = temperatures(first)
-    b, labels_b, old_b, old_names_b = temperatures(second)
+    a, labels, old_a, old_names = temperatures(first,expected_storages=expected_storages)
+    b, labels_b, old_b, old_names_b = temperatures(second,expected_storages=expected_storages)
     if labels != labels_b or old_names != old_names_b:
         raise ValueError('Changed temperature coordinate identity')
     xa = signal(first, 'ECC_constitutive21_output')[:, 42:84]
@@ -103,15 +103,16 @@ def observed_drift(first, second, *, endpoint_seconds=(10,20)):
                           same_phase_maximum=float(abs(after-before).max())))
     pi = signal(second, 'cv_PI_sma_state')-signal(first, 'cv_PI_sma_state')
     endpoint_label='t%d_t%d'%endpoint_seconds
+    n=expected_storages+2
     return dict(compare_only_one_pair=True, no_interpolation=True,
         legacy_formula_on_observed_beds_and_sink_stocks=original,
         legacy_endpoints_and_extrema_exclude_next_cycle_boundary=True, legacy_same_phase_samples=401,
         legacy_maxima_are_diagnostic_not_p99_limits=dict(temperature_K=legacy_t['maximum'], phase=phase['maximum']),
-        all_97_temperature_same_phase_K=distribution(b-a, labels, t),
         all_42_phase_same_phase=distribution(xb-xa, phase_names, t),
         additional_piston_state_drift=extra, observed_SMA_PI_same_phase_maximum=float(abs(pi).max()),
         minimum_cycles_for_production_check=10, native_periodic_steady_state_qualified=False, **{
-            f'all_97_temperature_endpoints_exact_{endpoint_label}_K':distribution((b-a)[-1:], labels, t[-1:]),
+            f'all_{n}_temperature_same_phase_K':distribution(b-a, labels, t),
+            f'all_{n}_temperature_endpoints_exact_{endpoint_label}_K':distribution((b-a)[-1:], labels, t[-1:]),
             f'all_42_phase_endpoints_exact_{endpoint_label}':distribution((xb-xa)[-1:], phase_names, t[-1:])})
 
 
