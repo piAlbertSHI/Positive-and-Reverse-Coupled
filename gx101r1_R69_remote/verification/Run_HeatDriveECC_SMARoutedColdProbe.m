@@ -164,7 +164,10 @@ function [prefix,tl]=sealed_prefix(plan,digest)
         strcmp(prefix.registration_sha256,digest) && ~prefix.full_state_imported_or_saved && ...
         r.scope_pass && all(cellfun(@(x)isequal(x,true),struct2cell(r.checks))) && ...
         ~r.full_cycle_eligible && strcmp(r.source.sha256,plan.prefix_execution.sha256) && strcmp(r.design.sha256,digest));
-    assert(strcmp(prefix.model_sha256,plan.model.sha256) && strcmpi(prefix.model_path,plan.model.path));
+    actual=char(java.io.File(prefix.model_path).getCanonicalPath());
+    registered=char(java.io.File(plan.model.path).getCanonicalPath());
+    assert(strcmp(prefix.model_sha256,plan.model.sha256) && strcmpi(actual,registered), ...
+        'The registered specimen must resolve to the same sealed model file and SHA-256.');
     verify(prefix.model_path,prefix.model_sha256);
     source=fullfile(fileparts(plan.component_library.path),'+ecc_sma_routed','routed_inventory.ssc');
     verify(source,prefix.component_source_sha256);
