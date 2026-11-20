@@ -133,15 +133,17 @@ def first_sample(data):
     return {k: dict(x, values=x['values'][:1], time_s=x['time_s'][:1]) for k, x in data.items()}
 
 
-def exact(x):
-    return x['trace_keys'] == x['bitwise_matching_trace_keys'] == COLS
+def exact(x, columns=COLS):
+    return x['trace_keys'] == x['bitwise_matching_trace_keys'] == columns
 
 
-def window_physics(context, data, t, floor):
+def window_physics(context, data, t, floor, *, stock_faces=None):
     d = context['design']
     get = lambda p, k, u: read_trace(data, p, k, u, t)
     signal = lambda n: get(MODEL, n, 'model-signal')
-    stocks = [read_stock(t, route, context['table'], get)[0] for route in d['routes']]
+    stock_faces = {} if stock_faces is None else stock_faces
+    stocks = [read_stock(t, route, context['table'], get, shared_face=stock_faces.get(route['tag'],'A'))[0]
+              for route in d['routes']]
     lo, hi = d['pressure_design']['original_pressure_box_Pa']
     se_lo, se_hi = context['se_limits']
     active = signal('mass_flow_sma_stage1_route_kgps')[:, 0]
@@ -172,14 +174,16 @@ def window_physics(context, data, t, floor):
                 nominal_hydraulic_power_W=bounds((pa-pb)*-q), full_cycle_gates_applied=False)
 
 
-def checked_arm_execution(x, arm, interval, s, digest, context, src, expected_memory):
+def checked_arm_execution(x, arm, interval, s, digest, context, src, expected_memory, *, origin=2,
+                          schema='ecc_sma_routed_warm_handoff_execution_v1', extended=True):
     digest_x = sha256(x)
     e = verified(x, digest_x)
     old = context['e']
     start, stop = interval
-    if (e['schema'] != 'ecc_sma_routed_warm_handoff_execution_v1' or e['arm'] != arm
+    lineage = f'C{origin}_execution'
+    if (e['schema'] != schema or e['arm'] != arm
             or e['registration_sha256'] != digest or e['window_s'] != [start*DT, stop*DT]
-            or e['C2_execution_sha256'] != s['C2_execution']['sha256']
+            or e[lineage+'_sha256'] != s[lineage]['sha256']
             or not e['collection_complete'] or not e['physics_completed'] or e['simulation_calls'] != 1 or e['failure']
             or not e['used_complete_operating_point'] or e['source_state_modified'] or e['capture_issues']
             or e['production_recovery_allowed'] or e['Table4_eligible'] or e['MATLAB_release'] != '2025b'
@@ -193,9 +197,10 @@ def checked_arm_execution(x, arm, interval, s, digest, context, src, expected_me
                       ('Read_HeatDriveECC_SMARoutedCommands.m', 'command_reader_sha256'),
                       ('Capture_HeatDriveECC_SECyclePackets.m', 'collector_sha256')):
         check_producer(name, e['execution_commit'], e[key])
+    changed = EXTEND if extended else set()
     if (record(e['boundary']) != record(old['boundary']) or e['original_command_hashes'] != old['commands']
-            or set(e['command_hashes']) != set(old['commands']) or e['unchanged_command_count'] != 21
-            or {k for k, v in e['command_hashes'].items() if old['commands'][k] != v} != EXTEND):
+            or set(e['command_hashes']) != set(old['commands']) or e['unchanged_command_count'] != len(old['commands'])-len(changed)
+            or {k for k, v in e['command_hashes'].items() if old['commands'][k] != v} != changed):
         raise ValueError('Unexpected boundary registry or command change')
     return e, digest_x
 
