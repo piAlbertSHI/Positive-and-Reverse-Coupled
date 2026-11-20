@@ -79,11 +79,14 @@ function record=Run_HeatDriveECC_SMAInlineBFixture(repo,registration,digest,fold
                 record.cases{end+1}=row;
                 assert(strcmp(row.event,'ReachedStopTime') && isempty(row.failure),'%s',row.failure);
                 assert(isequaln(actual,check_numerics(model,ref.execution_numerics,d)));
-                traces=capture(out.simlog,model);
-                packet=Pack_HeatDriveECC_TraceColumns(traces); %#ok<NASGU>
-                row.packet_path=fullfile(folder,[case_id '_observations.mat']);assert(~isfile(row.packet_path));
-                save(row.packet_path,'packet','-v7');row.packet_sha256=file_hash(row.packet_path);
-                row.trace_count=numel(traces);row.completed=true;record.cases{end}=row;
+                [traces,issues]=capture(out.simlog,model);
+                if ~isempty(traces)
+                    packet=Pack_HeatDriveECC_TraceColumns(traces); %#ok<NASGU>
+                    row.packet_path=fullfile(folder,[case_id '_observations.mat']);assert(~isfile(row.packet_path));
+                    save(row.packet_path,'packet','-v7');row.packet_sha256=file_hash(row.packet_path);
+                end
+                row.trace_count=numel(traces);row.capture_issues=issues;row.completed=isempty(issues);record.cases{end}=row;
+                assert(row.completed,'HeatDriveECC:SMAInlineBCapture','%s',strjoin(issues,newline));
                 clear out traces packet
             end
         end
@@ -226,18 +229,28 @@ function r=check_numerics(model,r,d)
     for n={'LoadInitialState','SaveState','SaveFinalState','SaveOperatingPoint'},assert(strcmp(get_param(model,n{1}),'off'));end
 end
 
-function all=capture(log,model)
+function [traces,issues]=capture(log,model)
     groups={'Chamber','Flow_A','Flow_B','Reservoir_A','Reservoir_B'};
     cv={'p_I','T_I','rho_I','u_I','volume','wall_offset','stored_mass','fluid_energy','wall_load_energy', ...
         'stored_energy','mdot_A','mdot_B','Phi_A','Phi_B','Q_H'};
     flow={'mdot_A','mdot_B','Phi_A','Phi_B','power'};res={'mdot_A','Phi_A','T_I','p_I'};
-    names={cv,flow,flow,res,res};all={};
+    names={cv,flow,flow,res,res};traces={};issues={};
     for j=1:numel(groups)
-        p=[model '/' groups{j}];n=simscape.logging.findNode(log,p);assert(~isempty(n));
+        p=[model '/' groups{j}];n=simscape.logging.findNode(log,p);
+        if isempty(n)
+            issues{end+1}=sprintf('%s: missing logged block',p); %#ok<AGROW>
+            continue
+        end
         for v=names{j}
-            key=v{1};[t,y,u]=Read_HeatDriveECC_NativeSeries(n.child(key));
-            assert(~isempty(t) && size(y,2)==1 && all(isfinite(y)));
-            all{end+1}=struct('block_path',p,'state_name',key,'time_s',t(:),'values',y,'unit',u,'channel_count',1); %#ok<AGROW>
+            key=v{1};
+            try
+                [t,y,u]=Read_HeatDriveECC_NativeSeries(n.child(key));
+                assert(~isempty(t) && size(y,2)==1 && all(isfinite(y)) && ...
+                    all(isfinite(t)) && all(diff(t)>=0),'Expected a finite scalar trace on an ordered native clock.');
+                traces{end+1}=struct('block_path',p,'state_name',key,'time_s',t(:),'values',y,'unit',u,'channel_count',1); %#ok<AGROW>
+            catch problem
+                issues{end+1}=sprintf('%s/%s: %s',p,key,problem.message); %#ok<AGROW>
+            end
         end
     end
 end
