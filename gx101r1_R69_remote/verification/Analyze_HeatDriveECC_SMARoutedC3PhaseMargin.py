@@ -78,7 +78,7 @@ def hhex_observations(d, stock, clock):
         independently_detected_outlet_not_assumed_from_valve_name=True)
 
 
-def diagnose_cycle(d, stock, clock):
+def phase_margin(d, clock):
     t=d['time']
     o=d['options']
     m=o['material']['SMA']
@@ -108,13 +108,18 @@ def diagnose_cycle(d, stock, clock):
             observed_SMA_stress_Pa=float(measured[j,0]), observed_forward_drive_range_Pa=[float(drive[j].min()),float(drive[j].max())],
             nodes_with_nonpositive_forward_drive=int((drive[j]<=0).sum()),
             worst_node_forward_rate_per_s=float(rate[j,worst]), conditional_frozen_inputs=frozen)
+    new_max=float(mean[5001:10000].max())
     return dict(absolute_cycle_s=clock[[0,-1]].tolist(), project_SMA_phase_swing_floor=target,
         observed_SMA_mean_full_window_swing=float(np.ptp(mean)), observed_SMA_peak_clock_s=float(clock[mean.argmax()]),
-        post_heating_SMA_mean_xM=after_heating, observed_SMA_new_cooling_maximum_xM=float(mean[5001:10000].max()),
+        post_heating_SMA_mean_xM=after_heating, observed_SMA_new_cooling_maximum_xM=new_max,
+        observed_new_cooling_swing=new_max-after_heating,
         observed_SMA_mean_at_next_cycle_event=float(mean[-1]), frozen_snapshots=rows,
         forward_drive_inverse_relative_to_actual_one_tick_lag_max_abs_K=err,
-        frozen_compatible_SMA_stress_max_abs_difference_Pa=eq,
-        hhex=hhex_observations(d,stock,clock))
+        frozen_compatible_SMA_stress_max_abs_difference_Pa=eq)
+
+
+def diagnose_cycle(d, stock, clock):
+    return dict(phase_margin(d,clock),hhex=hhex_observations(d,stock,clock))
 
 
 def main(a):
