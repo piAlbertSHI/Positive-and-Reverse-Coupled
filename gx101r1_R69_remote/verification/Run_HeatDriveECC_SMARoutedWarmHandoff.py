@@ -71,7 +71,7 @@ def source_context(s):
               s['design'], e['boundary'], e['topology'], e['thermal_topology'], *e['packets'].values()):
         protected[x['path']] = x['sha256']
     verify_protected(protected)
-    _, _, full = read_packets(Path(s['C2_execution']['path']), e, 20000)
+    _, groups, full = read_packets(Path(s['C2_execution']['path']), e, 20000)
     if len(full) != COLS or {k: v['columns'] for k, v in e['packets'].items()} != GROUPS:
         raise ValueError('Missing C2 observation group')
     d = record(s['design'])
@@ -82,7 +82,7 @@ def source_context(s):
     p = d['native_program']
     program = verified(REPO/p['path'], p['sha256'])
     limits = verified(Path(program['blow_plan_path']), program['blow_plan_sha256'])['pressure_domains_Pa']
-    return dict(e=e, q=q, design=d, protected=protected, full=full, table=table, se_limits=limits)
+    return dict(e=e, q=q, design=d, protected=protected, full=full, groups=groups, table=table, se_limits=limits)
 
 
 def command_hash(t, y):
@@ -172,14 +172,11 @@ def window_physics(context, data, t, floor):
                 nominal_hydraulic_power_W=bounds((pa-pb)*-q), full_cycle_gates_applied=False)
 
 
-def review(arm, folder, s, digest, context, prior, anchor):
-    x = folder/'execution.json'
+def checked_arm_execution(x, arm, interval, s, digest, context, src, expected_memory):
     digest_x = sha256(x)
     e = verified(x, digest_x)
-    old, q = context['e'], context['q']
-    start, stop = ARMS[arm]
-    src = prior['candidate'] if arm == 'resume' else s['C2_operating_point']
-    expected_memory = src['named_memory'] if arm == 'resume' else q['named_public_memory']
+    old = context['e']
+    start, stop = interval
     if (e['schema'] != 'ecc_sma_routed_warm_handoff_execution_v1' or e['arm'] != arm
             or e['registration_sha256'] != digest or e['window_s'] != [start*DT, stop*DT]
             or e['C2_execution_sha256'] != s['C2_execution']['sha256']
@@ -192,8 +189,6 @@ def review(arm, folder, s, digest, context, prior, anchor):
             or e['model_sha256'] != old['model_sha256'] or Path(e['model_path']).resolve() != Path(old['model_path']).resolve()
             or not same_record(e['source'], src) or e['source']['snapshot_s'] != start*DT or e['imported_memory'] != expected_memory):
         raise ValueError('The fresh MATLAB arm does not implement the registered same-model import')
-    if arm == 'resume' and e['source_review_sha256'] != sha256(folder.parent/'cut'/'independent_review.json'):
-        raise ValueError('The resume arm did not import after the independent cut decision')
     for name, key in ((RUNNER+'.m', 'producer_sha256'), ('Load_HeatDriveECC_SMARoutedRuntime.m', 'runtime_sha256'),
                       ('Read_HeatDriveECC_SMARoutedCommands.m', 'command_reader_sha256'),
                       ('Capture_HeatDriveECC_SECyclePackets.m', 'collector_sha256')):
@@ -202,6 +197,18 @@ def review(arm, folder, s, digest, context, prior, anchor):
             or set(e['command_hashes']) != set(old['commands']) or e['unchanged_command_count'] != 21
             or {k for k, v in e['command_hashes'].items() if old['commands'][k] != v} != EXTEND):
         raise ValueError('Unexpected boundary registry or command change')
+    return e, digest_x
+
+
+def review(arm, folder, s, digest, context, prior, anchor):
+    x = folder/'execution.json'
+    start, stop = ARMS[arm]
+    src = prior['candidate'] if arm == 'resume' else s['C2_operating_point']
+    expected_memory = src['named_memory'] if arm == 'resume' else context['q']['named_public_memory']
+    e, digest_x = checked_arm_execution(x, arm, (start, stop), s, digest, context, src, expected_memory)
+    if arm == 'resume' and e['source_review_sha256'] != sha256(folder.parent/'cut'/'independent_review.json'):
+        raise ValueError('The resume arm did not import after the independent cut decision')
+    old = context['e']
     if arm == 'anchor':
         check_command_witness(e, old['commands'], folder)
     elif e['command_hashes'] != anchor['command_hashes'] or e['process_pid'] == anchor['process_pid']:

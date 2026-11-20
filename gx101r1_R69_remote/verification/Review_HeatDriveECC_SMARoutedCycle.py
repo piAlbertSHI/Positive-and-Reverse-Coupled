@@ -195,8 +195,9 @@ def check_cycle(e,data,plan,init,design,d,expected_routes,*,cold_start):
         cycle_review=common,routed_stocks=new,heat_inventory_by_stage=partition_heat(t,data,d)),columns
 
 
-def routed_drift(first, second, design):
-    r=observed_drift(first,second,expected_storages=96)
+def routed_drift(first, second, design, *, endpoint_seconds=(10,20)):
+    r=observed_drift(first,second,expected_storages=96,endpoint_seconds=endpoint_seconds)
+    endpoint_key=f'endpoint_C{endpoint_seconds[1]//10}_minus_C{endpoint_seconds[0]//10}'
     t=first['time']
     x=[]
     for route in design['routes']:
@@ -206,7 +207,7 @@ def routed_drift(first, second, design):
                          ('wall_load_energy','J'),('auxiliary_energy','J'),('fluid_energy','J')):
             a,b=(read_trace(d['native'],p,key,unit,t) for d in (first,second))
             u=b-a;i=int(np.abs(u).argmax())
-            delta[key]=dict(unit=unit,endpoint_C2_minus_C1=float(u[-1]),
+            delta[key]=dict(unit=unit,**{endpoint_key:float(u[-1])},
                 maximum_same_phase_difference=peak(u),time_of_maximum_same_phase_difference_s=float(t[i]))
         x.append(dict(path=p,tag=route['tag'],state_components=delta))
     r.update(routed_body_same_phase_drift=x,observed_pair_is_not_a_periodicity_gate=True)

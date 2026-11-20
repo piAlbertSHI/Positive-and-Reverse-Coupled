@@ -1,9 +1,23 @@
-function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,arm,cut_review,cut_digest)
+function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,arm,cut_review,cut_digest,python)
 % One process, one simulation, and exactly one registered full-state import.
     assert(strcmp(version('-release'),'2025b'));
     s=read_verified(registration,digest);
+    whole=strcmp(arm,'C003');
+    if whole
+        assert(nargin==8 && isempty(cut_review) && isempty(cut_digest));
+        c=s;
+        assert(strcmp(c.schema,'ecc_sma_routed_warm_C3_registration_v1') && ...
+            ~c.production_recovery_allowed && ~c.table4_eligible && ...
+            same_file(root,c.fresh_output_root) && c.terminal_state_held_in_memory_until_review);
+        s=read_verified(fullfile(repo,c.warm_registration.repo_path),c.warm_registration.sha256);
+        win=c.absolute_ticks(:).';
+        assert(isequal(win,[20000 30000]));
+    else
+        assert(nargin==7);
+        win=s.arms.(arm)(:).';
+    end
     assert(strcmp(s.schema,'ecc_sma_routed_warm_handoff_v1') && ~s.production_recovery_allowed);
-    win=s.arms.(arm)(:).';stop=win(2)*.001;start=win(1)*.001;
+    stop=win(2)*.001;start=win(1)*.001;
     folder=fullfile(root,arm);
     assert(isfolder(root) && ~isfolder(folder),'Require a fresh arm directory.');
     v=fullfile(repo,'verification');old=pwd;oldpath=path;
@@ -25,6 +39,13 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
         'C2_execution_sha256',s.C2_execution.sha256,'collection_complete',false,'physics_completed',false, ...
         'used_complete_operating_point',false,'source_state_modified',false, ...
         'production_recovery_allowed',false,'Table4_eligible',false,'simulation_calls',0,'failure','');
+    pending=[];model='';
+    if whole
+        validator=fullfile(v,'Run_HeatDriveECC_SMARoutedWarmC3.py');
+        run.independent_readback_source_sha256=file_hash(validator);
+        run.terminal_state_held_in_memory_until_review=true;
+        run.warm_handoff_sha256=c.warm_handoff.sha256;
+    end
     try
         e=record(s.C2_execution);
         r=record(s.C2_readback);
@@ -73,7 +94,18 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
         for k=setdiff(fieldnames(horizons),names).'
             assert(strcmp(run.command_hashes.(k{1}),e.commands.(k{1})));
         end
-        if strcmp(arm,'anchor')
+        if whole
+            handoff=record(c.warm_handoff);
+            assert(handoff.same_model_split_pass && handoff.protected_inputs_unchanged && ...
+                ~handoff.production_recovery_allowed && strcmp(handoff.registration.sha256,c.warm_registration.sha256));
+            rows=handoff.completed(strcmp({handoff.completed.arm},'anchor'));
+            assert(isscalar(rows) && rows.scope_pass);
+            a=record(rows);b=record(a.execution);
+            assert(a.scope_pass && a.entry_against_cold_C2_terminal.bitwise_matching_trace_keys==750 && ...
+                a.samples==501 && b.process_pid~=run.process_pid && ...
+                strcmp(b.model_sha256,e.model_sha256) && strcmp(b.source.sha256,s.C2_operating_point.sha256));
+            assert(isequaln(run.command_hashes,b.command_hashes),'C3 must use the already tested warm commands.');
+        elseif strcmp(arm,'anchor')
             file=fullfile(folder,'extended_command_witness.mat');
             save(file,'witness','-v7');
             run.command_witness=struct('path',file,'sha256',file_hash(file));
@@ -119,7 +151,10 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
         input=Simulink.SimulationInput(model).setVariable('cold_public_targets',point) ...
             .setModelParameter('CaptureErrors','on','StopTime',num2str(stop,'%.17g')).setInitialState(op);
         run.used_complete_operating_point=true;
-        if strcmp(arm,'cut')
+        if whole
+            input=input.setModelParameter('SaveFinalState','on','SaveOperatingPoint','on', ...
+                'FinalStateName','routed_pending_terminal');
+        elseif strcmp(arm,'cut')
             input=input.setModelParameter('SaveFinalState','on','SaveOperatingPoint','on', ...
                 'FinalStateName','routed_pending_cut');
         end
@@ -153,14 +188,73 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
                 'named_memory',memory,'production_recovery_allowed',false);
         end
         run.collection_complete=true;
-        clear observer out cleanup_model
+        if whole && ismember('routed_pending_terminal',out.who)
+            pending=out.get('routed_pending_terminal');
+        end
+        clear out
+        clear observer
+        if ~whole,clear cleanup_model;end
     catch err
         run.failure=getReport(err,'extended','hyperlinks','off');
     end
     p=fullfile(folder,'execution.json');write_json(p,run);
+    if whole
+        decision=decide_terminal(pending,folder,model,run,p,python,validator,registration,digest);
+        clear pending cleanup_model
+        fprintf('FINAL_JSON=%s\n',jsonencode(struct('path',p,'sha256',file_hash(p), ...
+            'collection_complete',run.collection_complete,'terminal_written',decision.written, ...
+            'terminal_decision_path',decision.path_to_decision,'terminal_decision_sha256',file_hash(decision.path_to_decision), ...
+            'failure',decision.reason)));
+        assert(decision.written,'HeatDriveECC:SMARoutedC3TerminalNotAdmitted','%s',decision.reason);
+        return
+    end
     fprintf('FINAL_JSON=%s\n',jsonencode(struct('path',p,'sha256',file_hash(p), ...
         'collection_complete',run.collection_complete,'failure',run.failure)));
     assert(run.collection_complete,'HeatDriveECC:SMARoutedWarmArmIncomplete','%s',run.failure);
+end
+
+function r=decide_terminal(operating_point,folder,model,run,execution,python,validator,registration,digest)
+    r=struct('schema','ecc_sma_routed_C3_terminal_decision_v1','written',false, ...
+        'execution_sha256',file_hash(execution),'registration_sha256',digest, ...
+        'scope_pass',false,'restart_eligible',false,'production_recovery_allowed',false,'reason','');
+    try
+        verify(validator,run.independent_readback_source_sha256);
+        review=fullfile(folder,'independent_C3_readback.json');
+        command=sprintf('"%s" "%s" --registration "%s" --registration-sha256 "%s" --execution "%s" --execution-sha256 "%s"', ...
+            python,validator,registration,digest,execution,r.execution_sha256);
+        [code,message]=system(command);
+        r.readback_exit=code;r.readback_message=message;
+        if isfile(review)
+            r.readback_path=review;r.readback_sha256=file_hash(review);
+            proof=read_verified(review,r.readback_sha256);
+            assert(strcmp(proof.source.sha256,r.execution_sha256) && strcmp(proof.registration.sha256,digest));
+            r.scope_pass=proof.C3_scope_pass;
+        end
+        if code==0 && r.scope_pass
+            assert(run.collection_complete && proof.C3_original_and_routed_mechanism_pass && ...
+                proof.C3_capacity_pass && proof.exact_warm_prefix.bitwise_matching_trace_keys==750 && ...
+                proof.exact_warm_prefix.window_samples==501 && ...
+                proof.candidate_may_be_quarantined_for_separate_next_seam_audit && ...
+                ~proof.production_recovery_allowed && ~proof.restart_eligible);
+            assert(isa(operating_point,'Simulink.op.ModelOperatingPoint') && operating_point.snapshotTime==30);
+            r.named_public_memory=checked_memory(operating_point,model);
+            r.public_state_group_count=73;
+            file=fullfile(folder,'QUARANTINE_routed_C3_operating_point.mat');assert(~isfile(file));
+            metadata=struct('global_time_s',30,'model_sha256',run.model_sha256, ...
+                'registration_sha256',digest,'source_execution_sha256',r.execution_sha256, ...
+                'independent_readback_sha256',r.readback_sha256,'candidate_not_restore_authority',true, ...
+                'production_recovery_allowed',false); %#ok<NASGU>
+            save(file,'operating_point','metadata','-v7.3');
+            r.path=file;r.sha256=file_hash(file);r.snapshot_s=30;r.written=true;
+        elseif isfile(review)
+            r.reason='Independent C3 readback did not qualify the terminal state.';
+        else
+            r.reason='Independent C3 readback did not finish. No terminal state was exported.';
+        end
+    catch problem
+        r.reason=getReport(problem,'extended','hyperlinks','off');
+    end
+    r.path_to_decision=fullfile(folder,'terminal_state_decision.json');write_json(r.path_to_decision,r);
 end
 
 function [h,w]=extend_commands(names,h,last)
