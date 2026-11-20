@@ -4,6 +4,7 @@ import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
 from Analyze_HeatDriveECC_NativeCHEXOverlap import at_port, interval, phase_overlap
+from Analyze_HeatDriveECC_SEColdTransferPath import local_heat_deficit, right_sum
 
 
 class NativeCHEXOverlapTest(unittest.TestCase):
@@ -52,6 +53,14 @@ class NativeCHEXOverlapTest(unittest.TestCase):
         self.assertIsNone(r['sustained_readiness_absolute_s'])
         self.assertEqual(r['remaining_mass_ceiling_kg'],0.)
         self.assertEqual(r['after_sustained_and_reference_inlet_mass_kg'],0.)
+
+    def test_deficit_does_not_charge_ready_or_sensible_surplus_nodes(self):
+        result = local_heat_deficit(np.array([268.,290.,260.]),np.array([.2,.2,.005]),.01,2.,20.,270.)
+        np.testing.assert_allclose(result,[7.8,0.,0.])
+
+    def test_wall_ledger_weights_recorded_right_port_samples(self):
+        sample = np.array([[100., 0.],[2.,3.],[-4.,5.]])
+        np.testing.assert_allclose(right_sum(np.array([1.,2.]),sample),[-6.,13.])
 
 
 if __name__ == '__main__':
