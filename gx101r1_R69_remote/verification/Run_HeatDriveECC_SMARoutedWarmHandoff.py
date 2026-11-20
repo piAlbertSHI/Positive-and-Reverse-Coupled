@@ -108,8 +108,8 @@ def check_command_witness(e, old, folder):
     return w
 
 
-def arm_packets(e, folder, start, stop):
-    if {k: v['columns'] for k, v in e['packets'].items()} != GROUPS:
+def arm_packets(e, folder, start, stop, *, groups=None):
+    if {k: v['columns'] for k, v in e['packets'].items()} != (GROUPS if groups is None else groups):
         raise ValueError('Precise native observation groups are required')
     full = {}
     t = None

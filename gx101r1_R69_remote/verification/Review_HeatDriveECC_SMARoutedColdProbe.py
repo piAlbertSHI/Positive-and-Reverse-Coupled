@@ -66,12 +66,13 @@ def peak(values):
     return float(np.max(abs(values)))
 
 
-def merged_route_heat(t, route, tube, stock):
+def merged_route_heat(t, route, tube, stock, *, shared_face='A'):
     """Join the two measured CVs, cancelling their actual common liquid face."""
     assert len(t)>1
     integrate=lambda q: float(np.diff(t)@q[1:])
-    common=tube['Phi_A']+stock['Phi_A']
-    cut=stock['Phi_B']+tube['Phi_B']
+    outside=other_face(shared_face)
+    common=tube['Phi_'+shared_face]+stock['Phi_'+shared_face]
+    cut=stock['Phi_'+outside]+tube['Phi_'+outside]
     routed=tube['Phi_A']+tube['Phi_B']+tube['Q_H']
     return dict(tag=route, merged_external_enthalpy_J=integrate(cut),
                 HEX_wall_to_liquid_J=integrate(tube['Q_H']),
@@ -82,7 +83,14 @@ def merged_route_heat(t, route, tube, stock):
                 not_independent_full_plant_first_law=True)
 
 
-def read_stock(t, r, table, get):
+def other_face(shared_face):
+    if shared_face not in ('A','B'):
+        raise ValueError('A signed stock/exchanger comparison needs a physical A or B face')
+    return 'B' if shared_face=='A' else 'A'
+
+
+def read_stock(t, r, table, get, *, shared_face='A'):
+    other_face(shared_face)
     p=r['block_path']
     P,T,V,dV,M,E,U,W,A=(get(p,k,u) for k,u in (('p_I','Pa'),('T_I','K'),('volume','m^3'),
         ('wall_offset','m^3'),('stored_mass','kg'),('stored_energy','J'),('fluid_energy','J'),
@@ -98,8 +106,8 @@ def read_stock(t, r, table, get):
         C_aux=peak(A-r['auxiliary_capacity_J_K']*(T-r['auxiliary_T_reference_K'])),
         E=peak(E-U-W-A-r['frozen_preload_datum_J']),
         wall_work=peak(np.diff(W)-.5*(P[:-1]+P[1:])*np.diff(V)),
-        HX_shared_face_mdot=peak(mdA+get(hx,'mdot_A','kg/s')),
-        HX_shared_face_Phi=peak(phiA+get(hx,'Phi_A','W')),closed_H=peak(Q))
+        HX_shared_face_mdot=peak((mdA if shared_face=='A' else mdB)+get(hx,'mdot_'+shared_face,'kg/s')),
+        HX_shared_face_Phi=peak((phiA if shared_face=='A' else phiB)+get(hx,'Phi_'+shared_face,'W')),closed_H=peak(Q))
     law_ok=(errors['rho']<=DENSITY_ATOL_KG_M3 and errors['u']<=ENERGY_ATOL_J_KG and
             errors['mass']<=MASS_ATOL_KG and max(errors[k] for k in ('wall_law_m3','volume_m3'))<=1e-18 and
             max(errors[k] for k in ('U','W','C_aux','E','wall_work'))<=ENERGY_ATOL_J)
@@ -113,7 +121,10 @@ def read_stock(t, r, table, get):
         signed_A_volume_mass_integral_kg=float(DT*mdA[1:].sum()),mdot_A_range_kg_s=ranges(mdA),
         signed_A_enthalpy_J=float(DT*phiA[1:].sum()),expanded_E_change_J=float(E[-1]-E[0]))
     leaves=('Phi_A','Phi_B','Q_H')
-    combo=merged_route_heat(t,r['tag'],{k:get(hx,k,'W') for k in leaves},dict(zip(leaves,(phiA,phiB,Q))))
+    combo=merged_route_heat(t,r['tag'],{k:get(hx,k,'W') for k in leaves},dict(zip(leaves,(phiA,phiB,Q))),
+                           shared_face=shared_face)
+    if shared_face!='A':
+        combo['stock_and_HX_common_liquid_face']=shared_face
     return rec,(M,E,P),combo
 
 

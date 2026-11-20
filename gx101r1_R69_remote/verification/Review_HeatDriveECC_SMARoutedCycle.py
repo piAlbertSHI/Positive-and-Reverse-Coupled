@@ -171,16 +171,17 @@ def read_C1_entry(reg, *, check_packets=False):
     return s, e
 
 
-def check_cycle(e,data,plan,init,design,d,expected_routes,*,cold_start):
+def check_cycle(e,data,plan,init,design,d,expected_routes,*,cold_start,stock_faces=None):
     t=data['time']
     common,columns=evaluate_cycle(e,data,plan,init,design,wire_nets(data['tl'],**LIQUID_WIRE),
         cold_start=cold_start,routed=d,expected_hex_routes=expected_routes)
     left,right=d['pressure_design']['original_pressure_box_Pa']
     new=[]
+    stock_faces={} if stock_faces is None else stock_faces
     get=lambda p,k,u: read_trace(data['native'],p,k,u,t)
     for x in d['routes']:
         table=data['tables'][data['assignment'][x['block_path']]]
-        rec,(_,_,P),linked=read_stock(t,x,table,get)
+        rec,(_,_,P),linked=read_stock(t,x,table,get,shared_face=stock_faces.get(x['tag'],'A'))
         new.append(dict(rec,external_CV_ports=linked,original_pressure_box_pass=bool(P.min()>=left and P.max()<=right),
                         coordinate_targets_only_applicable_to_C1=cold_start))
     retained_chambers=set(e['control_volumes']['endpoint_chamber_paths'])-{x['block_path'] for x in d['routes']}
