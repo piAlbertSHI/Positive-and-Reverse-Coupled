@@ -41,7 +41,9 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
         load_system('fl_lib');load_system('nesl_utility');
         stop=reg.period_s*reg.periods;assert(stop==25);
         cfg=ref.execution_numerics;
-        for arm=reg.arms(:).',assemble(model,arm,b.stock,src);end
+        for arm=reg.arms(:).'
+            run.reservoir_temperature_input_names.(arm.name)=assemble(model,arm,b.stock,src);
+        end
         set_param(model,'Solver',cfg.global_Solver,'FixedStep',cfg.global_FixedStep, ...
             'RelTol',cfg.global_RelTol,'AbsTol',cfg.global_AbsTol,'StartTime','0','StopTime',num(stop), ...
             'SimulationMode','normal','SimscapeLogType','all','SimscapeLogName','simlog','SimscapeLogLimitData','off', ...
@@ -92,7 +94,7 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
     assert(run.collection_complete,'HeatDriveECC:HHEXFixtureIncomplete','%s',run.failure);
 end
 
-function assemble(model,arm,g,src)
+function temp_port=assemble(model,arm,g,src)
     p=[model '/' arm.name '_'];n=arm.cells;
     cp=@(b,name) copy_block(b,[p name]);
     hx=cp(src.pipe,'HHEX');h=cp(src.link,'HeatLink');settings=cp(src.settings,'Settings');solver=cp(src.solver,'Solver');
@@ -131,7 +133,11 @@ function assemble(model,arm,g,src)
     simscape.addConnection(zero,only_port(zero),bath,'A');
     simscape.addConnection(bath,'B',h,'A');simscape.addConnection(h,'B',hx,'H');
     command(model,[arm.name '_InputFlow'],'fixture_flow','kg/s',drive,'M');
-    command(model,[arm.name '_InputTemp'],'fixture_inlet_T','K',inlet,'T');
+    ports=simscape.connectionPortProperties(inlet);
+    control=ports(~strcmp({ports.Name},'A'));
+    assert(numel(ports)==2 && isscalar(control),'Expected a single controlled reservoir signal input.');
+    temp_port=char(control.Name);
+    command(model,[arm.name '_InputTemp'],'fixture_inlet_T','K',inlet,temp_port);
     command(model,[arm.name '_WallTemp'],'fixture_wall_T','K',bath,'S');
     probe(model,arm.name,'inlet',in);probe(model,arm.name,'outlet',out);
 end

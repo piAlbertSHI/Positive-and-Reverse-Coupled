@@ -105,16 +105,42 @@ def forcing(s,x,clock,data,stock,sink):
         low_flow_enthalpy_from_nearest_supported_sample=True,rejected_full_state_imported=False)
 
 
-def make_binding(a,s,old,x,source,stock,link,sink,meta,root):
+def recovery_context(a,s,x):
+    if not a.recovery:
+        return Path(s['fresh_output_root']),None
+    r=verified(a.recovery,a.recovery_sha256)
+    e,b=record(r['not_integrated']),record(r['original_binding'])
+    if (r['schema']!='ecc_sma_hhex_order_reservoir_port_recovery_v1'
+            or r['original_registration_sha256']!=a.registration_sha256
+            or e['registration_sha256']!=a.registration_sha256 or e['collection_complete'] or e['simulation_calls']!=0
+            or e['binding_sha256']!=r['original_binding']['sha256'] or not r['reuse_original_forcing_bytes']
+            or r['physics_or_gate_change']):
+        raise ValueError('The original attempt was not an unintegrated fixture port error')
+    p=(r['not_integrated'],r['original_binding'],r['original_log'],b['forcing'])
+    keep={q['path']:q['sha256'] for q in p}
+    verify_protected(keep);x['protected'].update(keep)
+    return Path(r['fresh_output_root']),b
+
+
+def make_binding(a,s,old,x,source,stock,link,sink,meta,root,original):
     z, forensics=forcing(s,x,*source,stock,sink)
     root.mkdir()
-    path=root/'forcing.mat'
-    with path.open('xb') as stream:
-        savemat(stream,z,do_compression=True)
+    if original:
+        f=original['forcing']
+        raw=loadmat(f['path'],simplify_cells=True,variable_names=['time_s','commands'])
+        if any(raw[k].dtype!=z[k].dtype or not np.array_equal(raw[k].view(np.uint64),z[k].view(np.uint64)) for k in z):
+            raise ValueError('The available original boundary forcing is not bitwise unchanged')
+    else:
+        path=root/'forcing.mat'
+        with path.open('xb') as stream:
+            savemat(stream,z,do_compression=True)
+        f=info(path)
     row=dict(schema='ecc_sma_hhex_order_bound_inputs_v1',registration=info(a.registration,a.registration_sha256),
              design=old['design'],reference_model=info(Path(x['e']['model_path']),x['e']['model_sha256']),
              library=x['e']['sealed_component_library'],stock=stock,source_pipe=meta,source_link=link,
-             forcing=info(path),forcing_scope=forensics)
+             forcing=f,forcing_scope=forensics)
+    if original:
+        row['port_recovery']=info(a.recovery,a.recovery_sha256)
     path=root/'binding.json';write(path,row)
     return row,info(path)
 
@@ -278,14 +304,14 @@ def audit(a,s,x,stock,meta,root,digest_b):
 
 def main(a):
     s,old,x,src,stock,link,sink,meta=checked_inputs(a)
-    root=Path(s['fresh_output_root'])
+    root,origine=recovery_context(a,s,x)
     if a.audit_only:
         return audit(a,s,x,stock,meta,root,sha256(root/'binding.json'))
     if a.preflight:
         _,f=forcing(s,x,*src,stock,sink)
         print('FORCING_PRECHECK '+json.dumps(f))
         return 0
-    _,b=make_binding(a,s,old,x,src,stock,link,sink,meta,root)
+    _,b=make_binding(a,s,old,x,src,stock,link,sink,meta,root,origine)
     args=(REPO,a.registration,a.registration_sha256,b['path'],b['sha256'],root/'fixture')
     action=f"addpath({matlab_string(REPO/'verification')}); {RUNNER}({','.join(map(matlab_string,args))});"
     log=root/'matlab_stdout.log'
@@ -294,7 +320,9 @@ def main(a):
             stdout=stream,stderr=subprocess.STDOUT,check=False).returncode
     tail=[q for q in log.read_text(encoding='utf-8',errors='replace').splitlines() if q.startswith('FINAL_JSON=')]
     if code!=0 or len(tail)!=1:
-        print(json.dumps(dict(matlab_exit=code,logfile=info(log),terminal=tail)))
+        failure=root/'fixture'/'execution.json'
+        print(json.dumps(dict(matlab_exit=code,logfile=info(log),
+                              execution=info(failure) if failure.is_file() else None)))
         return 2
     final=json.loads(tail[0].split('=',1)[1])
     if not final['collection_complete'] or Path(final['path']).resolve()!=root.resolve()/'fixture'/'execution.json':
@@ -312,6 +340,10 @@ if __name__=='__main__':
     mode.add_argument('--preflight',action='store_true')
     mode.add_argument('--audit-only',action='store_true')
     p.add_argument('--execution-sha256')
+    p.add_argument('--recovery',type=Path)
+    p.add_argument('--recovery-sha256')
     a=p.parse_args()
+    if bool(a.recovery)!=bool(a.recovery_sha256):
+        p.error('Port recovery needs a verified plan and its exact digest')
     a.registration=a.registration.resolve(strict=True)
     raise SystemExit(main(a))
