@@ -112,22 +112,22 @@ def draw(root, data):
         t = data['t']; deadline = data['deadline']; ready = data['readiness']
         colors = dict(mean='#21618C', slow='#A3431D', dose='#1A1A1A')
         phase.plot(t,100*data['mean'],lw=1.8,color=colors['mean'],label='Bed mean')
-        phase.plot(t,100*data['maximum'],lw=1.8,color=colors['slow'],label='Slowest node')
+        phase.plot(t,100*data['maximum'],lw=1.8,color=colors['slow'],label='Max. across 21 nodes')
         phase.axhline(100*data['threshold'],color='#555555',lw=.8,ls=':')
-        phase.set(ylabel='SE martensite (%)',title='(a) Reverse conversion during the native C27 cold blow')
-        phase.set_title(phase.get_title(),loc='left',fontsize=10,fontweight='bold')
+        phase.set(ylabel='SE martensite (%)')
+        phase.set_title('(a) Reverse conversion in the C27 cold blow',loc='left',fontsize=10,fontweight='bold')
         phase.legend(loc='upper right',frameon=False)
         mass.plot(t,data['dose_g'],lw=1.9,color=colors['dose'])
         pct = data['dose_percent_after_readiness']
         mass.set(xlabel='Time since start of cold blow (s)',ylabel='Forward CHEX dose (g)',
-                 ylim=(0,1.1*data['dose_g'][-1]),
-                 title=f'(b) Cold-side delivery: {pct:.2f}% of dose after all-node readiness')
-        mass.set_title(mass.get_title(),loc='left',fontsize=10,fontweight='bold')
+                 ylim=(0,1.1*data['dose_g'][-1]))
+        mass.set_title(f'(b) {pct:.2f}% of dose after all nodes reach 1%',loc='left',fontsize=10,fontweight='bold')
         mass.text(deadline-.02,.95,'Latest for full dose\nat 5 g/s',ha='right',va='top',
                   transform=mass.get_xaxis_transform(),color='#333333',fontsize=8.5)
         mass.text(ready-.02,.16,'All nodes at or below 1%',ha='right',va='bottom',
                   transform=mass.get_xaxis_transform(),color=colors['slow'],fontsize=8.5)
         for ax in (phase,mass):
+            ax.axvspan(ready,t[-1],color=colors['slow'],alpha=.08,lw=0)
             ax.axvline(deadline,color='#454545',lw=.9,ls='--')
             ax.axvline(ready,color=colors['slow'],lw=.9,ls='--')
             ax.set_xlim(t[0],t[-1]); ax.grid(axis='y',alpha=.22); ax.set_axisbelow(True)
