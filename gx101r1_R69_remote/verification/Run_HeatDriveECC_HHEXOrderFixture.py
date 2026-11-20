@@ -24,6 +24,7 @@ RUNNER = 'Run_HeatDriveECC_HHEXOrderFixture'
 MODEL = 'ecc_SMA_HHEX_order_fixture'
 STEPS = [.001, .0005]
 ARMS = [('Upstream', 1, True), ('Downstream', 1, False), ('Segmented', 4, True)]
+V2 = 'ecc_sma_hhex_order_fixture_v2_valve_pair'
 DRIVE_TICKS = 3500
 PERIOD_TICKS = 5000
 COUNT = 5
@@ -51,8 +52,9 @@ def enthalpy_temperature(tables, h, pressure):
 
 def checked_inputs(a):
     s=verified(a.registration,a.registration_sha256)
-    if (s['schema']!='ecc_sma_hhex_order_fixture_v1' or s['steps_s']!=STEPS
-            or [(r['name'],r['cells'],r['stock_upstream']) for r in s['arms']]!=ARMS
+    matched_valve=s['schema']==V2
+    if (s['schema'] not in ('ecc_sma_hhex_order_fixture_v1',V2) or s['steps_s']!=STEPS
+            or [(r['name'],r['cells'],r['stock_upstream']) for r in s['arms']]!=(ARMS[:2] if matched_valve else ARMS)
             or s['periods']!=COUNT or s['period_s']!=5 or s['active_window_s']!=[0,3.5]
             or s['active_enthalpy_inversion_min_kg_s']!=.005 or s['observed_boundary_s']!=[25,30]
             or s['production_recovery_allowed'] or s['table4_eligible']):
@@ -77,6 +79,16 @@ def checked_inputs(a):
     nets=[set(q) for q in wire_nets(record(x['e']['thermal_topology']))]
     if not any({hx+':H',link+':B'}<=n for n in nets) or not any({sink+':M',link+':A'}<=n for n in nets):
         raise ValueError('The nominated source link does not join the actual HHEX pipe and sink')
+    if matched_valve:
+        v=s['outlet_valve']
+        tl=record(x['e']['topology'])
+        nets=[set(q) for q in wire_nets(tl,**LIQUID_WIRE)]
+        block=next(q for q in tl['blocks'] if q['block_path']==v['block_path'])
+        if (v['original_time_s']!=26 or v['original_command']!='SMA_L_valve_command' or v['column_one_based']!=6
+                or (v['inlet_port'],v['outlet_port'])!=('B','A')
+                or block['source_file']!='fluids.thermal_liquid.valves.flow_coefficient_valve'
+                or not any({hx+':B',v['block_path']+':B'}<=n for n in nets)):
+            raise ValueError('The V6 fixture must use the original actual stage-3 return valve')
     meta=next(z for z in x['e']['control_volumes']['storage_blocks'] if z['block_path']==hx)
     return s,old,x,(clock,data),row,link,sink,meta
 
@@ -106,6 +118,19 @@ def forcing(s,x,clock,data,stock,sink):
 
 
 def recovery_context(a,s,x):
+    if s['schema']==V2:
+        if a.recovery:
+            raise ValueError('The physical valve pair has its own explicit predecessor')
+        p=s['preceding']
+        e,r,b=(record(p[k]) for k in ('execution','review','binding'))
+        if (not e['collection_complete'] or e['registration_sha256']!=p['registration_sha256']
+                or e['binding_sha256']!=p['binding']['sha256'] or not same_record(r['execution'],p['execution'])
+                or r['matched_fixture_physics_pass']
+                or not all(not q['arms'][1]['checks']['local_stock_and_pipe_ledgers'] for q in r['history'])):
+            raise ValueError('Require the completed original matched fixture and its rejected downstream ledger')
+        keep={q['path']:q['sha256'] for q in (p['execution'],p['binding'],p['review'],b['forcing'])}
+        verify_protected(keep);x['protected'].update(keep)
+        return Path(s['fresh_output_root']),b
     if not a.recovery:
         return Path(s['fresh_output_root']),None
     r=verified(a.recovery,a.recovery_sha256)
@@ -139,7 +164,10 @@ def make_binding(a,s,old,x,source,stock,link,sink,meta,root,original):
              design=old['design'],reference_model=info(Path(x['e']['model_path']),x['e']['model_sha256']),
              library=x['e']['sealed_component_library'],stock=stock,source_pipe=meta,source_link=link,
              forcing=f,forcing_scope=forensics)
-    if original:
+    if s['schema']==V2:
+        row['source_valve_command_sha256']=x['e']['commands'][s['outlet_valve']['original_command']]
+        row['source_forcing_predecessor']=s['preceding']['binding']
+    elif original:
         row['port_recovery']=info(a.recovery,a.recovery_sha256)
     path=root/'binding.json';write(path,row)
     return row,info(path)
@@ -172,8 +200,11 @@ def topology_checks(ex,s):
         pipe=(p+'HHEX:A',p+'HHEX:B')
         chain=chain+[pipe] if z['stock_upstream'] else [pipe]+chain
         # Every source-flow, stock, pipe and passive observation has a measured physical net.
-        wires=[(p+'Inlet:A',p+'Flow:A'),(p+'Flow:B',chain[0][0],p+'inlet_Sensor:A'),
-               (chain[-1][1],p+'Outlet:A',p+'outlet_Sensor:A')]
+        wires=[(p+'Inlet:A',p+'Flow:A'),(p+'Flow:B',chain[0][0],p+'inlet_Sensor:A')]
+        if s['schema']==V2:
+            wires.extend([(chain[-1][1],p+'V6:B',p+'outlet_Sensor:A'),(p+'V6:A',p+'Outlet:A')])
+        else:
+            wires.append((chain[-1][1],p+'Outlet:A',p+'outlet_Sensor:A'))
         wires += [(a[1],b[0]) for a,b in zip(chain,chain[1:])]
         if not all(any(set(pair)<=n for n in nets) for pair in wires):
             raise ValueError('Mismatched fitted liquid route: '+z['name'])
@@ -261,6 +292,9 @@ def audit(a,s,x,stock,meta,root,digest_b):
             or ex['full_network_simulated'] or ex['production_recovery_allowed']
             or ex['simulation_calls']!=2 or sha256(Path(ex['fixture_model']['path']))!=ex['fixture_model']['sha256']):
         raise ValueError('Fixture did not complete its two registered independent cold integrations')
+    if s['schema']==V2 and (not 0.<ex['V6_fixed_observed_opening']<=1. or
+                           ex['V6_source_command_sha256']!=x['e']['commands'][s['outlet_valve']['original_command']]):
+        raise ValueError('Missing original valve opening witness')
     check_producer(RUNNER+'.m',ex['execution_commit'],ex['producer_sha256'])
     binding=verified(root/'binding.json',digest_b)
     f=Path(binding['forcing']['path'])
@@ -282,7 +316,8 @@ def audit(a,s,x,stock,meta,root,digest_b):
             equal_cold_charge_pass=bool(np.ptp(m)<=1e-10 and np.ptp(en)<=1e-5 and np.ptp(v)<=1e-12)))
     pass_=all(r['equal_cold_charge_pass'] and all(all(z['checks'].values()) for z in r['arms']) for r in out)
     effect={}
-    for k,name in enumerate(('Downstream','Segmented'),1):
+    for k,branch in enumerate(s['arms'][1:],1):
+        name=branch['name']
         rows=[]
         for r in out:
             base,candidate=r['arms'][0]['cycles'],r['arms'][k]['cycles']

@@ -2,7 +2,8 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
 % Matched, independent open circuits. Import boundary waveforms, never a state.
     assert(strcmp(version('-release'),'2025b') && ~isfolder(folder));
     reg=read_verified(registration,digest);b=read_verified(binding,binding_sha);
-    assert(strcmp(reg.schema,'ecc_sma_hhex_order_fixture_v1') && ~reg.production_recovery_allowed && ...
+    pair=strcmp(reg.schema,'ecc_sma_hhex_order_fixture_v2_valve_pair');
+    assert((pair || strcmp(reg.schema,'ecc_sma_hhex_order_fixture_v1')) && ~reg.production_recovery_allowed && ...
         ~reg.table4_eligible && strcmp(b.schema,'ecc_sma_hhex_order_bound_inputs_v1') && ...
         strcmp(b.registration.sha256,digest) && isequal(reg.steps_s(:).',[.001 .0005]));
     old=pwd;oldpath=path;v=fullfile(repo,'verification');
@@ -36,6 +37,18 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
             strcmp(get_param(stock,'SourceFile'),'ecc_sma_routed.routed_inventory'));
         src=struct('pipe',pipe,'link',link,'stock',stock,'settings',[source '/SMA_ThermalLiquidSettings'], ...
             'solver',sprintf('%s/Solver\nConfiguration',source));
+        if pair
+            valve=reg.outlet_valve;
+            assert(strcmp(get_param(valve.block_path,'SourceFile'),'fluids.thermal_liquid.valves.flow_coefficient_valve'));
+            src.valve=valve.block_path;
+            w=evalin('base',valve.original_command);
+            assert(isa(w,'timeseries') && size(w.Data,1)==numel(w.Time) && size(w.Data,2)==6);
+            run.V6_source_command_sha256=command_hash(w);
+            assert(strcmp(run.V6_source_command_sha256,b.source_valve_command_sha256));
+            y=interp1(w.Time(:),w.Data(:,valve.column_one_based),valve.original_time_s+[-.1 0 .1]);
+            assert(all(y==y(2)) && y(2)>0 && y(2)<=1,'Require a measured settled valve aperture.');
+            run.V6_fixed_observed_opening=y(2);
+        end
         model='ecc_SMA_HHEX_order_fixture';assert(~bdIsLoaded(model));new_system(model);
         cleanup_model=onCleanup(@() close_system(model,0));
         load_system('fl_lib');load_system('nesl_utility');
@@ -69,6 +82,9 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
             input=Simulink.SimulationInput(model).setModelParameter('CaptureErrors','on');
             names={'fixture_flow','fixture_inlet_T','fixture_wall_T'};
             for k=1:3,input=input.setVariable(names{k},timeseries(data.commands(:,k),t));end
+            if pair
+                input=input.setVariable('fixture_valve_opening',timeseries(repmat(run.V6_fixed_observed_opening,size(t)),t));
+            end
             step_id=sprintf('%04dus',round(step*1e6));
             fprintf('SCIENTIFIC_SEGMENT_START matched_HHEX_order_%s %.1f seconds\n',step_id,stop);
             run.simulation_calls=run.simulation_calls+1;
@@ -126,17 +142,20 @@ function temp_port=assemble(model,arm,g,src)
         'source_type','foundation.enum.constant_controlled.controlled','flow_type','foundation.enum.mass_volumetric_flow.mass', ...
         'power_spec','foundation.enum.power_spec.none','area',num(g.area_m2),'area_unit','m^2');
     simscape.addConnection(inlet,'A',drive,'A');simscape.addConnection(drive,'B',in{:});
-    simscape.addConnection(out{:},sink,'A');
+    if isfield(src,'valve')
+        v=cp(src.valve,'V6');
+        simscape.addConnection(out{:},v,'B');simscape.addConnection(v,'A',sink,'A');
+        command(model,[arm.name '_V6Opening'],'fixture_valve_opening','1',v,sole_input(v));
+    else
+        simscape.addConnection(out{:},sink,'A');
+    end
     simscape.addConnection(sink,'A',settings,only_port(settings));simscape.addConnection(sink,'A',solver,only_port(solver));
     add_block('fl_lib/Thermal/Thermal Sources/Controlled Temperature Source',bath);
     add_block('fl_lib/Thermal/Thermal Elements/Thermal Reference',zero);
     simscape.addConnection(zero,only_port(zero),bath,'A');
     simscape.addConnection(bath,'B',h,'A');simscape.addConnection(h,'B',hx,'H');
     command(model,[arm.name '_InputFlow'],'fixture_flow','kg/s',drive,'M');
-    ports=simscape.connectionPortProperties(inlet);
-    control=ports(arrayfun(@(q) string(q.Type.InterfaceType)=="Input",ports));
-    assert(numel(ports)==2 && isscalar(control),'Expected a single controlled reservoir signal input.');
-    temp_port=char(control.Name);
+    temp_port=sole_input(inlet);
     command(model,[arm.name '_InputTemp'],'fixture_inlet_T','K',inlet,temp_port);
     command(model,[arm.name '_WallTemp'],'fixture_wall_T','K',bath,'S');
     probe(model,arm.name,'inlet',in);probe(model,arm.name,'outlet',out);
@@ -221,6 +240,17 @@ function r=read_verified(p,d),verify(p,d);r=jsondecode(fileread(p));end
 function verify(p,d),assert(strcmp(file_hash(p),d),'Changed input: %s',p);end
 function s=only_port(p),x=simscape.connectionPortProperties(p);assert(isscalar(x));s=x.Name;end
 function a=num(x),a=num2str(x,'%.17g');end
+function name=sole_input(block)
+    ports=simscape.connectionPortProperties(block);
+    control=ports(arrayfun(@(q) string(q.Type.InterfaceType)=="Input",ports));
+    assert(isscalar(control),'Expected one physical signal input: %s',block);
+    name=char(control.Name);
+end
+function h=command_hash(x)
+    d=java.security.MessageDigest.getInstance('SHA-256');
+    d.update(typecast(double(x.Time(:)),'uint8'));d.update(typecast(double(x.Data(:)),'uint8'));
+    h=upper(reshape(dec2hex(typecast(d.digest(),'uint8'),2).',1,[]));
+end
 function restore(p,n),cd(p);path(n);end
 function h=file_hash(p)
     f=fopen(p,'rb');assert(f>=0);cl=onCleanup(@() fclose(f));
