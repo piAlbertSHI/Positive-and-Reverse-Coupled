@@ -357,8 +357,8 @@ def solve(data,p,substeps):
         temperatures_range[1]=max(temperatures_range[1],float(temps.max()))
         max_closure=max(max_closure,peak(ft.sum(1)+st.sum(1)-direct-additional))
         run[k,:,0:2]=np.column_stack((temps[:,:N].mean(1),temps[:,N:].mean(1)))
-    if max_phase_error>1e-5 or max_q_error>1e-2 or max_closure>1e-8:
-        raise ValueError(f'Local control or energy replay mismatch: phase {max_phase_error:g}; W {max_q_error:g}; J {max_closure:g}')
+    if max_closure>1e-8:
+        raise ValueError(f'Local thermal perturbation ledger did not close: {max_closure:g} J')
     return phase,run,dict(substeps=substeps,actual_observed_phase_max_difference=max_phase_error,
         actual_observed_constitutive_W_max_difference=max_q_error,incremental_heat_ledger_max_residual_J=max_closure,
         max_perturbation_to_native_liquid_K=max_delta,solid_temperature_range_K=temperatures_range,
@@ -412,10 +412,15 @@ def main(a):
             np.max(DT*x['g'].sum(1)/p['capacity'][:N])>=1. or
             peak(p['capacity']-x['observed_solid_capacity_J_per_K'])>1e-12):
         raise ValueError('Incorrect physical solid capacity or explicit heat-stencil scale')
-    phase16,temp16,b16=solve(x,p,16)
     phase32,temp32,b32=solve(x,p,32)
-    q16=summarize(x,phase16);q32=summarize(x,phase32)
-    diff=peak(phase16-phase32)
+    if (b32['actual_observed_phase_max_difference']>1e-5 or
+            b32['actual_observed_constitutive_W_max_difference']>1e-2):
+        raise ValueError('The native 32-substep material replay differs from the observed control')
+    # A different discretization does not represent the native heat trace bit-for-bit.
+    # Test stability of the intervention, not identity to the 32-substep forcing.
+    phase64,temp64,b64=solve(x,p,64)
+    q32=summarize(x,phase32)
+    diff=peak(phase64-phase32)
     if diff>1e-4:
         raise ValueError(f'The two reduced-phase resolutions do not agree: {diff:g}')
     readback=packet['cases']['downstream_C2']['SE_blow_phase_timing']['4']
@@ -429,8 +434,10 @@ def main(a):
             row[f'optimistic_time_margin_for_{tag}_readiness_s']=None if ready is None else latest-ready
     verify_protected(protected)
     payload=dict(schema='ecc_sma_observed_cold_half_thermal_intervention_v1',execution_commit=tag,producer=code,
-        source=s,sequencing=a.sequencing,model=model,workspace=workspace,readback_scope=scope,phase_resolution=[b16,b32],
-        peak_phase_difference=diff,peak_temperature_difference_K=peak(temp16-temp32),arms=q32,
+        source=s,sequencing=a.sequencing,model=model,workspace=workspace,readback_scope=scope,phase_resolution=[b32,b64],
+        source_material_discretization=32,refinement_evaluates_only_sensitivity_to_material_subdivision=True,
+        peak_phase_difference=diff,peak_temperature_difference_K=peak(temp64-temp32),arms=q32,
+        refined_arms=summarize(x,phase64),
         arm_treatments=list(NAMES),first_actual_SE_piston_motion_s=readback['first_measured_piston_motion_s'],
         latest_optimistic_SE_readiness_for_dose_s=latest,
         thermal_approximation='observed native mass, hydrodynamics and nonconstitutive SE heat history held; '
