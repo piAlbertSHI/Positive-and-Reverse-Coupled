@@ -113,15 +113,20 @@ def arm_packets(e, folder, start, stop):
         raise ValueError('Precise native observation groups are required')
     full = {}
     t = None
-    for p in e['packets'].values():
+    max_clock_roundoff = {}
+    for name in ('storage', 'drive', 'sources', 'workspace'):
+        p = e['packets'][name]
+        max_clock_roundoff[name] = 0.
         for k, row in observed(folder, p).items():
             clock = row['time_s']
             checked_slice(clock, start, stop)
-            if k in full or (t is not None and not np.array_equal(t, clock)):
-                raise ValueError('Overlapping or asynchronous observation groups')
+            if k in full:
+                raise ValueError('Overlapping observation groups')
+            if t is None:
+                t = clock  # Actual Simscape once-per-tick storage clock for the balances.
+            max_clock_roundoff[name] = max(max_clock_roundoff[name], peak(t-clock))
             full[k] = row
-            t = clock
-    return t, full
+    return t, full, max_clock_roundoff
 
 
 def first_sample(data):
@@ -203,14 +208,15 @@ def review(arm, folder, s, digest, context, prior, anchor):
         raise ValueError('Require the same commands in an independent MATLAB process')
     if arm == 'resume' and e['process_pid'] == prior['process_pid']:
         raise ValueError('Cut and resume must use different MATLAB processes')
-    t, full = arm_packets(e, folder, start, stop)
+    t, full, roundoff = arm_packets(e, folder, start, stop)
     entry = compare_packet(context['full'], first_sample(full), start, start) if start == 20000 else None
     same = compare_packet(anchor['data'], full, start, stop, reference_origin=20000) if anchor else None
     phys = window_physics(context, full, t, s['min_stage1_peak_abs_flow_kg_s'])
     passed = (entry is None or exact(entry)) and (same is None or exact(same)) and all(phys['checks'].values())
     r = dict(schema='ecc_sma_routed_warm_handoff_readback_v1', arm=arm, execution=info(x, digest_x),
              process_pid=e['process_pid'], registration_sha256=digest, absolute_ticks=[start, stop],
-             samples=len(t), entry_against_cold_C2_terminal=entry, trajectory_against_warm_anchor=same, physics=phys,
+             samples=len(t), max_native_clock_roundoff_from_storage_s=roundoff,
+             entry_against_cold_C2_terminal=entry, trajectory_against_warm_anchor=same, physics=phys,
              sim_wall_s=e['sim_wall_s'], vendor_wall_s=e['vendor_wall_s'],
              scope_pass=passed, may_test_candidate_in_next_arm=False, production_recovery_allowed=False)
     if arm == 'cut':
@@ -248,20 +254,53 @@ def launch(matlab, root, arm, args):
     return receipt
 
 
+def read_recoverable_anchor(root, registration_info, path, digest):
+    s = verified(path, digest)
+    prior_path = root/'handoff_result.json'
+    original = verified(prior_path, s['original_result_sha256'])
+    if (s['schema'] != 'ecc_sma_routed_warm_clock_readback_recovery_v1'
+            or s['remaining_arms'] != ['cut', 'resume'] or s['anchor_rerun_allowed']
+            or s['production_recovery_allowed'] or s['registration_sha256'] != registration_info['sha256']
+            or not same_record(original['registration'], registration_info)
+            or original['same_model_split_pass'] or original['completed'] or len(original['attempted']) != 1
+            or {p.name for p in root.iterdir()} != {'anchor', 'anchor_stdout.log', 'handoff_result.json'}
+            or (root/'anchor'/'independent_review.json').exists()):
+        raise ValueError('Cannot resume this preregistered readback failure')
+    x, = original['attempted']
+    expected = dict(path=root/'anchor'/'execution.json', sha256=s['anchor_execution_sha256'])
+    if (x['arm'] != 'anchor' or x['process_exit'] != 0 or not x['completed']
+            or not same_record(x['execution'], expected) or not same_record(x['terminal'], expected)
+            or sha256(root/'anchor_stdout.log') != x['logfile']['sha256']
+            or record(expected)['process_pid'] != s['anchor_pid']):
+        raise ValueError('Original anchor is not a completed immutable MATLAB execution')
+    return dict(x, reused_completed_execution=True)
+
+
 def main(a):
     s = registration(a.registration, a.registration_sha256)
     root = Path(s['fresh_output_root'])
     ctx = source_context(s)
-    root.mkdir()  # No reuse, even if the other paths still match.
-    result = dict(schema='ecc_sma_routed_warm_handoff_result_v1', registration=info(a.registration,a.registration_sha256),
+    reg_info = info(a.registration, a.registration_sha256)
+    recovery = getattr(a, 'clock_readback_recovery', None)
+    if recovery:
+        recovered = read_recoverable_anchor(root, reg_info, recovery, a.clock_readback_recovery_sha256)
+        out = root/'handoff_result_after_clock_readback.json'
+    else:
+        root.mkdir()
+        recovered = None
+        out = root/'handoff_result.json'
+    result = dict(schema='ecc_sma_routed_warm_handoff_result_v1', registration=reg_info,
                   anchor_itself_starts_from_20_s_OP=True, attempted=[], completed=[], same_model_split_pass=False,
                   periodic_gate_evaluated=False, production_recovery_allowed=False, Table4_eligible=False)
+    if recovery:
+        result['recovery_registration'] = info(recovery, a.clock_readback_recovery_sha256)
     anchor = prior = None
     bpath = root/'cut'/'independent_review.json'
     try:
         for arm in ARMS:
             b = (bpath, sha256(bpath)) if arm == 'resume' else ('', '')
-            receipt = launch(a.matlab, root, arm, (REPO, a.registration, a.registration_sha256, root, arm, *b))
+            receipt = recovered if arm == 'anchor' and recovered else launch(
+                a.matlab, root, arm, (REPO, a.registration, a.registration_sha256, root, arm, *b))
             result['attempted'].append(receipt)
             if not receipt['completed']:
                 raise ValueError(f'{arm}: MATLAB exited without a qualifying execution (see captured terminal and log)')
@@ -277,7 +316,6 @@ def main(a):
         result['protected_inputs_unchanged'] = True
     except Exception:
         result['failure'] = traceback.format_exc()
-    out = root/'handoff_result.json'
     write(out, result)
     print('FINAL_JSON=' + json.dumps(info(out) | {'same_model_split_pass': result['same_model_split_pass']}))
     return 0 if result['same_model_split_pass'] else 2
@@ -288,6 +326,10 @@ if __name__ == '__main__':
     p.add_argument('--registration', type=Path, required=True)
     p.add_argument('--registration-sha256', required=True)
     p.add_argument('--matlab', type=Path, required=True)
+    p.add_argument('--clock-readback-recovery', type=Path)
+    p.add_argument('--clock-readback-recovery-sha256')
     args = p.parse_args()
+    if bool(args.clock_readback_recovery) != bool(args.clock_readback_recovery_sha256):
+        p.error('Specify the clock readback recovery plan AND its exact digest')
     args.registration = args.registration.resolve(strict=True)
     raise SystemExit(main(args))

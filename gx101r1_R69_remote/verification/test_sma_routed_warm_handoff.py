@@ -11,6 +11,27 @@ import Run_HeatDriveECC_SMARoutedWarmHandoff as m
 
 
 class WarmHandoffTests(unittest.TestCase):
+    def test_independent_absolute_clock_satisfies_registered_ulp_criterion(self):
+        t = np.arange(20000, 20003)*m.DT
+        workspace_time = t.copy()
+        workspace_time[1] = np.nextafter(t[1], np.inf)
+        packets = {k: dict(group=k, columns=1) for k in m.GROUPS}
+
+        def read(_, p):
+            g = p['group']
+            return {(g, 'trace'): dict(time_s=workspace_time if g == 'workspace' else t,
+                                     unit='K', values=np.zeros((3, 1)))}
+
+        with (patch.object(m, 'GROUPS', dict.fromkeys(packets, 1)),
+              patch.object(m, 'observed', side_effect=read)):
+            actual, data, roundoff = m.arm_packets({'packets': packets}, Path('.'), 20000, 20002)
+            self.assertIs(actual, t)
+            self.assertIs(data['workspace', 'trace']['time_s'], workspace_time)
+            self.assertEqual(roundoff['workspace'], np.spacing(t[1]))
+            workspace_time[1] = t[1]+.0001
+            with self.assertRaisesRegex(ValueError, 'Missing, duplicate, or shifted'):
+                m.arm_packets({'packets': packets}, Path('.'), 20000, 20002)
+
     def test_include_both_cut_boundaries_and_signed_zero(self):
         key = ('stock', 'temperature')
         start = 20000
