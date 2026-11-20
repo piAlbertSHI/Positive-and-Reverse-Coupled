@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from xml.etree import ElementTree as ET
@@ -56,6 +57,23 @@ def prerequisites(a):
     e=record(r['parent_C1_execution']);g=record(r['parent_C1_readback'])
     linked=record(r['fixture_receipt'] | {'path':REPO/r['fixture_receipt']['repo_path']})
     keep={str(Path(root['path'])/name):digest for root in linked['runs'] for name,digest in root['key_sha256'].items()}
+    if 'reuse_staged_model' in r:
+        z=r['reuse_staged_model'];reg=z['previous_registration']
+        previous=verified(REPO/reg['repo_path'],reg['sha256'])
+        unrun=record(z['previous_execution']);outcome=record(z['previous_result'])
+        fixed={k:v for k,v in r.items() if k not in ('reuse_staged_model','fresh_output_root')}
+        if (fixed!={k:v for k,v in previous.items() if k!='fresh_output_root'}
+                or unrun['cycle_registration_sha256']!=reg['sha256'] or unrun['simulation_calls']!=0
+                or unrun['collection_complete'] or unrun['physics_completed']
+                or outcome['matlab_exit']!=1 or outcome['candidate_written'] or outcome['C1_scope_pass']
+                or not same_record(outcome['execution'],z['previous_execution'])
+                or not same_record(z['model'],{'path':unrun['model_path'],'sha256':unrun['model_sha256']})
+                or Path(z['model']['path']).resolve().parent!=Path(previous['fresh_output_root']).resolve()
+                or Path(r['fresh_output_root']).resolve()==Path(previous['fresh_output_root']).resolve()):
+            raise ValueError('The reused file is not the exact original unintegrated model')
+        for item in (z['model'],z['previous_execution'],z['previous_result'],outcome['logfile'],
+                     unrun['topology'],unrun['thermal_topology']):
+            keep[item['path']]=item['sha256']
     for item in (r['coupled_screen'],si['V6_readback'],r['parent_C1_execution'],r['parent_C1_readback'],*e['packets'].values()):
         keep[item['path']]=item['sha256']
     verify_protected(keep);x['protected'].update(keep)
@@ -101,7 +119,7 @@ def expected_liquid_nets(original, edit):
 
 
 def protected_xml(path):
-    """Only root Connection lines and editor layout are excluded."""
+    """Compare scientific XML, not regenerated save metadata or named property order."""
     root_name='simulink/systems/system_root.xml'
     with ZipFile(path) as z:
         names=[n for n in z.namelist() if (n.startswith('simulink/systems/') and n.endswith(('.xml','.rels')))
@@ -121,6 +139,24 @@ def protected_xml(path):
                         for q in list(parent):
                             if q.tag=='P' and q.get('Name') in ('ZOrder','Points'):
                                 parent.remove(q)
+            elif name=='simulink/blockdiagram.xml':
+                for owner in r.iter('UserParameters'):
+                    checksum=owner.find("P[@Name='PhysicalModelingChecksum']")
+                    if checksum is not None and re.fullmatch(r'[0-9]+',checksum.text or ''):
+                        checksum.text='REGENERATED_CONNECTION_CHECKSUM'
+                for owner in r.iter('ConfigManagerSettings'):
+                    revision=owner.find("P[@Name='ModelVersionFormat']")
+                    if revision is not None and re.fullmatch(r'%<AutoIncrement:[0-9]+\.[0-9]+>',revision.text or ''):
+                        revision.text='%<AutoIncrement:SAVE_REVISION>'
+            elif name=='simulink/configSet0.xml':
+                for obj in r.iter('Object'):
+                    if obj.get('ClassName')=='simmechanics.DiagnosticsConfigSet':
+                        slots=[j for j,k in enumerate(obj) if k.tag=='P' and k.get('Name','').startswith('SimMechanics')]
+                        fields=sorted((obj[j] for j in slots),key=lambda k:k.get('Name'))
+                        if len({k.get('Name') for k in fields})!=len(fields):
+                            raise ValueError('Duplicate named diagnostic property')
+                        for j,k in zip(slots,fields):
+                            obj[j]=k
             text=ET.canonicalize(ET.tostring(r,encoding='unicode'),strip_text=True)
             result[name]=hashlib.sha256(text.encode()).hexdigest()
     return result
@@ -130,6 +166,9 @@ def model_checks(a,r,screen,x,parent,e):
     output=Path(r['fresh_output_root']).resolve()
     model=Path(e['model_path']).resolve()
     proto=Path(parent['model_path']).resolve()
+    reuse=r.get('reuse_staged_model')
+    model_admitted=(same_record(reuse['model'],{'path':e['model_path'],'sha256':e['model_sha256']})
+                    if reuse else model==output/proto.name)
     if (e['schema']!=RUN_SCHEMA or e['cycle_registration_sha256']!=a.registration_sha256
             or e['window_s']!=r['window_s'] or e['registration_sha256']!=parent['registration_sha256']
             or e['upstream_C1_execution_sha256']!=r['parent_C1_execution']['sha256']
@@ -142,7 +181,8 @@ def model_checks(a,r,screen,x,parent,e):
             or e['pump_power_spec']!=parent['pump_power_spec'] or e['retained_public_targets']!=parent['retained_public_targets']
             or e['control_volumes']!=parent['control_volumes'] or e['rate_limited']!=parent['rate_limited']
             or e['sealed_component_library']!=parent['sealed_component_library'] or e['return_observation']!=RETURN
-            or model!=output/proto.name or sha256(model)!=e['model_sha256'] or e['model_sha256']==parent['model_sha256']
+            or not model_admitted or bool(e.get('reused_unintegrated_model',False))!=bool(reuse)
+            or sha256(model)!=e['model_sha256'] or e['model_sha256']==parent['model_sha256']
             or e['simulation_input_overrides']!=['StopTime=10','CaptureErrors=on','SaveFinalState=on',
                                                   'SaveOperatingPoint=on','FinalStateName=routed_pending_terminal']):
         raise ValueError('The attempted relocation changed something outside the registered setup')

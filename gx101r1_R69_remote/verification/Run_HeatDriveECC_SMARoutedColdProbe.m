@@ -28,7 +28,7 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
         'window_s',[0 d.stop_s],'reference_execution_sha256',d.reference.sha256, ...
         'full_state_imported_or_saved',false,'collection_complete',false,'physics_completed',false, ...
         'restart_eligible',false,'Table4_eligible',false,'simulation_calls',0,'failure','');
-    whole=nargin>=6;two=nargin==7;held=two || downstream;
+    whole=nargin>=6;two=nargin==7;held=two || downstream;reuse=false;
     stop=d.stop_s;result_name='routed_prefix_execution.json';out=[];
     if whole
         stop=10;result_name='routed_cycle_execution.json';
@@ -79,9 +79,21 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
             library(plan.component_library.path,plan.component_library.sha256);
             if downstream
                 run.source_model=struct('path',target,'sha256',run.model_sha256);
-                target=fullfile(folder,[model '.slx']);assert(~isfile(target));
-                copyfile(run.source_model.path,target);verify(target,run.source_model.sha256);
+                reuse=isfield(relocation,'reuse_staged_model');
+                if reuse
+                    saved=relocation.reuse_staged_model;
+                    prior=read_verified(saved.previous_execution.path,saved.previous_execution.sha256);
+                    assert(prior.simulation_calls==0 && ~prior.physics_completed && ~prior.collection_complete && ...
+                        strcmpi(char(java.io.File(prior.model_path).getCanonicalPath()), ...
+                            char(java.io.File(saved.model.path).getCanonicalPath())) && ...
+                        strcmp(prior.model_sha256,saved.model.sha256));
+                    target=saved.model.path;verify(target,saved.model.sha256);run.model_sha256=saved.model.sha256;
+                else
+                    target=fullfile(folder,[model '.slx']);assert(~isfile(target));
+                    copyfile(run.source_model.path,target);verify(target,run.source_model.sha256);
+                end
                 run.model_path=target;
+                run.reused_unintegrated_model=reuse;
             end
         else
             target=fullfile(folder,[model '.slx']);copyfile(ref.model_path,target);
@@ -100,14 +112,19 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
             assert(isequaln(run.commands,prefix.commands) && strcmp(run.pump_power_spec,prefix.pump_power_spec));
             if two,assert(isequaln(run.commands,c1.commands));end
             actual=Export_HeatDriveECC_TLConnectivity(model);
-            assert(isequal(root_nets(after),root_nets(actual)));
+            if ~reuse,assert(isequal(root_nets(after),root_nets(actual)));end
             if downstream
-                expected=apply_screened_relocation(model,actual,screen.root_edit_contract);
-                after=Export_HeatDriveECC_TLConnectivity(model);
+                if reuse
+                    expected=apply_screened_relocation(model,after,screen.root_edit_contract,false);
+                    after=actual;
+                else
+                    expected=apply_screened_relocation(model,actual,screen.root_edit_contract,true);
+                    after=Export_HeatDriveECC_TLConnectivity(model);
+                end
                 assert(isequal(root_nets(after),expected),'Unexpected root net membership after relocation.');
                 tfile=fullfile(folder,'routed_tl_topology.json');write_json(tfile,after);
                 run.topology=struct('path',tfile,'sha256',file_hash(tfile));
-                save_system(model,target);run.model_sha256=file_hash(target);
+                if ~reuse,save_system(model,target);run.model_sha256=file_hash(target);end
                 existing=find_system(model,'LookUnderMasks','all','BlockType','ToWorkspace', ...
                     'VariableName',relocation.return_observation);
                 assert(isscalar(existing) && ~ismember(relocation.return_observation,s.workspace_signals));
@@ -345,7 +362,7 @@ function [parent,screen]=downstream_entry(repo,r,folder)
         screen.root_edit_contract.no_source_block_or_stock_recipe_changes && ~screen.production_recovery_allowed);
 end
 
-function expected=apply_screened_relocation(model,tl,edit)
+function expected=apply_screened_relocation(model,tl,edit,perform_edit)
     [old,vertices]=root_nets(tl);
     prior=canonical_nets(edit.previous_root_nets);next=canonical_nets(edit.target_root_nets);
     assert(numel(prior)==3 && numel(next)==3 && ...
@@ -353,9 +370,12 @@ function expected=apply_screened_relocation(model,tl,edit)
     for i=1:numel(prior)
         hit=find(cellfun(@(n)isequal(n,prior{i}),old));
         assert(isscalar(hit),'The screened root terminals changed.');
-        detach(handles(vertices,prior{i}));old(hit)=[];
+        if perform_edit,detach(handles(vertices,prior{i}));end
+        old(hit)=[];
     end
-    for i=1:numel(next),reconnect(model,handles(vertices,next{i}));end
+    if perform_edit
+        for i=1:numel(next),reconnect(model,handles(vertices,next{i}));end
+    end
     expected=canonical_nets([old;next]);
 end
 

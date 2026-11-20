@@ -48,6 +48,24 @@ class DownstreamColdC1Tests(unittest.TestCase):
             self.assertEqual(protected_xml(a),protected_xml(b))
             self.assertNotEqual(protected_xml(a),protected_xml(c))
 
+    def test_registered_save_metadata_does_not_hide_diagnostic_value_change(self):
+        def write(p,checksum,ver,fields):
+            with ZipFile(p,'x') as z:
+                z.writestr('simulink/systems/system_root.xml','<System/>')
+                z.writestr('simulink/configSet0.xml','<ConfigSet><Object ClassName="simmechanics.DiagnosticsConfigSet">'+
+                    ''.join(f'<P Name="SimMechanics{k}">{v}</P>' for k,v in fields)+'</Object></ConfigSet>')
+                z.writestr('simulink/blockdiagram.xml',f'<Model><UserParameters><P Name="PhysicalModelingChecksum">'
+                    f'{checksum}</P><P Name="PhysicalModelingParameterChecksum">99</P></UserParameters>'
+                    f'<ConfigManagerSettings><P Name="ModelVersionFormat">%&lt;AutoIncrement:{ver}&gt;</P>'
+                    '</ConfigManagerSettings></Model>')
+        with tempfile.TemporaryDirectory() as tmp:
+            a,b,c=(Path(tmp)/f'{j}.slx' for j in 'abc')
+            write(a,1,'1.14',[('Frame','warning'),('Rigid','error')])
+            write(b,2,'1.15',[('Rigid','error'),('Frame','warning')])
+            write(c,2,'1.15',[('Rigid','none'),('Frame','warning')])
+            self.assertEqual(protected_xml(a),protected_xml(b))
+            self.assertNotEqual(protected_xml(a),protected_xml(c))
+
 
 if __name__=='__main__':
     unittest.main()
