@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 
 from Analyze_HeatDriveECC_HHEXStageSequencing import face_integrals, phase_dose, sustained_index
+from Audit_HeatDriveECC_C200PhaseSequence import phase_flow
 
 
 class HHEXStageSequencingTests(unittest.TestCase):
@@ -31,6 +32,18 @@ class HHEXStageSequencingTests(unittest.TestCase):
         self.assertFalse(mean['enough_for_registered_face_dose_at_frozen_readiness'])
         self.assertIsNone(worst['first_sustained_ready_absolute_s'])
         self.assertEqual(worst['optimistic_remaining_mass_kg_at_existing_cap'],0.)
+
+    def test_c200_positive_transport_keeps_backflow_separate(self):
+        t=np.arange(5,dtype=float)
+        phase=np.array([[.1,.1],[.05,.1],[.004,.008],[.003,.017],[0.,0.]])
+        q=np.array([99.,.004,-.001,.004,.004])
+        s=phase_flow(t,phase,q,stage=4,phase_limit=.011,original_target=.0032)
+        self.assertEqual(s['material_inlet_flow_onset_s'],1.)
+        self.assertAlmostEqual(s['positive_inlet_mass_kg'],.012)
+        self.assertAlmostEqual(s['signed_inlet_mass_kg'],.011)
+        self.assertEqual(s['stage_readiness']['mean']['first_sustained_ready_absolute_s'],2.)
+        self.assertAlmostEqual(s['stage_readiness']['mean']['positive_inlet_mass_before_readiness_fraction'],1/3)
+        self.assertIsNone(s['stage_readiness']['worst_node']['first_sustained_ready_absolute_s'])
 
 
 if __name__=='__main__':
