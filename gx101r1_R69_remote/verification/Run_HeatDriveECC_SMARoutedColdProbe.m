@@ -65,13 +65,13 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
         else
             target=fullfile(folder,[model '.slx']);copyfile(ref.model_path,target);
         end
-        load_inputs(v,s,ref,target,folder);
+        Load_HeatDriveECC_SMARoutedRuntime(v,s,ref,target,folder);
         if two,addpath(fileparts(target),'-begin');end
         load_system(target);cleanup_model=onCleanup(@() close_system(model,0));
         assert(strcmpi(get_param(model,'FileName'),char(java.io.File(target).getCanonicalPath())));
         run.numerics=Configure_HeatDriveECC_NativeConsistencyProbe(model,'inherited');
         assert(isequaln(run.numerics.after,ref.execution_numerics));
-        run.commands=check_commands(model,ref.two_cycle_program.existing_input_horizons_s);
+        run.commands=Read_HeatDriveECC_SMARoutedCommands(model,ref.two_cycle_program.existing_input_horizons_s);
         run.material_law_changed=false;run.control_program_changed=false;
         pump=[model '/SMA Pressure Source (TL)'];
         run.pump_power_spec=get_param(pump,'power_spec');
@@ -100,7 +100,8 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
             after=Export_HeatDriveECC_TLConnectivity(model);
             assert(isequal(root_nets(after),expected),'Unexpected edits to compiled liquid nets.');
             assert(strcmp(get_param(pump,'power_spec'),run.pump_power_spec));
-            assert(isequaln(run.commands,check_commands(model,ref.two_cycle_program.existing_input_horizons_s)));
+            assert(isequaln(run.commands,Read_HeatDriveECC_SMARoutedCommands(model, ...
+                ref.two_cycle_program.existing_input_horizons_s)));
             run.edits=changed;
             tfile=fullfile(folder,'routed_tl_topology.json');write_json(tfile,after);
             run.topology=struct('path',tfile,'sha256',file_hash(tfile));
@@ -316,59 +317,6 @@ function c=routed_inventory(c,d,edits)
     c.type_counts=[46 0 4 46];
     c.storage_formulation='endpoint_inventory_distributed_SMA_routed_stocks';
     assert(isempty(c.endpoint_buffer_paths) && numel(c.storage_paths)==96);
-end
-
-function load_inputs(v,s,ref,model_path,folder)
-    plan=read_verified(s.blow_plan_path,s.blow_plan_sha256);
-    prior=read_verified(s.r8_execution_path,s.r8_execution_sha256);
-    for r=plan.original_sources(:).',verify(r.path,r.sha256);end
-    for r=plan.component_dependencies(:).'
-        verify(r.path,r.sha256);library(r.library_path,r.library_sha256);
-    end
-    pkg=fullfile(v,'simscape_SE_compliant_piston','+ecc_se_compliance');
-    verify(fullfile(pkg,'interlocked_drive.ssc'),prior.valve_interlock_sha256);
-    verify(fullfile(pkg,'compliant_piston.ssc'),prior.piston_sha256);
-    library(prior.component_library_path,prior.component_library_sha256);
-    lib=ref.rate_limited.library_path;
-    verify(fullfile(fileparts(lib),'+ecc_se_rate','damped_piston.ssc'),ref.rate_limited.source_sha256);
-    library(lib,ref.rate_limited.library_sha256);
-    verify(plan.workspace_path,plan.workspace_sha256);raw=load(plan.workspace_path);
-    for name=fieldnames(raw).'
-        x=raw.(name{1});
-        assert(~isa(x,'Simulink.op.ModelOperatingPoint') && ~isa(x,'Simulink.SimulationOutput'));
-        if isa(x,'simscape.op.OperatingPoint'),assert(~hasPrivateData(x));end
-        assignin('base',name{1},x);
-    end
-    opts=fullfile(plan.source_root,'CV_options.mat');verify(opts,plan.source_options_sha256);
-    raw=load(opts,'options');options=raw.options;options.model_path=model_path;
-    options.outputs_dir=folder;options.report_path=fullfile(options.outputs_dir,'diagnostic_report.txt');
-    assignin('base','EIGHTH_ROUND_OPTIONS',options);
-    r=read_verified(s.matched_precharge_path,s.matched_precharge_sha256);
-    t=(0:10000)'*.001;u=zeros(numel(t),7);
-    assert(isequal([r.velocity_programs.start_s],[3.5 8.5]));
-    for k=1:2
-        p=r.velocity_programs(k);x=t-p.start_s;
-        u(:,1)=u(:,1)+interp1(p.knot_local_time_s(:),p.requested_signed_velocity_m_s(:),x,'linear',0.);
-        f=max(0.,min(1.,min(x/r.two_openings_s(1),(1.5-x)/r.two_openings_s(2))));
-        u(:,3*k-1:3*k+1)=repmat(f,1,3);
-    end
-    assert(all(u(1,:)==0) && all(u(end,:)==0));
-    names=[{'SE_compliant_requested_velocity'},arrayfun(@(k)sprintf('SE_PhaseSynchronousValve_%d',k),1:6,'UniformOutput',false)];
-    for k=1:numel(names),assignin('base',names{k},timeseries([u(:,k);u(2:end,k)],(0:20000)'*.001));end
-end
-
-function cmds=check_commands(model,horizons)
-    b=find_system(model,'LookUnderMasks','all','FollowLinks','on','BlockType','FromWorkspace');
-    names=unique(cellfun(@(k)get_param(k,'VariableName'),b,'UniformOutput',false));
-    assert(isequal(sort(names(:)),sort(fieldnames(horizons))));
-    cmds=struct();
-    for k=1:numel(names)
-        n=names{k};x=evalin('base',n);assert(isa(x,'timeseries'));
-        assert(isequal([x.Time(1) x.Time(end)],horizons.(n)(:).'));
-        d=java.security.MessageDigest.getInstance('SHA-256');
-        d.update(typecast(double(x.Time(:)),'uint8'));d.update(typecast(double(x.Data(:)),'uint8'));
-        cmds.(n)=upper(reshape(dec2hex(typecast(d.digest(),'uint8'),2).',1,[]));
-    end
 end
 
 function [expected,receipt]=apply_routes(model,before,d,src)
