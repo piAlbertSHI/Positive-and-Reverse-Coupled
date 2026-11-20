@@ -32,8 +32,10 @@ function record=Run_HeatDriveECC_SMAInlineBFixture(repo,registration,digest,fold
         cleanup_original=onCleanup(@() close_system(original,0));
         settings=[original '/SMA_ThermalLiquidSettings'];
         assert(strcmp(get_param(settings,'SourceFile'),'foundation.thermal_liquid.utilities.thermal_liquid_settings'));
+        load_system('nesl_utility');
         source_solver=sprintf('%s/Solver\nConfiguration',original);
-        assert(strcmp(get_param(source_solver,'MaskType'),'Solver Configuration'));
+        link=regexprep(get_param(source_solver,'ReferenceBlock'),'\s+',' ');
+        assert(strcmp(link,'nesl_utility/Solver Configuration'),'Unexpected solver library reference: %s',link);
         record.fluid_settings=actual_settings(settings,ref);
         build=fullfile(folder,'component_build');pkg=fullfile(build,'+ecc_sma_inline');mkdir(pkg);
         component=fullfile(repo,'verification','simscape_SMA_inline','+ecc_sma_inline','passive_inline_chamber.ssc');
