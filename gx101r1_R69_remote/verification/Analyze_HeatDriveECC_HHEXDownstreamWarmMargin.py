@@ -10,7 +10,7 @@ from Run_HeatDriveECC_SMARoutedWarmC3 import local_cycle, mechanism_context
 from Run_HeatDriveECC_SMARoutedWarmHandoff import exact, info, record, same_record, sha256, verify_protected
 
 
-def main(a):
+def observed_cases(a):
     r,_,_,x,old,c1=verified_sources(a)
     result_at=info(a.post_exit,a.post_exit_sha256)
     result=record(result_at)
@@ -28,25 +28,32 @@ def main(a):
             or not exact_entry(proof['exact_C1_terminal_entry'],501,
                                record(e['entry_readback'])['physical_window']['checks'])):
         raise ValueError('Require the intended independently read-back C2, without exported state')
+    former,template,plan,_,_,_,_,_=mechanism_context(old,x)
+    upstream_clock=next(iter(x['groups']['native'].values()))['time_s'][10000:20001]
+    t,_,_,shifted,now=cycle_view(x,c1,template,e,Path(proof['source']['path']))
+    before=local_cycle(x,common_rows(x,c1['data']),0,0,shifted)
+    keep=(result_at,proof_at,result['terminal_decision'],result['cycle_diagnostics'],proof['source'],e['entry_readback'],
+          *e['packets'].values())
+    protected=x['protected']|{k['path']:k['sha256'] for k in keep}
+    cases={'upstream_C2':(former,upstream_clock), 'downstream_C1':(before,c1['t']), 'downstream_C2':(now,t)}
+    return result_at,report,protected,x['design'],plan,cases
+
+
+def main(a):
+    result_at,report,protected,_,_,cases=observed_cases(a)
     head=commit()
     producer=info(Path(__file__))
     check_producer(Path(__file__).name,head,producer['sha256'])
     source=info(Path(phase_margin.__code__.co_filename))
     check_producer(Path(source['path']).name,head,source['sha256'])
-    former,template,_,_,_,_,_,_=mechanism_context(old,x)
-    upstream_clock=next(iter(x['groups']['native'].values()))['time_s'][10000:20001]
-    t,_,_,shifted,now=cycle_view(x,c1,template,e,Path(proof['source']['path']))
-    before=local_cycle(x,common_rows(x,c1['data']),0,0,shifted)
     rows={}
-    for name,d,clock in (('upstream_C2',former,upstream_clock),('downstream_C1',before,c1['t']),('downstream_C2',now,t)):
+    for name,(d,clock) in cases.items():
         numbers=phase_margin(d,clock)
         cooling=report['C2_cooling_comparisons'][name]
         if numbers['observed_SMA_new_cooling_maximum_xM']!=cooling['SMA_new_cooling_max_mean_xM']:
             raise ValueError('New-cooling window does not match the independently read-back observations')
         rows[name]=dict(phase=numbers,measured_HHEX_return=cooling)
-    keep=(result_at,proof_at,result['terminal_decision'],result['cycle_diagnostics'],proof['source'],e['entry_readback'],
-          *e['packets'].values())
-    verify_protected(x['protected']|{k['path']:k['sha256'] for k in keep})
+    verify_protected(protected)
     write(a.output,dict(schema='ecc_sma_hhex_downstream_warm_phase_margin_v1',post_exit_source=result_at,
         analyzer_commit=head,analyzer=producer,phase_inversion_source=source,cycles=rows,simulation_calls=0,
         interpretation='Frozen measured temperature and SE phase can bound further forward conversion; this is not '
