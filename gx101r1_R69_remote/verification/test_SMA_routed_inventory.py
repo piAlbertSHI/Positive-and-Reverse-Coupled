@@ -4,7 +4,9 @@ import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
 from Prepare_HeatDriveECC_SMARoutedInventory import pressure_design, stock_restart_free_recipe
+from Review_HeatDriveECC_SECompliantCycle import routed_initial_budget
 from Review_HeatDriveECC_SMARoutedColdProbe import merged_route_heat
+from Review_HeatDriveECC_SMARoutedCycle import prefix_parity
 
 
 def water():
@@ -57,3 +59,30 @@ class SMARoutedInventoryTests(unittest.TestCase):
         self.assertEqual(r['HEX_wall_to_liquid_J'],8.)
         self.assertEqual(r['merged_total_port_input_J'],-1.)
         self.assertEqual(r['HX_advective_plus_wall_J']+r['stock_advective_plus_wall_J'],-1.)
+
+    def test_cold_budget_requires_both_routed_stocks_and_all_temperatures(self):
+        design={'initialization_admission':{'temperature_budget_K':1e-4,'common_mass_budget_kg':1e-8,
+            'common_expanded_energy_budget_J':.08,'authorizes_long_chain_seed':False}}
+        route=dict(schema='ecc_sma_routed_inventory_cold_prefix_v1',routes=[{'block_path':i} for i in 'AB'],
+                   actual_common_mass0_kg=.185,actual_common_E0_J=50000.)
+        stocks={'A':{'M':[.09],'U':[45000.]},'B':{'M':[.095],'U':[5000.]}}
+        T=[dict(unit='K',path=str(i),abs_error=0.) for i in range(98)]
+        self.assertTrue(routed_initial_budget(T,design,route,stocks)['pass_'])
+        with self.assertRaises(ValueError):
+            routed_initial_budget(T[:-1],design,route,stocks)
+        with self.assertRaises(ValueError):
+            routed_initial_budget(T,design,route,{'A':stocks['A']})
+        stocks['B']['U']=[5001.]
+        self.assertFalse(routed_initial_budget(T,design,route,stocks)['pass_'])
+
+    def test_terminal_trace_difference_is_recorded_separately(self):
+        k=('path','p_I')
+        t=np.arange(501)*.001
+        a=dict(unit='Pa',time_s=t,values=np.full((501,1),8.5e5))
+        b=dict(unit='Pa',time_s=np.arange(10001)*.001,values=np.full((10001,1),8.5e5))
+        self.assertTrue(prefix_parity({k:a},{k:b})['bitwise_entire_prefix'])
+        b['values'][500,0]+=.5
+        r=prefix_parity({k:a},{k:b})
+        self.assertFalse(r['bitwise_entire_prefix'])
+        self.assertEqual((r['exact_before_terminal'],r['exact_at_terminal']),(1,0))
+        self.assertEqual(r['differences'][0]['max_abs_at_terminal'],.5)

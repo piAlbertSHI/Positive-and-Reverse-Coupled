@@ -1,6 +1,7 @@
-function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder)
-% One cold prefix on the coupled plant; no complete Operating Points.
+function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,cycle_file,cycle_digest)
+% Cold prefix, or one complete cycle through the sealed prefix model.
     assert(~isfolder(folder),'Require a new isolated output root.');
+    assert(nargin==4 || nargin==6);
     d=read_verified(design_file,digest);
     assert(strcmp(d.schema,'ecc_sma_routed_inventory_cold_prefix_v1') && ...
         isequal([d.start_s d.stop_s d.step_s],[0 .5 .001]) && ...
@@ -25,13 +26,33 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder)
         'window_s',[0 d.stop_s],'reference_execution_sha256',d.reference.sha256, ...
         'full_state_imported_or_saved',false,'collection_complete',false,'physics_completed',false, ...
         'restart_eligible',false,'Table4_eligible',false,'simulation_calls',0,'failure','');
+    whole=nargin==6;stop=d.stop_s;result_name='routed_prefix_execution.json';
+    if whole
+        stop=10;result_name='routed_cycle_execution.json';
+        run.schema='ecc_sma_routed_inventory_cold_C1_execution_v1';
+        run.window_s=[0 stop];run.cycle_registration_sha256=cycle_digest;
+        run.collector_sha256=file_hash(fullfile(v,'Capture_HeatDriveECC_SECyclePackets.m'));
+    end
     try
         protected=fullfile(repo,'heatdrive_ecc_coupled_se21.slx');
         verify(protected,ref.protected_model_sha256);verify(ref.model_path,ref.model_sha256);
         [~,model]=fileparts(ref.model_path);assert(~bdIsLoaded(model));
-        target=fullfile(folder,[model '.slx']);copyfile(ref.model_path,target);
-        assert(~isfile(fullfile(folder,'observation_packet.mat')));
-        load_inputs(v,s,ref,target);
+        if whole
+            plan=read_verified(cycle_file,cycle_digest);
+            [prefix,after]=sealed_prefix(plan,digest);
+            target=prefix.model_path;
+            run.prefix_execution_sha256=plan.prefix_execution.sha256;
+            run.prefix_readback_sha256=plan.prefix_readback.sha256;
+            run.topology=prefix.topology;
+            run.sealed_component_library=plan.component_library;
+            run.component_source_sha256=prefix.component_source_sha256;
+            run.model_sha256=prefix.model_sha256;
+            run.model_path=target;
+            library(plan.component_library.path,plan.component_library.sha256);
+        else
+            target=fullfile(folder,[model '.slx']);copyfile(ref.model_path,target);
+        end
+        load_inputs(v,s,ref,target,folder);
         load_system(target);cleanup_model=onCleanup(@() close_system(model,0));
         assert(strcmpi(get_param(model,'FileName'),char(java.io.File(target).getCanonicalPath())));
         run.numerics=Configure_HeatDriveECC_NativeConsistencyProbe(model,'inherited');
@@ -40,25 +61,36 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder)
         run.material_law_changed=false;run.control_program_changed=false;
         pump=[model '/SMA Pressure Source (TL)'];
         run.pump_power_spec=get_param(pump,'power_spec');
-        before=Export_HeatDriveECC_TLConnectivity(model);
-        origin=read_verified(ref.topologies.tl_path,ref.topologies.tl_sha256);
-        assert(isequal(root_nets(before),root_nets(origin)),'Wrong compiled cold reference template.');
-        src=fullfile(v,'simscape_SMA_routed','+ecc_sma_routed','routed_inventory.ssc');
-        run.component_source_sha256=file_hash(src);
-        build=fullfile(folder,'component_build');pkg=fullfile(build,'+ecc_sma_routed');
-        mkdir(pkg);copyfile(src,pkg);verify(fullfile(pkg,'routed_inventory.ssc'),run.component_source_sha256);
-        addpath(build);cd(build);ssc_build('ecc_sma_routed');cd(folder);
-        lib='ecc_sma_routed_lib';load_system(lib);cleanup_lib=onCleanup(@() close_system(lib,0));
-        component=setdiff(find_system(lib,'SearchDepth',1,'Type','Block'),{lib});
-        assert(isscalar(component) && strcmp(get_param(component{1},'SourceFile'),'ecc_sma_routed.routed_inventory'));
-        [expected,changed]=apply_routes(model,before,d,component{1});
-        after=Export_HeatDriveECC_TLConnectivity(model);
-        assert(isequal(root_nets(after),expected),'Unexpected edits to compiled liquid nets.');
-        assert(strcmp(get_param(pump,'power_spec'),run.pump_power_spec));
-        assert(isequaln(run.commands,check_commands(model,ref.two_cycle_program.existing_input_horizons_s)));
-        run.edits=changed;run.root_liquid_nets_match_registered_intervention=true;
-        tfile=fullfile(folder,'routed_tl_topology.json');write_json(tfile,after);
-        run.topology=struct('path',tfile,'sha256',file_hash(tfile));
+        if whole
+            assert(isequaln(run.commands,prefix.commands) && strcmp(run.pump_power_spec,prefix.pump_power_spec));
+            assert(isequal(root_nets(after),root_nets(Export_HeatDriveECC_TLConnectivity(model))));
+            thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
+            tfile=fullfile(folder,'routed_thermal_topology.json');write_json(tfile,thermal);
+            run.thermal_topology=struct('path',tfile,'sha256',file_hash(tfile));
+            run.control_volumes=routed_inventory(ref.control_volumes,d,prefix.edits);
+            run.same_sealed_cold_model_without_rebuild=true;
+        else
+            before=Export_HeatDriveECC_TLConnectivity(model);
+            origin=read_verified(ref.topologies.tl_path,ref.topologies.tl_sha256);
+            assert(isequal(root_nets(before),root_nets(origin)),'Wrong compiled cold reference template.');
+            src=fullfile(v,'simscape_SMA_routed','+ecc_sma_routed','routed_inventory.ssc');
+            run.component_source_sha256=file_hash(src);
+            build=fullfile(folder,'component_build');pkg=fullfile(build,'+ecc_sma_routed');
+            mkdir(pkg);copyfile(src,pkg);verify(fullfile(pkg,'routed_inventory.ssc'),run.component_source_sha256);
+            addpath(build);cd(build);ssc_build('ecc_sma_routed');cd(folder);
+            lib='ecc_sma_routed_lib';load_system(lib);cleanup_lib=onCleanup(@() close_system(lib,0));
+            component=setdiff(find_system(lib,'SearchDepth',1,'Type','Block'),{lib});
+            assert(isscalar(component) && strcmp(get_param(component{1},'SourceFile'),'ecc_sma_routed.routed_inventory'));
+            [expected,changed]=apply_routes(model,before,d,component{1});
+            after=Export_HeatDriveECC_TLConnectivity(model);
+            assert(isequal(root_nets(after),expected),'Unexpected edits to compiled liquid nets.');
+            assert(strcmp(get_param(pump,'power_spec'),run.pump_power_spec));
+            assert(isequaln(run.commands,check_commands(model,ref.two_cycle_program.existing_input_horizons_s)));
+            run.edits=changed;
+            tfile=fullfile(folder,'routed_tl_topology.json');write_json(tfile,after);
+            run.topology=struct('path',tfile,'sha256',file_hash(tfile));
+        end
+        run.root_liquid_nets_match_registered_intervention=true;
 
         retained=ref.retained_public_targets(~strcmp({ref.retained_public_targets.block_path},d.retired));
         assert(numel(ref.retained_public_targets)-numel(retained)==4 && all([retained.source_time_s]==0));
@@ -67,41 +99,109 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder)
         assert(~hasPrivateData(point));
         run.unchanged_other_cold_target_count=numel(retained);
         assignin('base','cold_public_targets',point);
-        set_param(model,'LoadInitialState','off','SaveTime','off','SaveState','off','SaveFinalState','off', ...
+        if ~whole
+            set_param(model,'LoadInitialState','off','SaveTime','off','SaveState','off','SaveFinalState','off', ...
             'SaveOperatingPoint','off','StartTime','0','StopTime',num(d.stop_s),'ReturnWorkspaceOutputs','on', ...
             'SimscapeUseOperatingPoints','on','SimscapeOperatingPoint','cold_public_targets');
-        save_system(model,target);run.model_path=target;run.model_sha256=file_hash(target);
+            save_system(model,target);run.model_path=target;run.model_sha256=file_hash(target);
+        else
+            run.retained_public_targets=retained;
+            run.rate_limited=ref.rate_limited;
+            assert(strcmp(get_param(model,'StartTime'),'0') && str2double(get_param(model,'StopTime'))==.5);
+            for field={'LoadInitialState','SaveState','SaveFinalState','SaveOperatingPoint'}
+                assert(strcmp(get_param(model,field{1}),'off'),'Never load or save a private state.');
+            end
+            assert(strcmp(get_param(model,'SimscapeOperatingPoint'),'cold_public_targets'));
+            run.simulation_input_overrides={'StopTime=10','CaptureErrors=on'};
+        end
         registration=run;write_json(fullfile(folder,'preintegration_registry.json'),registration);
         HeatDriveECC_ObserverContext('register',model,fullfile(folder,'solver_time.json'));
         observer=onCleanup(@() HeatDriveECC_ObserverContext('clear',model));
-        input=Simulink.SimulationInput(model).setVariable('cold_public_targets',point).setModelParameter('CaptureErrors','on');
-        run.simulation_calls=1;fprintf('SCIENTIFIC_SEGMENT_START full_coupled_cold_routed_inventory=0..%.3f\n',d.stop_s);
+        input=Simulink.SimulationInput(model).setVariable('cold_public_targets',point) ...
+            .setModelParameter('CaptureErrors','on','StopTime',num(stop));
+        run.simulation_calls=1;fprintf('SCIENTIFIC_SEGMENT_START full_coupled_cold_routed_inventory=0..%.3f\n',stop);
         timer=tic;out=sim(input);run.sim_wall_s=toc(timer);
         run.solver_event=out.SimulationMetadata.ExecutionInfo.StopEvent;
         run.sim_error=out.ErrorMessage;
         run.physics_completed=strcmp(run.solver_event,'ReachedStopTime') && isempty(run.sim_error);
-        [traces,issues]=capture(out,model,d,ref);
-        run.capture_issues=issues;
-        if ~isempty(traces)
-            p=fullfile(folder,'observation_packet.mat');
-            packet=Pack_HeatDriveECC_TraceColumns(traces); %#ok<NASGU>
-            save(p,'packet','-v7');
-            run.packet=struct('path',p,'sha256',file_hash(p),'columns',numel(traces));
+        if whole && run.physics_completed
+            [run.packets,run.boundary,issues]=Capture_HeatDriveECC_SECyclePackets(out,model,s,run,after,thermal,folder);
+            if isempty(issues) && numel(fieldnames(run.packets))~=4
+                issues={'Missing full-cycle packets.'};
+            end
+        else
+            [traces,issues]=capture(out,model,d,ref);
+            if ~isempty(traces)
+                p=fullfile(folder,'observation_packet.mat');
+                packet=Pack_HeatDriveECC_TraceColumns(traces); %#ok<NASGU>
+                save(p,'packet','-v7');
+                run.packet=struct('path',p,'sha256',file_hash(p),'columns',numel(traces));
+            end
         end
+        run.capture_issues=issues;
         verify(protected,ref.protected_model_sha256);verify(ref.model_path,ref.model_sha256);
+        verify(target,run.model_sha256);
+        if whole,verify(plan.component_library.path,plan.component_library.sha256);end
         run.collection_complete=run.physics_completed && isempty(issues);
-        assert(run.collection_complete,'Incomplete native test or capture: %s %s',run.sim_error,strjoin(issues,newline));
+        assert(run.collection_complete,'Incomplete native test or capture: %s (see capture_issues)',run.sim_error);
         clear observer out cleanup_model cleanup_lib
     catch problem
         run.failure=getReport(problem,'extended','hyperlinks','off');
     end
-    f=fullfile(folder,'routed_prefix_execution.json');write_json(f,run);
+    f=fullfile(folder,result_name);write_json(f,run);
     fprintf('FINAL_JSON=%s\n',jsonencode(struct('file',f,'sha256',file_hash(f), ...
         'collection_complete',run.collection_complete,'failure',run.failure)));
     assert(run.collection_complete,'HeatDriveECC:SMARoutedPrefixIncomplete','%s',run.failure);
 end
 
-function load_inputs(v,s,ref,model_path)
+function [prefix,tl]=sealed_prefix(plan,digest)
+    assert(strcmp(plan.schema,'ecc_sma_routed_inventory_C1_registration_v1') && ...
+        isequal(plan.window_s(:).',[0 10]) && strcmp(plan.design.sha256,digest) && ...
+        ~plan.OP_import_or_export && ~plan.production_recovery_allowed && ~plan.table4_eligible);
+    prefix=read_verified(plan.prefix_execution.path,plan.prefix_execution.sha256);
+    r=read_verified(plan.prefix_readback.path,plan.prefix_readback.sha256);
+    assert(prefix.collection_complete && prefix.physics_completed && isequal(prefix.window_s(:).',[0 .5]) && ...
+        strcmp(prefix.registration_sha256,digest) && ~prefix.full_state_imported_or_saved && ...
+        r.scope_pass && all(cellfun(@(x)isequal(x,true),struct2cell(r.checks))) && ...
+        ~r.full_cycle_eligible && strcmp(r.source.sha256,plan.prefix_execution.sha256) && strcmp(r.design.sha256,digest));
+    assert(strcmp(prefix.model_sha256,plan.model.sha256) && strcmpi(prefix.model_path,plan.model.path));
+    verify(prefix.model_path,prefix.model_sha256);
+    source=fullfile(fileparts(plan.component_library.path),'+ecc_sma_routed','routed_inventory.ssc');
+    verify(source,prefix.component_source_sha256);
+    tl=read_verified(prefix.topology.path,prefix.topology.sha256);
+end
+
+function c=routed_inventory(c,d,edits)
+    b=c.storage_blocks;if isstruct(b),b=num2cell(b);end
+    b=b(:);
+    keep=~cellfun(@(x)strcmp(x.block_path,d.retired),b);
+    assert(nnz(~keep)==1 && numel(b)==95 && isequal(c.type_counts(:).',[46 1 2 46]));
+    template=b{find(cellfun(@(x)strcmp(x.mask_type,'Endpoint Chamber'),b),1)};
+    b=b(keep);
+    if isstruct(edits),edits=num2cell(edits);end
+    for i=1:numel(d.routes)
+        entry=edits{i};
+        assert(strcmp(entry.path,d.routes(i).block_path));
+        r=template;r.block_path=entry.path;r.source_file='ecc_sma_routed.routed_inventory';
+        r.actual_mask_type='Routed inventory diagnostic';r.reference_block='ecc_sma_routed_lib';
+        r.mask_parameters=struct();
+        for j=1:numel(entry.parameter_names)
+            value=entry.parameter_values(j);
+            r.mask_parameters.(entry.parameter_names{j})=struct('expression',num(value), ...
+                'value',value,'unit',entry.parameter_units{j});
+        end
+        b{end+1}=r; %#ok<AGROW>
+    end
+    c.storage_blocks=b;c.storage_paths=sort(cellfun(@(r)r.block_path,b,'UniformOutput',false));
+    c.routed_stock_paths={d.routes.block_path};
+    c.endpoint_chamber_paths=[c.endpoint_chamber_paths(:);c.routed_stock_paths(:)];
+    c.endpoint_buffer_paths=setdiff(c.endpoint_buffer_paths,{d.retired});
+    c.type_counts=[46 0 4 46];
+    c.storage_formulation='endpoint_inventory_distributed_SMA_routed_stocks';
+    assert(isempty(c.endpoint_buffer_paths) && numel(c.storage_paths)==96);
+end
+
+function load_inputs(v,s,ref,model_path,folder)
     plan=read_verified(s.blow_plan_path,s.blow_plan_sha256);
     prior=read_verified(s.r8_execution_path,s.r8_execution_sha256);
     for r=plan.original_sources(:).',verify(r.path,r.sha256);end
@@ -124,7 +224,7 @@ function load_inputs(v,s,ref,model_path)
     end
     opts=fullfile(plan.source_root,'CV_options.mat');verify(opts,plan.source_options_sha256);
     raw=load(opts,'options');options=raw.options;options.model_path=model_path;
-    options.outputs_dir=fileparts(model_path);options.report_path=fullfile(options.outputs_dir,'diagnostic_report.txt');
+    options.outputs_dir=folder;options.report_path=fullfile(options.outputs_dir,'diagnostic_report.txt');
     assignin('base','EIGHTH_ROUND_OPTIONS',options);
     r=read_verified(s.matched_precharge_path,s.matched_precharge_sha256);
     t=(0:10000)'*.001;u=zeros(numel(t),7);

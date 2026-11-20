@@ -31,7 +31,10 @@ function traces=storage_traces(log,model,c,targets)
     raw=Extract_HeatDriveECC_NativeStorageTraces(log,model,false,c.endpoint_chamber_paths,c.endpoint_buffer_paths,c);
     leaves={'T','Q','T_I','p_I','rho_I','u_I','h_I','stored_mass','stored_energy','volume','mass','Q_H'};
     target_fields=unique({targets.state_name});
+    extra_paths={};if isfield(c,'routed_stock_paths'),extra_paths=c.routed_stock_paths;end
+    extra_leaves={'wall_offset','wall_load_energy','fluid_energy','auxiliary_energy'};
     traces=raw(cellfun(@(r)ismember(r.state_name,leaves) || ismember(r.state_name,target_fields) || ...
+        (ismember(r.block_path,extra_paths) && ismember(r.state_name,extra_leaves)) || ...
         startsWith(r.state_name,{'Phi_','mdot_'}),raw));
 end
 function [traces,registry]=source_traces(log,tl,thermal)

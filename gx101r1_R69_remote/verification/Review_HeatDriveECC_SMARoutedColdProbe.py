@@ -82,6 +82,41 @@ def merged_route_heat(t, route, tube, stock):
                 not_independent_full_plant_first_law=True)
 
 
+def read_stock(t, r, table, get):
+    p=r['block_path']
+    P,T,V,dV,M,E,U,W,A=(get(p,k,u) for k,u in (('p_I','Pa'),('T_I','K'),('volume','m^3'),
+        ('wall_offset','m^3'),('stored_mass','kg'),('stored_energy','J'),('fluid_energy','J'),
+        ('wall_load_energy','J'),('auxiliary_energy','J')))
+    rh,u,mdA,mdB,phiA,phiB,Q=(get(p,k,u) for k,u in (('rho_I','kg/m^3'),('u_I','J/kg'),
+        ('mdot_A','kg/s'),('mdot_B','kg/s'),('Phi_A','W'),('Phi_B','W'),('Q_H','W')))
+    rho=table['rho']((T,P));liquid_u=table['u']((T,P))
+    hx=r['pipe_temperature_proxy_path']
+    p0,V0,C=r['p0_Pa'],r['nominal_volume_m3'],r['compliance_m3_Pa']
+    errors=dict(rho=peak(rh-rho),u=peak(u-liquid_u),mass=peak(M-rho*V),
+        wall_law_m3=peak(dV-C*(P-p0)),volume_m3=peak(V-V0-dV),
+        U=peak(U-M*liquid_u),W=peak(W-wall_load_energy(p0,dV,C)),
+        C_aux=peak(A-r['auxiliary_capacity_J_K']*(T-r['auxiliary_T_reference_K'])),
+        E=peak(E-U-W-A-r['frozen_preload_datum_J']),
+        wall_work=peak(np.diff(W)-.5*(P[:-1]+P[1:])*np.diff(V)),
+        HX_shared_face_mdot=peak(mdA+get(hx,'mdot_A','kg/s')),
+        HX_shared_face_Phi=peak(phiA+get(hx,'Phi_A','W')),closed_H=peak(Q))
+    law_ok=(errors['rho']<=DENSITY_ATOL_KG_M3 and errors['u']<=ENERGY_ATOL_J_KG and
+            errors['mass']<=MASS_ATOL_KG and max(errors[k] for k in ('wall_law_m3','volume_m3'))<=1e-18 and
+            max(errors[k] for k in ('U','W','C_aux','E','wall_work'))<=ENERGY_ATOL_J)
+    b=ledger(t,M,E,mdA+mdB,phiA+phiB+Q)
+    cuts_pass=errors['HX_shared_face_mdot']<=1e-11 and errors['HX_shared_face_Phi']<=1e-8 and errors['closed_H']<=1e-10
+    ranges=lambda x:[float(np.min(x)),float(np.max(x))]
+    rec=dict(tag=r['tag'],pressure_Pa=ranges(P),temp_K=ranges(T),volume_mL=ranges(V*1e6),
+        volume_positive=bool(np.all(V>0)),law_pass=law_ok,linked_port_pass=cuts_pass,
+        ledger=b,component_errors=errors,temperature0=compare_initial(T[0],r['T0_K']),
+        mass0=compare_initial(M[0],r['mass0_kg']),expanded_E0=compare_initial(E[0],r['E0_J']),
+        signed_A_volume_mass_integral_kg=float(DT*mdA[1:].sum()),mdot_A_range_kg_s=ranges(mdA),
+        signed_A_enthalpy_J=float(DT*phiA[1:].sum()),expanded_E_change_J=float(E[-1]-E[0]))
+    leaves=('Phi_A','Phi_B','Q_H')
+    combo=merged_route_heat(t,r['tag'],{k:get(hx,k,'W') for k in leaves},dict(zip(leaves,(phiA,phiB,Q))))
+    return rec,(M,E,P),combo
+
+
 def main(a):
     design=verified(a.design,a.design_sha256)
     e=verified(a.execution,a.execution_sha256)
@@ -123,39 +158,10 @@ def main(a):
     ranges=lambda x:[float(np.min(x)),float(np.max(x))]
     all_M=[];all_P=[];all_E=[];reports=[];linked=[]
     for r in design['routes']:
-        p=r['block_path']
-        P,T,V,dV,M,E,U,W,A=(get(p,k,u) for k,u in (('p_I','Pa'),('T_I','K'),('volume','m^3'),
-            ('wall_offset','m^3'),('stored_mass','kg'),('stored_energy','J'),('fluid_energy','J'),
-            ('wall_load_energy','J'),('auxiliary_energy','J')))
-        rh,u,mdA,mdB,phiA,phiB,Q=(get(p,k,u) for k,u in (('rho_I','kg/m^3'),('u_I','J/kg'),
-            ('mdot_A','kg/s'),('mdot_B','kg/s'),('Phi_A','W'),('Phi_B','W'),('Q_H','W')))
-        rho=table['rho']((T,P));liquid_u=table['u']((T,P))
         hx=r['pipe_temperature_proxy_path']
-        p0,V0,C=r['p0_Pa'],r['nominal_volume_m3'],r['compliance_m3_Pa']
-        errors=dict(rho=peak(rh-rho),u=peak(u-liquid_u),mass=peak(M-rho*V),
-            wall_law_m3=peak(dV-C*(P-p0)),volume_m3=peak(V-V0-dV),
-            U=peak(U-M*liquid_u),W=peak(W-wall_load_energy(p0,dV,C)),
-            C_aux=peak(A-r['auxiliary_capacity_J_K']*(T-r['auxiliary_T_reference_K'])),
-            E=peak(E-U-W-A-r['frozen_preload_datum_J']),
-            wall_work=peak(np.diff(W)-.5*(P[:-1]+P[1:])*np.diff(V)),
-            HX_shared_face_mdot=peak(mdA+get(hx,'mdot_A','kg/s')),
-            HX_shared_face_Phi=peak(phiA+get(hx,'Phi_A','W')),closed_H=peak(Q))
-        law_ok=(errors['rho']<=DENSITY_ATOL_KG_M3 and errors['u']<=ENERGY_ATOL_J_KG and
-                errors['mass']<=MASS_ATOL_KG and max(errors[k] for k in ('wall_law_m3','volume_m3'))<=1e-18 and
-                max(errors[k] for k in ('U','W','C_aux','E','wall_work'))<=ENERGY_ATOL_J)
-        b=ledger(t,M,E,mdA+mdB,phiA+phiB+Q)
-        cuts_pass=errors['HX_shared_face_mdot']<=1e-11 and errors['HX_shared_face_Phi']<=1e-8 and errors['closed_H']<=1e-10
-        m,e0=float(M[0]),float(E[0])
-        reports.append(dict(tag=r['tag'],pressure_Pa=ranges(P),temp_K=ranges(T),volume_mL=ranges(V*1e6),
-            volume_positive=bool(np.all(V>0)),law_pass=law_ok,linked_port_pass=cuts_pass,
-            ledger=b,component_errors=errors,temperature0=compare_initial(T[0],r['T0_K']),
-            mass0=compare_initial(m,r['mass0_kg']),expanded_E0=compare_initial(e0,r['E0_J']),
-            signed_A_volume_mass_integral_kg=float(DT*mdA[1:].sum()),mdot_A_range_kg_s=ranges(mdA),
-            signed_A_enthalpy_J=float(DT*phiA[1:].sum()),expanded_E_change_J=float(E[-1]-E[0])))
-        keys=('Phi_A','Phi_B','Q_H')
-        new_hx={k:get(hx,k,'W') for k in keys}
-        old_hx={k:obs(original_storage,hx,k,'W') for k in keys}
-        combo=merged_route_heat(t,r['tag'],new_hx,dict(zip(keys,(phiA,phiB,Q))))
+        rec,(M,E,P),combo=read_stock(t,r,table,get)
+        reports.append(rec)
+        old_hx={k:obs(original_storage,hx,k,'W') for k in ('Phi_A','Phi_B','Q_H')}
         linked.append(dict(combined_route_CV=combo,
             former_HX_wall_to_fluid_J=float(np.diff(t)@old_hx['Q_H'][1:]),
             former_HX_advective_plus_wall_J=float(np.diff(t)@sum(old_hx.values())[1:]),

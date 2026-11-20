@@ -442,19 +442,54 @@ def separated_budget(balance,bridge,pump,se_shaft):
         no_external_COP_or_complete_mechanical_first_law_claim=True)
 
 
-def evaluate_cycle(e,d,plan,init,design,liquid,*,cold_start,expected_hex_routes=None):
+def routed_initial_budget(initial, design, routed, stocks):
+    budget=design['initialization_admission']
+    T=[r for r in initial if r['unit']=='K']
+    sites={r['block_path'] for r in routed['routes']}
+    if (routed['schema']!='ecc_sma_routed_inventory_cold_prefix_v1' or len(sites)!=2
+            or len(T)!=98 or len({r['path'] for r in T})!=98 or set(stocks)!=sites
+            or budget['authorizes_long_chain_seed']):
+        raise ValueError('Incorrect coverage of the routed cold inventory')
+    mass=sum(float(x['M'][0]) for x in stocks.values())
+    energy=sum(float(x['U'][0]) for x in stocks.values())
+    error_mass=abs(mass-routed['actual_common_mass0_kg'])
+    error_E=abs(energy-routed['actual_common_E0_J'])
+    error_T=max(r['abs_error'] for r in T)
+    gates=dict(all_98_initial_temperatures=error_T<=budget['temperature_budget_K'],
+               matched_common_mass=error_mass<=budget['common_mass_budget_kg'],
+               matched_common_expanded_energy=error_E<=budget['common_expanded_energy_budget_J'])
+    return dict(budget=budget,checks=gates,pass_=all(gates.values()),temperature_count=len(T),
+                maximum_initial_temperature_error_K=error_T,combined_initial_mass_kg=mass,
+                combined_initial_expanded_energy_J=energy,combined_initial_mass_error_kg=error_mass,
+                combined_initial_expanded_energy_error_J=error_E,not_strict_coordinate_equivalence=True,
+                not_a_long_chain_seed=True)
+
+
+def evaluate_cycle(e,d,plan,init,design,liquid,*,cold_start,expected_hex_routes=None,routed=None):
     t=d['time'];o=d['options'];v=o['validation']
     rows=storage(d);stock,local,new_initial,motion,power,openings,face_volume=compliant_terms(d,plan,init,cold_start=cold_start)
-    sma_local=[dict(path=r['path'],**ledger(t,r['M'],r['U'],r['mdot'],r['power']))
-               for r in rows if r['kind'] in ('Endpoint Buffer','Endpoint Chamber')]
-    if len(sma_local)!=3:
+    sma=[r for r in rows if r['kind'] in ('Endpoint Buffer','Endpoint Chamber')]
+    sma_local=[dict(path=r['path'],**ledger(t,r['M'],r['U'],r['mdot'],r['power'])) for r in sma]
+    if routed is None and len(sma)!=3:
         raise ValueError('The two retained SMA chambers and common buffer are required')
+    if routed is not None:
+        extra={r['block_path'] for r in routed['routes']}
+        if (len(extra)!=2 or len(sma)!=4 or not extra.issubset({x['path'] for x in sma})
+                or any(r['kind']!='Endpoint Chamber' for r in sma)):
+            raise ValueError('The two retained SMA chambers and both separate routed stocks are required')
     initial_budget=None;old_initial=[]
     if cold_start:
         old_initial=[dict(path=r['path'],unit=r['unit'],priority=r['priority'],
                           **compare_initial(initial_target_value(d,r),r['value'])) for r in e['retained_public_targets']]
-        sma_comp=next(row for row in rows if row['path']==MODEL+'/'+design['compensator']['block_name'])
-        initial_budget=bounded_initial_review(old_initial+new_initial,design,sma_comp['U'][0])
+        if routed is None:
+            sma_comp=next(row for row in sma if row['path']==MODEL+'/'+design['compensator']['block_name'])
+            initial_budget=bounded_initial_review(old_initial+new_initial,design,sma_comp['U'][0])
+        else:
+            for x in routed['routes']:
+                p=x['block_path']
+                old_initial.append(dict(path=p+'/T_I',unit='K',priority='High',
+                    **compare_initial(native_value(d,p,'T_I','K')[0],x['T0_K'])))
+            initial_budget=routed_initial_budget(old_initial+new_initial,design,routed,{r['path']:r for r in sma if r['path'] in extra})
     boundary=sources(d,expected_roles=SE_SOURCE_ROLES)
     pump=engineering_pumps(d,0,10,expected_count=1)
     pump_path=pump[0]['source_path']
@@ -523,7 +558,7 @@ def evaluate_cycle(e,d,plan,init,design,liquid,*,cold_start,expected_hex_routes=
     if d['precharge'] is not None:
         hardware=precharge_motion_review(d,plan,d['precharge'],motion,openings,face_volume,local)
         checks['real_phase_synchronous_valves_request_and_travel']=hardware['programmed_phase_mechanism_verified'] and hardware['actual_motion_inside_physical_stroke']
-    record=dict(retained_CVs=95,new_distinct_CVs=2,cold_coordinate_checks_applicable=cold_start,
+    record=dict(retained_CVs=len(rows),new_distinct_CVs=2,cold_coordinate_checks_applicable=cold_start,
         check_results=checks,failed_checks=[k for k,q in checks.items() if not q],
         observed_scope_pass=all(checks.values()),original_flow_limits_pass=flow_ok,
         bounded_initial_review=initial_budget,retained_initial_coordinates=old_initial,new_stock_ledgers=local,SMA_stock_ledgers=sma_local,
