@@ -2,9 +2,18 @@ function result=Review_HeatDriveECC_SENativeThermalWindow(index_file,digest,outp
 % Re-evaluate the original periodicity gate on accepted native observations only.
     assert(~isfile(output) && strcmp(file_hash(index_file),digest));
     w=jsondecode(fileread(index_file));
-    assert(strcmp(w.schema,'ecc_se_native_rolling_window_index_v1') && ...
-        w.sample_step_s==.001 && numel(w.segments)==10 && ~w.production_recovery_allowed);
+    split=strcmp(w.schema,'ecc_se_native_rolling_window_split_tail_v1');
+    assert((strcmp(w.schema,'ecc_se_native_rolling_window_index_v1') || split) && ...
+        w.sample_step_s==.001 && ~w.production_recovery_allowed);
     bounds=w.absolute_ticks(:).';assert(diff(bounds)==100000 && mod(bounds(1),10000)==0);
+    edges=bounds(1):10000:bounds(2);
+    if split
+        tail=w.last_cycle_ticks(:).';
+        assert(numel(tail)==4 && isequal(tail([1 end]),edges(end-1:end)) && ...
+            all(tail==round(tail)) && all(diff(tail)>=2500 & diff(tail)<=4000));
+        edges=[edges(1:end-1) tail(2:end)];
+    end
+    assert(numel(w.segments)==numel(edges)-1);
     opt=w.options;
     assert(strcmp(file_hash(opt.path),opt.sha256));s=load(opt.path,'options');options=s.options;
     assert(options.schedule.tau_cycle_s==10 && options.simulation.fixed_step_s==.001);options.cycle_count=10;
@@ -22,8 +31,8 @@ function result=Review_HeatDriveECC_SENativeThermalWindow(index_file,digest,outp
     end
     for i=1:numel(w.segments)
         item=w.segments(i);
-        first=bounds(1)+10000*(i-1);expected=(first:first+10000)'*.001;
-        assert(isequal(item.absolute_ticks(:).',[first first+10000]));
+        first=edges(i);last=edges(i+1);expected=(first:last)'*.001;
+        assert(isequal(item.absolute_ticks(:).',[first last]));
         bank=struct();
         for g={'workspace','storage'}
             p=item.packets.(g{1});assert(strcmp(file_hash(p.path),p.sha256));
@@ -35,9 +44,9 @@ function result=Review_HeatDriveECC_SENativeThermalWindow(index_file,digest,outp
         for j=1:size(table,1)
             [field,g,path,name,keep]=deal(table{j,:});
             [time,data]=channel(bank.(g),path,name);
-            assert(numel(time)==10001 && all(isfinite(time)) && all(diff(time)>0) && all(isfinite(data),'all'));
+            assert(numel(time)==numel(expected) && all(isfinite(time)) && all(diff(time)>0) && all(isfinite(data),'all'));
             drift=max(abs(time-expected));assert(drift<=16*eps(expected(end)));max_roundoff=max(max_roundoff,drift);
-            data=data(:,keep);rows=1+(i-1)*10000+(0:10000);
+            data=data(:,keep);rows=1+(first:last)-bounds(1);
             if i>1
                 assert(isequal(typecast(physical.(field)(rows(1),:),'uint64'),typecast(data(1,:),'uint64')), ...
                     'A measured stored endpoint differs from the next entry.');
