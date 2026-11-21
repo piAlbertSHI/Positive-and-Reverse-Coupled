@@ -157,7 +157,8 @@ for k=1:numel(groups)
     end
     for j=2:numel(handles)
         try
-            add_line(model,handles(1),handles(j),'autorouting','on');
+            [block1,port1]=split_port(keys{1});[block2,port2]=split_port(keys{j});
+            simscape.addConnection(block1,port1,block2,port2);
         catch err
             error('Reconnect failed for %s and %s: %s',keys{1},keys{j},err.message);
         end
