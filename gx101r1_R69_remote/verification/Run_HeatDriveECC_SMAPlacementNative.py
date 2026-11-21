@@ -294,14 +294,13 @@ def verify_model(inputs, execution, output):
     return t,thermal,extras
 
 
-def chambers_and_pressures(d, original, inputs, design):
+def chambers_and_pressures(d, original, inputs, design, bounds):
     t=d['time']
     f=lambda p,k,u:native_value(d,p,k,u)
     f0=lambda p,k,u:native_value(original,p,k,u)
     mass_unit,energy_unit='kg','J'
     get=lambda p,q:np.column_stack((f(p,'mdot_'+q,'kg/s'),f(p,'Phi_'+q,'W')))
     low,high=design['pressure_design']['original_pressure_box_Pa']
-    bounds=design['initialization_admission']
     rows,compare=[],[]
     for spec in inputs['chambers']:
         p=spec['path'];m,E=(f(p,k,u) for k,u in (('stored_mass',mass_unit),('stored_energy',energy_unit)))
@@ -390,7 +389,7 @@ def review(x,c,parent,inputs,e,root,t,thermal,added):
                     additional_endpoint_chambers=sorted(added))
     if g['checks'].keys()!=parent['review']['C1_cycle_checks'].keys():
         raise ValueError('The original seventeen full-device gates have not all been evaluated')
-    focused=chambers_and_pressures(now,base,inputs,x['design'])
+    focused=chambers_and_pressures(now,base,inputs,x['design'],old['initialization_admission'])
     diag=diagnostics(c,clock,now,raw[ret]['values'][:,0])
     proof=dict(focused,preserved_gate_results=g['checks'], failed_original_gates=g['failed_mechanism_checks'],
                capacity_pass=g['original_diagnostic_capacity_conditions_met'], HHEX_diagnostics=diag,
