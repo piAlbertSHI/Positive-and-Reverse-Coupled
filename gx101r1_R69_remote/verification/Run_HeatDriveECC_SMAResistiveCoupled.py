@@ -380,7 +380,7 @@ def focus(now, base, b, design, limits, *, pressure_storage, hydraulic_observati
     joins = [q(p,'A' if p==discharge else 'B')+sum(q(r['branch'],'A') for r in b['fittings']
              if r['suction']==(p==suction)) for p in placement.FLOW_ORDER]
     joins.extend((q(suction,'A')+qp('B'),q(discharge,'B')+qp('A')))
-    cut_error = np.max(abs(joins),axis=(0,1))
+    cut_error = np.max(np.abs(joins),axis=(0,1))
     for p in placement.FLOW_ORDER:
         names=[r['path'] for r in b['chambers'] if r['parent']==p]
         staged=lambda y: dict(net_mg=float((y[-1]-y[0])*1e6),swing_mg=float(np.ptp(y)*1e6),
@@ -464,6 +464,7 @@ def process(reg, matlab, saved=None):
         result={k:frozen[k] for k in ('registration','inputs','stdout','subprocess_exit','execution')}
         result['previous_result']=saved
     result.update(scope_pass=False,new_simulation_calls=0 if saved else None,
+                  readback_commit=commit(), readback_producer_sha256=sha256(Path(__file__)),
                   checkpoint_written=False,restart_eligible=False,production_recovery_allowed=False,
                   table4_eligible=False,periodic_evaluated=False)
     try:
