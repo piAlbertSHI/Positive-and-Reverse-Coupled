@@ -379,7 +379,8 @@ def review(x,c,parent,inputs,e,root,t,thermal,added):
     if raw.keys()!=parent['data'].keys()|put|probes:
         raise ValueError('Not exactly the original traces plus four full CVs and eight pressure channels')
     groups=dict(x['groups'],native=set(x['groups']['native'])|put,workspace=set(x['groups']['workspace'])|probes)
-    now=local_cycle(dict(x,full={k for k in raw if k!=ret},groups=groups),{k:v for k,v in raw.items() if k!=ret},0,0,
+    full={k:v for k,v in raw.items() if k!=ret}
+    now=local_cycle(dict(x,full=full,groups=groups),full,0,0,
         dict(template,contract=e['control_volumes'],tl=t,thermal=thermal,boundary=record(e['boundary']),
              assignment=template['assignment']|{z['path']:template['assignment'][z['parent']] for z in inputs['chambers']}))
     base=local_cycle(x,{k:v for k,v in parent['data'].items() if k!=ret},0,0,
@@ -401,6 +402,50 @@ def review(x,c,parent,inputs,e,root,t,thermal,added):
     proof['bounded_scope_pass']=bool(all(g['checks'].values()) and all(focused['checks'].values()) and
                                     proof['capacity_pass'] and diag['shared_sink_pass'])
     return proof
+
+
+def sealed_execution(result, b, root):
+    e=record(result['execution'])
+    if (result['subprocess_exit'] or not e['collection_complete'] or not e['physics_completed']
+            or e['simulation_calls']!=1 or e['solver_event']!='ReachedStopTime'
+            or e['window_s']!=[0,10] or e['sim_error'] or e['failure']
+            or e['input_sha256']!=result['inputs']['sha256'] or not e['independent_preflight_pass']
+            or Path(result['execution']['path']).resolve()!=root/'execution.json'):
+        raise ValueError(e.get('failure') or e.get('sim_error') or 'Incomplete native solver/evidence')
+    log=Path(result['stdout']['path'])
+    if sha256(log)!=result['stdout']['sha256']:
+        raise ValueError('Changed producer stdout')
+    terminal, = (json.loads(line.split('=',1)[1]) for line in log.read_text(encoding='utf-8',errors='replace').splitlines()
+                 if line.startswith('FINAL_JSON='))
+    if not same_record(result['execution'],terminal) or not same_record(result['registration'],b['registration']):
+        raise ValueError('Terminal result is not the registered solver execution')
+    return e
+
+
+def readback_only(failed, output):
+    r=record(failed);b=record(r['inputs']);s=record(r['registration'])
+    root=Path(s['fresh_output_root']).resolve()
+    if (r['scope_pass'] or 'readback' in r or r['checkpoint_written'] or r['production_recovery_allowed']
+            or output!=root.with_name(root.name+'_readback') or failed['path']!=str(root/'native_placement_result.json')):
+        raise ValueError('Readback-only takes a sealed completed simulation with a failed review, never a restart')
+    e=sealed_execution(r,b,root)
+    entry=s['finite_bundle_C1_entry']
+    _,c,parent=registered_source(info(REPO/entry['repo_path'],entry['sha256']))
+    if not same_record(parent['C1_execution'],b['original_execution']):
+        raise ValueError('The archived comparator and the native run use different parents')
+    t,h,added=verify_model(b,e,root)
+    proof=review(c.x,c,parent,b,e,root,t,h,added)
+    verify_protected(c.x['protected'])
+    output.mkdir(exist_ok=False)
+    native=dict(failed_readback_result=failed,execution=r['execution'],original_registration=r['registration'],
+                producer_commit=e['execution_commit'],readback_commit=commit(),solver_restarted=False,
+                additional_simulation_calls=0,scope_pass=proof['bounded_scope_pass'],restart_eligible=False,
+                periodic_evaluated=False,table4_eligible=False,production_recovery_allowed=False)
+    study=output/'independent_native_review.json';write(study,proof)
+    native['readback']=info(study)
+    path=output/'readback_only_result.json';write(path,native)
+    print('FINAL_JSON='+json.dumps(info(path)|{'scope_pass':native['scope_pass']}),flush=True)
+    return 0 if native['scope_pass'] else 2
 
 
 def launch(reg_path, reg_sha, matlab):
@@ -462,15 +507,7 @@ def launch(reg_path, reg_sha, matlab):
                 checkpoint_written=False, periodic_evaluated=False, table4_eligible=False, production_recovery_allowed=False)
     try:
         result['execution']=info(root/'execution.json')
-        e=record(result['execution'])
-        if rc or not e['collection_complete'] or not e['physics_completed'] or e['simulation_calls']!=1:
-            raise ValueError(e.get('failure') or e.get('sim_error') or 'Incomplete native solver/evidence')
-        terminal, = (json.loads(line.split('=',1)[1]) for line in log.read_text(encoding='utf-8',errors='replace').splitlines()
-                     if line.startswith('FINAL_JSON='))
-        if not same_record(result['execution'],terminal):
-            raise ValueError('Terminal result is not the solver execution record')
-        if e['input_sha256']!=inp['sha256'] or not e['independent_preflight_pass']:
-            raise ValueError('The integrated model is not the independently checked specimen')
+        e=sealed_execution(result,b,root)
         t,h,added=verify_model(b,e,root)
         audited=review(c.x,c,baseline,b,e,root,t,h,added)
         report=root/'independent_native_review.json';write(report,audited)
@@ -494,6 +531,8 @@ if __name__=='__main__':
     parser.add_argument('--matlab',type=Path)
     parser.add_argument('--native-inputs',nargs=2,metavar=('PATH','SHA256'))
     parser.add_argument('--preflight',nargs=2,metavar=('PATH','SHA256'))
+    parser.add_argument('--readback-only',nargs=2,metavar=('PATH','SHA256'))
+    parser.add_argument('--output',type=Path)
     cli=parser.parse_args()
     if cli.preflight:
         a,digest=cli.native_inputs
@@ -503,6 +542,9 @@ if __name__=='__main__':
             raise ValueError('Preflight requires an unintegrated physical model')
         verify_model(inputs,e,Path(a).resolve().parent)
         print('NATIVE_PLACEMENT_PREFLIGHT_PASSED')
+    elif cli.readback_only:
+        path, sha=cli.readback_only
+        raise SystemExit(readback_only(info(Path(path).resolve(strict=True),sha),cli.output.resolve()))
     else:
         reg,sha=cli.registration
         raise SystemExit(launch(Path(reg).resolve(strict=True),sha,cli.matlab.resolve(strict=True)))
