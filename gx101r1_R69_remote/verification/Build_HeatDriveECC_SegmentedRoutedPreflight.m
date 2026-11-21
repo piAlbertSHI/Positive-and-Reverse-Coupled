@@ -56,8 +56,12 @@ for k=1:numel(selected)
 end
 after_unconnected=Export_HeatDriveECC_TLConnectivity(model);
 thermal_after_unconnected=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
-reconnect_groups(model,liquid_groups,after_unconnected);
-reconnect_groups(model,thermal_groups,thermal_after_unconnected);
+scratch='segmented_preflight_port_scratch';new_system(scratch);
+scratch_cleanup=onCleanup(@()close_system(scratch,0)); %#ok<NASGU>
+reconnect_groups(model,liquid_groups,after_unconnected,scratch, ...
+    'foundation.thermal_liquid.thermal_liquid');
+reconnect_groups(model,thermal_groups,thermal_after_unconnected,scratch, ...
+    'foundation.thermal.thermal');
 after=Export_HeatDriveECC_TLConnectivity(model);
 thermal_after=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
 write_json(fullfile(output_root,'liquid_topology_before.json'),before);
@@ -145,15 +149,20 @@ for k=1:numel(groups)
     detach(handles);
 end
 end
-function reconnect_groups(model,groups,topology)
+function reconnect_groups(model,groups,topology,scratch,domain)
 for k=1:numel(groups)
     keys=groups{k};handles=zeros(1,numel(keys));
     for j=1:numel(keys)
-        idx=find(cellfun(@(v)strcmp(v.key,keys{j}),topology.vertices));assert(isscalar(idx));
-        handles(j)=topology.vertices{idx}.handle;
+        handles(j)=handle_for_key(model,keys{j},topology,scratch,domain);
     end
     for j=2:numel(handles),add_line(model,handles(1),handles(j),'autorouting','on');end
 end
+end
+function h=handle_for_key(model,key,topology,scratch,domain)
+idx=find(cellfun(@(v)strcmp(v.key,key),topology.vertices));
+if isscalar(idx),h=topology.vertices{idx}.handle;return;end
+[block,port]=split_port(key);rows=Map_HeatDriveECC_PhysicalPortHandles(block,scratch,domain);
+idx=find(cellfun(@(r)strcmp(r.name,port),rows));assert(isscalar(idx));h=rows{idx}.handle;
 end
 function detach(handles)
 for k=1:numel(handles)
