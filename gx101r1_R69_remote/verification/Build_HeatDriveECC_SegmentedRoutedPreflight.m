@@ -37,7 +37,10 @@ load_system(target);[~,model]=fileparts(target);
 before=Export_HeatDriveECC_TLConnectivity(model);
 thermal_before=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
 selected={'SMA_SHEX_RoutedInventory','SMA_HHEX_RoutedInventory'};
-detach_selected_ports(before,thermal_before,model,selected);
+liquid_groups=touching_groups(before,model,selected);
+thermal_groups=touching_groups(thermal_before,model,selected);
+detach_groups(before,liquid_groups);
+detach_groups(thermal_before,thermal_groups);
 records=cell(1,numel(selected));
 for k=1:numel(selected)
     old=[model '/' selected{k}];assert(strcmp(get_param(old,'SourceFile'),'ecc_sma_routed.routed_inventory'));
@@ -51,7 +54,10 @@ for k=1:numel(selected)
     records{k}=struct('path',new,'old_source_file','ecc_sma_routed.routed_inventory', ...
         'new_source_file',get_param(new,'SourceFile'),'copied_mask_names',{copied});
 end
-restore_all_connections(model,before,thermal_before,selected);
+after_unconnected=Export_HeatDriveECC_TLConnectivity(model);
+thermal_after_unconnected=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
+reconnect_groups(model,liquid_groups,after_unconnected);
+reconnect_groups(model,thermal_groups,thermal_after_unconnected);
 after=Export_HeatDriveECC_TLConnectivity(model);
 thermal_after=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
 write_json(fullfile(output_root,'liquid_topology_before.json'),before);
@@ -103,18 +109,51 @@ yes=strcmp(a.domain,b.domain) && same_keys(a.vertices,b.vertices) && same_edges(
 yes=yes && same_keys(a.vertices,b.vertices) && same_edges(b) && ...
     same_edge_keys(a,b);
 end
-function detach_selected_ports(before,thermal_before,model,selected)
-handles=[];
+function groups=touching_groups(topology,model,selected)
+n=numel(topology.vertices);adj=cell(1,n);
+for k=1:numel(topology.edges)
+    e=topology.edges{k};adj{e.a}(end+1)=e.b;adj{e.b}(end+1)=e.a;
+end
+selected_mask=false(1,n);
 for k=1:numel(selected)
     path=[model '/' selected{k}];
-    for top={before,thermal_before}
-        verts=top{1}.vertices;
-        for j=1:numel(verts)
-            if strcmp(verts{j}.block_path,path),handles(end+1)=verts{j}.handle;end %#ok<AGROW>
+    selected_mask=selected_mask|cellfun(@(v)strcmp(v.block_path,path),topology.vertices);
+end
+labels=zeros(1,n);next=0;
+for start=find(selected_mask)
+    if labels(start),continue;end
+    next=next+1;queue=start;labels(start)=next;
+    while ~isempty(queue)
+        v=queue(1);queue(1)=[];
+        for w=adj{v}
+            if labels(w)==0,labels(w)=next;queue(end+1)=w;end %#ok<AGROW>
         end
     end
 end
-handles=unique(handles);detach(handles);
+groups={};
+for label=1:next
+    idx=find(labels==label);groups{end+1}=cellfun(@(v)v.key,topology.vertices(idx),'UniformOutput',false); %#ok<AGROW>
+end
+end
+function detach_groups(topology,groups)
+for k=1:numel(groups)
+    keys=groups{k};handles=zeros(1,numel(keys));
+    for j=1:numel(keys)
+        idx=find(cellfun(@(v)strcmp(v.key,keys{j}),topology.vertices));assert(isscalar(idx));
+        handles(j)=topology.vertices{idx}.handle;
+    end
+    detach(handles);
+end
+end
+function reconnect_groups(model,groups,topology)
+for k=1:numel(groups)
+    keys=groups{k};handles=zeros(1,numel(keys));
+    for j=1:numel(keys)
+        idx=find(cellfun(@(v)strcmp(v.key,keys{j}),topology.vertices));assert(isscalar(idx));
+        handles(j)=topology.vertices{idx}.handle;
+    end
+    for j=2:numel(handles),add_line(model,handles(1),handles(j),'autorouting','on');end
+end
 end
 function detach(handles)
 for k=1:numel(handles)
@@ -123,40 +162,6 @@ for k=1:numel(handles)
     parent=get_param(line,'LineParent');
     while parent>0,line=parent;parent=get_param(line,'LineParent');end
     delete_line(line);
-end
-end
-function restore_all_connections(model,before,thermal_before,selected)
-current=Export_HeatDriveECC_TLConnectivity(model);
-current_thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
-detach_selected_ports(current,current_thermal,model,selected);
-current=Export_HeatDriveECC_TLConnectivity(model);
-current_thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
-for k=1:numel(selected)
-    block=[model '/' selected{k}];
-    for port={'A','B'}
-        key=[block ':' port{1}];
-        if ~has_edge(current,key)
-            for neighbor=topology_neighbors(before,key)
-                [other,face]=split_port(neighbor);
-                simscape.addConnection(block,port{1},other,face);
-            end
-            current=Export_HeatDriveECC_TLConnectivity(model);
-        end
-    end
-    key=[block ':H'];
-    if ~has_edge(current_thermal,key)
-        for neighbor=topology_neighbors(thermal_before,key)
-            [other,face]=split_port(neighbor);
-            simscape.addConnection(block,'H',other,face);
-        end
-        current_thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
-    end
-end
-end
-function yes=has_edge(topology,key)
-idx=find(cellfun(@(v)strcmp(v.key,key),topology.vertices));assert(isscalar(idx));yes=false;
-for k=1:numel(topology.edges)
-    e=topology.edges{k};yes=yes || e.a==idx || e.b==idx;
 end
 end
 function neighbors=topology_neighbors(topology,key)
