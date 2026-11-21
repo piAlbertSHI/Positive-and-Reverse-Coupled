@@ -36,6 +36,13 @@ SOURCE = 'ecc_inventory_endpoint.conservative_chamber'
 STORAGE = set('mdot_A mdot_B Phi_A Phi_B Q_H T_I p_I rho_I u_I stored_mass stored_energy'.split())
 
 
+def keyset(value):
+    """Normalize JSON dict keys and already-materialized set contracts."""
+    if isinstance(value, dict):
+        return set(value)
+    return set(value)
+
+
 def find_net(nets, key):
     hit, = (n for n in nets if key in n)
     return hit
@@ -375,7 +382,7 @@ def review(x,c,parent,inputs,e,root,t,thermal,added, *, connector_review=chamber
     put={(p,k) for p in added for k in STORAGE}
     probes={(MODEL,row['signal']) for row in inputs['taps']}
     ret=(MODEL,RETURN)
-    if raw.keys()!=parent['data'].keys()|put|probes:
+    if keyset(raw) != keyset(parent['data']) | put | probes:
         raise ValueError('Not exactly the original traces plus four full CVs and eight pressure channels')
     groups=dict(x['groups'],native=set(x['groups']['native'])|put,workspace=set(x['groups']['workspace'])|probes)
     full={k:v for k,v in raw.items() if k!=ret}
@@ -387,7 +394,7 @@ def review(x,c,parent,inputs,e,root,t,thermal,added, *, connector_review=chamber
              boundary=record(parent['e']['boundary'])))
     g,_=check_cycle(e,now,plan,init,old,x['design'],expected,cold_start=True,stock_faces=FACES,
                     additional_endpoint_chambers=sorted(added))
-    if g['checks'].keys()!=parent['review']['C1_cycle_checks'].keys():
+    if keyset(g['checks']) != keyset(parent['review']['C1_cycle_checks']):
         raise ValueError('The original seventeen full-device gates have not all been evaluated')
     focused=connector_review(now,base,inputs,x['design'],old['initialization_admission'])
     diag=diagnostics(c,clock,now,raw[ret]['values'][:,0])
@@ -424,8 +431,10 @@ def sealed_execution(result, b, root):
 def readback_only(failed, output):
     r=record(failed);b=record(r['inputs']);s=record(r['registration'])
     root=Path(s['fresh_output_root']).resolve()
+    expected_prefix=root.name+'_readback'
     if (r['scope_pass'] or 'readback' in r or r['checkpoint_written'] or r['production_recovery_allowed']
-            or output!=root.with_name(root.name+'_readback') or failed['path']!=str(root/'native_placement_result.json')):
+            or output.parent!=root.parent or not output.name.startswith(expected_prefix)
+            or failed['path']!=str(root/'native_placement_result.json')):
         raise ValueError('Readback-only takes a sealed completed simulation with a failed review, never a restart')
     e=sealed_execution(r,b,root)
     entry=s['finite_bundle_C1_entry']

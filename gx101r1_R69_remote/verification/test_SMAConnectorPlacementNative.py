@@ -9,6 +9,12 @@ from Run_HeatDriveECC_SMAPlacementNative import (
 
 
 class ConnectorPlacement(unittest.TestCase):
+    def test_readback_output_must_be_a_fresh_sibling(self):
+        source = (Path(__file__).with_name('Run_HeatDriveECC_SMAPlacementNative.py')
+                  ).read_text(encoding='utf-8')
+        self.assertIn("expected_prefix=root.name+'_readback'", source)
+        self.assertIn("output.parent!=root.parent", source)
+
     def test_registered_graph_and_absolute_pressure_taps(self):
         p = record(info(REPO/'outputs_storage_audit/SMA_routed_inventory_20261119'
                         /'registered_SMA_connector_native_placement_plan_20261121.json'))
