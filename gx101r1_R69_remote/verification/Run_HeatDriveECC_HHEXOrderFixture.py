@@ -26,6 +26,7 @@ STEPS = [.001, .0005]
 ARMS = [('Upstream', 1, True), ('Downstream', 1, False), ('Segmented', 4, True)]
 V2 = 'ecc_sma_hhex_order_fixture_v2_valve_pair'
 WRAP = 'ecc_sma_hhex_pipe_wrap_fixture_v1'
+LOAD_WALL = 'ecc_sma_hhex_load_exterior_factorial_v1'
 DRIVE_TICKS = 3500
 PERIOD_TICKS = 5000
 COUNT = 5
@@ -204,21 +205,26 @@ def topology_checks(ex,s):
             chain.append((p+'HHEXOut:A',p+'HHEXOut:B'))
         # Every source-flow, stock, pipe and passive observation has a measured physical net.
         wires=[(p+'Inlet:A',p+'Flow:A'),(p+'Flow:B',chain[0][0],p+'inlet_Sensor:A')]
-        if s['schema'] in (V2,WRAP):
+        if s['schema'] in (V2,WRAP,LOAD_WALL):
             wires.extend([(chain[-1][1],p+'V6:B',p+'outlet_Sensor:A'),(p+'V6:A',p+'Outlet:A')])
         else:
             wires.append((chain[-1][1],p+'Outlet:A',p+'outlet_Sensor:A'))
         wires += [(a[1],b[0]) for a,b in zip(chain,chain[1:])]
         if not all(any(set(pair)<=n for n in nets) for pair in wires):
             raise ValueError('Mismatched fitted liquid route: '+z['name'])
-        thermal_wires=[(p+'Bath:B',p+'HeatLink:A'),(p+'HeatLink:B',p+'HHEX:H')]
+        if s['schema']==LOAD_WALL:
+            has_link=any(q.startswith(p+'HeatLink:') for net in therm for q in net)
+            if has_link==z['ideal_exterior']:
+                raise ValueError('The presence of the actual exterior wall contradicts the registered arm')
+        thermal_wires=([(p+'Bath:B',p+'HHEX:H')] if z.get('ideal_exterior') else
+                       [(p+'Bath:B',p+'HeatLink:A'),(p+'HeatLink:B',p+'HHEX:H')])
         if z.get('pipe_wrap'):
             thermal_wires.extend(((p+'Bath:B',p+'HeatLinkOut:A'),(p+'HeatLinkOut:B',p+'HHEXOut:H')))
         if not all(any(set(pair)<=n for n in therm) for pair in thermal_wires):
             raise ValueError('Wrong thermal path to the common prescribed bath')
         if any(any(q.startswith(p) for q in n) and any(not q.startswith(p) for q in n) for n in [*nets,*therm]):
             raise ValueError('Cross-coupled physical networks in the fixture')
-        resolved[z['name']]=wires
+        resolved[z['name']]=dict(liquid=wires,thermal=thermal_wires) if s['schema']==LOAD_WALL else wires
     return resolved
 
 

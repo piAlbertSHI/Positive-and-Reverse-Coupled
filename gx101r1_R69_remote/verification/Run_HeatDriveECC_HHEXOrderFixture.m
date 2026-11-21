@@ -3,7 +3,8 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
     assert(strcmp(version('-release'),'2025b') && ~isfolder(folder));
     reg=read_verified(registration,digest);b=read_verified(binding,binding_sha);
     wrap_pair=strcmp(reg.schema,'ecc_sma_hhex_pipe_wrap_fixture_v1');
-    pair=wrap_pair || strcmp(reg.schema,'ecc_sma_hhex_order_fixture_v2_valve_pair');
+    load_wall=strcmp(reg.schema,'ecc_sma_hhex_load_exterior_factorial_v1');
+    pair=wrap_pair || load_wall || strcmp(reg.schema,'ecc_sma_hhex_order_fixture_v2_valve_pair');
     assert((pair || strcmp(reg.schema,'ecc_sma_hhex_order_fixture_v1')) && ~reg.production_recovery_allowed && ...
         ~reg.table4_eligible && strcmp(b.schema,'ecc_sma_hhex_order_bound_inputs_v1') && ...
         strcmp(b.registration.sha256,digest) && isequal(reg.steps_s(:).',[.001 .0005]));
@@ -54,7 +55,13 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
         cleanup_model=onCleanup(@() close_system(model,0));
         load_system('fl_lib');load_system('nesl_utility');
         stop=reg.period_s*reg.periods;
-        if wrap_pair
+        if load_wall
+            assert(reg.period_s==10 && reg.periods==3 && ...
+                isequal({reg.arms.name},{'C3Wall','C3Direct','C2Wall','C2Direct'}) && ...
+                isequal({reg.arms.load_case},{'C3','C3','C2','C2'}) && ...
+                isequal([reg.arms.ideal_exterior],[false true false true]) && ...
+                all([reg.arms.cells]==1) && ~any([reg.arms.stock_upstream]));
+        elseif wrap_pair
             assert(reg.period_s==10 && reg.periods==3 && ...
                 isequal({reg.arms.name},{'Downstream','Wrap'}) && ...
                 all([reg.arms.cells]==1) && ~any([reg.arms.stock_upstream]) && ...
@@ -66,7 +73,7 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
         for arm=reg.arms(:).'
             [port,witness]=assemble(model,arm,b.stock,src);
             run.reservoir_temperature_input_names.(arm.name)=port;
-            if wrap_pair,run.geometry.(arm.name)=witness;end
+            if wrap_pair || load_wall,run.geometry.(arm.name)=witness;end
         end
         set_param(model,'Solver',cfg.global_Solver,'FixedStep',cfg.global_FixedStep, ...
             'RelTol',cfg.global_RelTol,'AbsTol',cfg.global_AbsTol,'StartTime','0','StopTime',num(stop), ...
@@ -82,7 +89,12 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
         run.thermal=struct('path',file,'sha256',file_hash(file));
         verify(b.forcing.path,b.forcing.sha256);data=load(b.forcing.path,'time_s','commands');
         ticks=round(stop/.001);
-        t=data.time_s(:);assert(isequal(t,(0:ticks)'*.001) && isequal(size(data.commands),[ticks+1 3]) && ...
+        names={'fixture_flow','fixture_inlet_T','fixture_wall_T'};
+        if load_wall
+            names={'fixture_flow','fixture_inlet_C3_T','fixture_inlet_C2_T','fixture_wall_T'};
+            assert(data.commands(1,1)==0 && data.commands(1,2)==data.commands(1,3));
+        end
+        t=data.time_s(:);assert(isequal(t,(0:ticks)'*.001) && isequal(size(data.commands),[ticks+1 numel(names)]) && ...
             all(isfinite(data.commands),'all') && min(data.commands(:,1))>=0);
         run.forcing=b.forcing;run.arms=reg.arms;
         for step=reg.steps_s(:).'
@@ -92,8 +104,7 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
             end
             numerics=check_solver(model,cfg,reg.arms,step);
             input=Simulink.SimulationInput(model).setModelParameter('CaptureErrors','on');
-            names={'fixture_flow','fixture_inlet_T','fixture_wall_T'};
-            for k=1:3,input=input.setVariable(names{k},timeseries(data.commands(:,k),t));end
+            for k=1:numel(names),input=input.setVariable(names{k},timeseries(data.commands(:,k),t));end
             if pair
                 input=input.setVariable('fixture_valve_opening',timeseries(repmat(run.V6_fixed_observed_opening,size(t)),t));
             end
@@ -133,7 +144,7 @@ function [temp_port,witness]=assemble(model,arm,g,src)
         for key={'length','length_add'},split_parameter(hx,hx_after,key{1});end
         split_parameter(h,h_after,'area');
     end
-    if isfield(arm,'pipe_wrap')
+    if isfield(arm,'pipe_wrap') || isfield(arm,'load_case')
         witness=geometry(hx,h);
         if wrap,witness(2)=geometry(hx_after,h_after);end
     end
@@ -179,13 +190,20 @@ function [temp_port,witness]=assemble(model,arm,g,src)
     add_block('fl_lib/Thermal/Thermal Sources/Controlled Temperature Source',bath);
     add_block('fl_lib/Thermal/Thermal Elements/Thermal Reference',zero);
     simscape.addConnection(zero,only_port(zero),bath,'A');
-    simscape.addConnection(bath,'B',h,'A');simscape.addConnection(h,'B',hx,'H');
+    if isfield(arm,'ideal_exterior') && arm.ideal_exterior
+        delete_block(h);
+        simscape.addConnection(bath,'B',hx,'H');
+    else
+        simscape.addConnection(bath,'B',h,'A');simscape.addConnection(h,'B',hx,'H');
+    end
     if wrap
         simscape.addConnection(bath,'B',h_after,'A');simscape.addConnection(h_after,'B',hx_after,'H');
     end
     command(model,[arm.name '_InputFlow'],'fixture_flow','kg/s',drive,'M');
     temp_port=sole_input(inlet);
-    command(model,[arm.name '_InputTemp'],'fixture_inlet_T','K',inlet,temp_port);
+    input_variable='fixture_inlet_T';
+    if isfield(arm,'load_case'),input_variable=['fixture_inlet_' arm.load_case '_T'];end
+    command(model,[arm.name '_InputTemp'],input_variable,'K',inlet,temp_port);
     command(model,[arm.name '_WallTemp'],'fixture_wall_T','K',bath,'S');
     probe(model,arm.name,'inlet',in);probe(model,arm.name,'outlet',out);
 end
@@ -269,6 +287,10 @@ function rows=capture(out,model,arms)
             node(out.simlog,[p 'Inlet'],{'T_I','p_I'})]; %#ok<AGROW>
         if isfield(a,'pipe_wrap') && a.pipe_wrap
             rows=[rows,node(out.simlog,[p 'HHEXOut'],pipe)]; %#ok<AGROW>
+        end
+        if isfield(a,'load_case')
+            rows=[rows,node(out.simlog,[p 'Bath'],{'T','Q'})]; %#ok<AGROW>
+            if ~a.ideal_exterior,rows=[rows,node(out.simlog,[p 'HeatLink'],{'T','Q'})];end %#ok<AGROW>
         end
         for f={'inlet','outlet'}
             for q={'T_K','P_Pa'}
