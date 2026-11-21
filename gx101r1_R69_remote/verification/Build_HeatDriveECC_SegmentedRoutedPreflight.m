@@ -13,6 +13,7 @@ source_digest=file_hash(source);copyfile(source,fullfile(pkg,'segmented_routed_i
 assert(strcmp(file_hash(fullfile(pkg,'segmented_routed_inventory.ssc')),source_digest));
 v=fullfile(repo,'verification');addpath(v);cd(build);ssc_build('ecc_sma_routed_segmented');
 library=fullfile(build,'ecc_sma_routed_segmented_lib.slx');assert(isfile(library));
+addpath(build,'-begin');
 load_system(library);
 candidate=find_system('ecc_sma_routed_segmented_lib','SearchDepth',1, ...
     'BlockType','SimscapeBlock','SourceFile','ecc_sma_routed_segmented.segmented_routed_inventory');
