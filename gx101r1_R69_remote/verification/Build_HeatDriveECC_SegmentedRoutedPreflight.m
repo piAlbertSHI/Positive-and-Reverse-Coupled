@@ -1,0 +1,113 @@
+function result=Build_HeatDriveECC_SegmentedRoutedPreflight(repo,source_model,source_sha,c2_inputs,output_root)
+% Build an isolated routed-inventory replacement without running Simulink.
+assert(strcmp(version('-release'),'2025b'));
+repo=char(repo);source_model=char(source_model);c2_inputs=char(c2_inputs);output_root=char(output_root);
+assert(~isfolder(output_root),'Output root must be fresh.');
+assert(strcmp(file_hash(source_model),upper(char(source_sha))));
+assert(isfile(c2_inputs));b=jsondecode(fileread(c2_inputs));
+mkdir(output_root);build=fullfile(output_root,'build');mkdir(build);
+pkg=fullfile(build,'+ecc_sma_routed_segmented');mkdir(pkg);
+source=fullfile(repo,'verification','simscape_SMA_routed_segmented', ...
+    '+ecc_sma_routed_segmented','segmented_routed_inventory.ssc');
+source_digest=file_hash(source);copyfile(source,fullfile(pkg,'segmented_routed_inventory.ssc'));
+assert(strcmp(file_hash(fullfile(pkg,'segmented_routed_inventory.ssc')),source_digest));
+addpath(fullfile(repo,'verification'));cd(build);ssc_build('ecc_sma_routed_segmented');
+library=fullfile(build,'ecc_sma_routed_segmented_lib.slx');assert(isfile(library));
+load_system(library);
+candidate=find_system('ecc_sma_routed_segmented_lib','SearchDepth',1, ...
+    'BlockType','SimscapeBlock','SourceFile','ecc_sma_routed_segmented.segmented_routed_inventory');
+assert(isscalar(candidate));
+
+target=fullfile(output_root,'heatdrive_ecc_coupled_se21.slx');copyfile(source_model,target);
+assert(strcmp(file_hash(target),file_hash(source_model)));
+% Recreate the exact runtime library/workspace context used by the C2 runner.
+s=read_json(b.program.path);ref=read_json(b.reference.path);
+Load_HeatDriveECC_SMARoutedRuntime(repo,s,ref,target,output_root);
+load_system(target);[~,model]=fileparts(target);
+before=Export_HeatDriveECC_TLConnectivity(model);
+thermal_before=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
+selected={'SMA_SHEX_RoutedInventory','SMA_HHEX_RoutedInventory'};
+records=cell(1,numel(selected));
+for k=1:numel(selected)
+    old=[model '/' selected{k}];assert(strcmp(get_param(old,'SourceFile'),'ecc_sma_routed.routed_inventory'));
+    old_names=get_param(old,'MaskNames');old_values=get_param(old,'MaskValues');
+    replacement=replace_block(model,'Name',selected{k}, ...
+        'ecc_sma_routed_segmented_lib/segmented_routed_inventory','noprompt');
+    if ischar(replacement),replacement={replacement};end
+    assert(isscalar(replacement));new=replacement{1};
+    copied=copy_common_mask_values(old_names,old_values,new);
+    set_segment_temperatures(new,old_names,old_values);
+    records{k}=struct('path',new,'old_source_file','ecc_sma_routed.routed_inventory', ...
+        'new_source_file',get_param(new,'SourceFile'),'copied_mask_names',{copied});
+end
+after=Export_HeatDriveECC_TLConnectivity(model);
+thermal_after=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
+assert(same_network(before,after));
+assert(same_network(thermal_before,thermal_after));
+save_system(model,target);close_system(model,0);close_system('ecc_sma_routed_segmented_lib',0);
+result=struct('schema','ecc_sma_segmented_routed_preflight_v1', ...
+    'source_model',struct('path',source_model,'sha256',file_hash(source_model)), ...
+    'target_model',struct('path',target,'sha256',file_hash(target)), ...
+    'segmented_source',struct('path',source,'sha256',source_digest), ...
+    'segmented_library',struct('path',library,'sha256',file_hash(library)), ...
+    'replaced_blocks',{records},'liquid_topology_preserved',true, ...
+    'thermal_topology_preserved',true,'simulation_calls',0, ...
+    'state_imported',false,'operating_point_written',false, ...
+    'production_recovery_allowed',false,'long_run_allowed',false, ...
+    'table4_eligible',false);
+write_json(fullfile(output_root,'preflight.json'),result);
+fprintf('FINAL_JSON=%s\n',jsonencode(struct('path',fullfile(output_root,'preflight.json'), ...
+    'sha256',file_hash(fullfile(output_root,'preflight.json')),'completed',true)));
+end
+
+function copied=copy_common_mask_values(old_names,old_values,new)
+old=containers.Map(old_names,old_values);new_names=get_param(new,'MaskNames');
+skip={'ComponentPath','ComponentVariants','ComponentVariantNames','ClassName','SchemaVersion'};
+copied={};
+for k=1:numel(new_names)
+    name=new_names{k};
+    if ismember(name,skip) || ~isKey(old,name),continue;end
+    try,set_param(new,name,old(name));copied{end+1}=name;catch,end %#ok<AGROW>
+end
+end
+
+function set_segment_temperatures(new,old_names,old_values)
+old=containers.Map(old_names,old_values);
+if ~isKey(old,'T_I'),return;end
+for k=1:4
+    name=sprintf('T_%d',k);spec=[name '_specify'];unit=[name '_unit'];priority=[name '_priority'];
+    if all(cellfun(@(x)ismember(x,get_param(new,'MaskNames')),{name,spec,unit,priority}))
+        set_param(new,spec,'on',name,old('T_I'),unit,'K',priority,'High');
+    end
+end
+end
+
+function yes=same_network(a,b)
+yes=strcmp(a.domain,b.domain) && same_keys(a.vertices,b.vertices) && same_edges(a);
+yes=yes && same_keys(a.vertices,b.vertices) && same_edges(b) && ...
+    same_edge_keys(a,b);
+end
+function yes=same_keys(a,b)
+yes=isequal(sort(cellfun(@(x)x.key,a,'UniformOutput',false)), ...
+    sort(cellfun(@(x)x.key,b,'UniformOutput',false)));
+end
+function yes=same_edges(a)
+yes=~isempty(a.edges);
+end
+function yes=same_edge_keys(a,b)
+f=@(x)sort(cellfun(@(e)sort({x.vertices{e.a}.key,x.vertices{e.b}.key}), ...
+    x.edges,'UniformOutput',false));
+% Compare the endpoint sets; edge ordering and generated handles are irrelevant.
+ea=f(a);eb=f(b);yes=isequal(ea,eb);
+end
+function r=read_json(path)
+r=jsondecode(fileread(path));
+end
+function h=file_hash(path)
+f=fopen(path,'rb');assert(f>=0);c=onCleanup(@()fclose(f));d=java.security.MessageDigest.getInstance('SHA-256');
+while ~feof(f),d.update(fread(f,1048576,'*uint8'));end
+h=upper(reshape(dec2hex(typecast(d.digest(),'uint8'),2).',1,[]));clear c
+end
+function write_json(path,x)
+f=fopen(path,'w','n','UTF-8');assert(f>=0);c=onCleanup(@()fclose(f));fprintf(f,'%s\n',jsonencode(x,'PrettyPrint',true));clear c
+end

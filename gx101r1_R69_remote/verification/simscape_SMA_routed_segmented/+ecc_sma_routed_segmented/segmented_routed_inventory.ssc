@@ -1,0 +1,177 @@
+component segmented_routed_inventory
+% Four-cell adiabatic route inventory for a spatial temperature profile.
+% Total volume, compliance, mass, energy and auxiliary capacity are retained.
+
+nodes
+    A = foundation.thermal_liquid.thermal_liquid;
+    B = foundation.thermal_liquid.thermal_liquid;
+    H = foundation.thermal.thermal;
+end
+
+parameters
+    nominal_volume = {9.57e-5,'m^3'};
+    port_area = {8.04247719318987e-6,'m^2'};
+    compliance = {1.4e-11,'m^3/Pa'};
+    p_reference = {850911,'Pa'};
+    cold_temperature = {393.15,'K'};
+    cold_mass = {0.0903,'kg'};
+    cold_energy = {45500,'J'};
+    auxiliary_reference_temperature = {393.15,'K'};
+    auxiliary_capacity = {4,'J/K'};
+    frozen_preload_datum = {81.4,'J'};
+end
+
+variables
+    p_I = {value=p_reference,priority=priority.low};
+    T_I = {value=cold_temperature,priority=priority.high};
+    T_1 = {value=cold_temperature,priority=priority.high};
+    T_2 = {value=cold_temperature,priority=priority.high};
+    T_3 = {value=cold_temperature,priority=priority.high};
+    T_4 = {value=cold_temperature,priority=priority.high};
+    rho_1 = {1000,'kg/m^3'};
+    rho_2 = {1000,'kg/m^3'};
+    rho_3 = {1000,'kg/m^3'};
+    rho_4 = {1000,'kg/m^3'};
+    u_1 = {504,'kJ/kg'};
+    u_2 = {504,'kJ/kg'};
+    u_3 = {504,'kJ/kg'};
+    u_4 = {504,'kJ/kg'};
+    h_1 = {504,'kJ/kg'};
+    h_2 = {504,'kJ/kg'};
+    h_3 = {504,'kJ/kg'};
+    h_4 = {504,'kJ/kg'};
+    volume_1 = {2.3925e-5,'m^3'};
+    volume_2 = {2.3925e-5,'m^3'};
+    volume_3 = {2.3925e-5,'m^3'};
+    volume_4 = {2.3925e-5,'m^3'};
+    mass_1 = {0.022575,'kg'};
+    mass_2 = {0.022575,'kg'};
+    mass_3 = {0.022575,'kg'};
+    mass_4 = {0.022575,'kg'};
+    energy_1 = {11375,'J'};
+    energy_2 = {11375,'J'};
+    energy_3 = {11375,'J'};
+    energy_4 = {11375,'J'};
+    mass_offset = {0,'kg'};
+    energy_offset = {0,'J'};
+    rho_I = {1000,'kg/m^3'};
+    u_I = {504,'kJ/kg'};
+    volume = {9.57e-5,'m^3'};
+    wall_offset = {0,'m^3'};
+    stored_mass = {0.0903,'kg'};
+    fluid_energy = {45500,'J'};
+    wall_load_energy = {0,'J'};
+    auxiliary_energy = {0,'J'};
+    stored_energy = {45500,'J'};
+end
+
+variables (Access=protected)
+    mdot_A = {0,'kg/s'};
+    mdot_B = {0,'kg/s'};
+    Phi_A = {0,'W'};
+    Phi_B = {0,'W'};
+    Q_H = {0,'W'};
+end
+
+annotations
+    [p_I,T_I,T_1,T_2,T_3,T_4,mass_offset] : ExternalAccess=observe;
+end
+
+branches
+    mdot_A : A.mdot -> *;
+    mdot_B : B.mdot -> *;
+    Phi_A : A.Phi -> *;
+    Phi_B : B.Phi -> *;
+    Q_H : H.Q -> *;
+end
+
+equations
+    assert(nominal_volume>0 && port_area>0 && compliance>0 && cold_mass>0)
+    assert(auxiliary_capacity>=0)
+    assert(p_I>=A.p_min && p_I<=A.p_max)
+    assert(T_I>=A.T_min && T_I<=A.T_max)
+    A.p == p_I;
+    B.p == p_I;
+    H.T == T_I;
+    T_I == (T_1+T_2+T_3+T_4)/4;
+    wall_offset == compliance*(p_I-p_reference);
+    volume_1 == nominal_volume/4+wall_offset/4;
+    volume_2 == nominal_volume/4+wall_offset/4;
+    volume_3 == nominal_volume/4+wall_offset/4;
+    volume_4 == nominal_volume/4+wall_offset/4;
+    volume == volume_1+volume_2+volume_3+volume_4;
+    assert(volume>0)
+    rho_1 == tablelookup(A.T_TLU,A.p_TLU,A.rho_TLU,T_1,p_I,interpolation=linear,extrapolation=linear);
+    rho_2 == tablelookup(A.T_TLU,A.p_TLU,A.rho_TLU,T_2,p_I,interpolation=linear,extrapolation=linear);
+    rho_3 == tablelookup(A.T_TLU,A.p_TLU,A.rho_TLU,T_3,p_I,interpolation=linear,extrapolation=linear);
+    rho_4 == tablelookup(A.T_TLU,A.p_TLU,A.rho_TLU,T_4,p_I,interpolation=linear,extrapolation=linear);
+    u_1 == tablelookup(A.T_TLU,A.p_TLU,A.u_TLU,T_1,p_I,interpolation=linear,extrapolation=linear);
+    u_2 == tablelookup(A.T_TLU,A.p_TLU,A.u_TLU,T_2,p_I,interpolation=linear,extrapolation=linear);
+    u_3 == tablelookup(A.T_TLU,A.p_TLU,A.u_TLU,T_3,p_I,interpolation=linear,extrapolation=linear);
+    u_4 == tablelookup(A.T_TLU,A.p_TLU,A.u_TLU,T_4,p_I,interpolation=linear,extrapolation=linear);
+    h_1 == u_1+p_I/rho_1;
+    h_2 == u_2+p_I/rho_2;
+    h_3 == u_3+p_I/rho_3;
+    h_4 == u_4+p_I/rho_4;
+    mass_1 == rho_1*volume_1;
+    mass_2 == rho_2*volume_2;
+    mass_3 == rho_3*volume_3;
+    mass_4 == rho_4*volume_4;
+    energy_1 == mass_1*u_1;
+    energy_2 == mass_2*u_2;
+    energy_3 == mass_3*u_3;
+    energy_4 == mass_4*u_4;
+    stored_mass == mass_1+mass_2+mass_3+mass_4;
+    fluid_energy == energy_1+energy_2+energy_3+energy_4;
+    wall_load_energy == p_reference*wall_offset+wall_offset^2/(2*compliance);
+    auxiliary_energy == auxiliary_capacity*(T_I-auxiliary_reference_temperature);
+    stored_energy == fluid_energy+auxiliary_energy+wall_load_energy+frozen_preload_datum;
+    mass_offset == stored_mass-cold_mass;
+    energy_offset == stored_energy-cold_energy;
+    der(mass_1) == (mdot_A+mdot_B)/4;
+    der(mass_2) == (mdot_A+mdot_B)/4;
+    der(mass_3) == (mdot_A+mdot_B)/4;
+    der(mass_4) == (mdot_A+mdot_B)/4;
+    der(mass_offset) == mdot_A+mdot_B;
+    der(energy_offset) == Phi_A+Phi_B+Q_H;
+    Q_H == 0;
+    if mdot_A >= 0
+        Phi_B == -mdot_A*h_4;
+        der(energy_1) == Phi_A-mdot_A*h_1;
+        der(energy_2) == mdot_A*(h_1-h_2);
+        der(energy_3) == mdot_A*(h_2-h_3);
+        der(energy_4) == mdot_A*h_3+Phi_B;
+    elseif mdot_A < 0
+        Phi_A == mdot_A*h_1;
+        der(energy_4) == Phi_B+mdot_A*h_4;
+        der(energy_3) == -mdot_A*(h_4-h_3);
+        der(energy_2) == -mdot_A*(h_3-h_2);
+        der(energy_1) == -mdot_A*h_2+Phi_A;
+    else
+        Phi_B == 0;
+        der(energy_1) == 0;
+        der(energy_2) == 0;
+        der(energy_3) == 0;
+        der(energy_4) == 0;
+    end
+end
+
+components (ExternalAccess=none)
+    convection_A = foundation.thermal_liquid.port_convection(flow_area=port_area,length_scale=sqrt(4*port_area/pi));
+    convection_B = foundation.thermal_liquid.port_convection(flow_area=port_area,length_scale=sqrt(4*port_area/pi));
+end
+
+connections
+    connect(A,convection_A.port)
+    connect(B,convection_B.port)
+end
+
+equations
+    convection_A.mdot == mdot_A;
+    convection_B.mdot == mdot_B;
+    convection_A.Phi == Phi_A;
+    convection_B.Phi == Phi_B;
+    convection_A.u_I == u_1;
+    convection_B.u_I == u_4;
+end
+end
