@@ -42,9 +42,10 @@ records=cell(1,numel(selected));
 for k=1:numel(selected)
     old=[model '/' selected{k}];assert(strcmp(get_param(old,'SourceFile'),'ecc_sma_routed.routed_inventory'));
     old_names=get_param(old,'MaskNames');old_values=get_param(old,'MaskValues');
-    replacement=replace_block(model,'Name',selected{k},replacement_reference,'noprompt');
-    if ischar(replacement),replacement={replacement};end
-    assert(isscalar(replacement));new=replacement{1};
+    position=get_param(old,'Position');orientation=get_param(old,'Orientation');
+    delete_block(old);
+    add_block(replacement_reference,old,'Position',position,'MakeNameUnique','off');
+    set_param(old,'Orientation',orientation);new=old;
     copied=copy_common_mask_values(old_names,old_values,new);
     set_segment_temperatures(new,old_names,old_values);
     records{k}=struct('path',new,'old_source_file','ecc_sma_routed.routed_inventory', ...
