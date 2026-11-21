@@ -45,6 +45,30 @@ def classify(readback, result, execution):
         "phase_p99", "phase_rms",
     ))
     persistent_route_transfer = any(abs(x["mass_delta_kg"]) > 1e-5 for x in routed.values())
+    topology_path = Path(execution["thermal_topology"]["path"]).resolve()
+    if sha256(topology_path) != execution["thermal_topology"]["sha256"]:
+        raise ValueError("Changed thermal topology dependency")
+    topology = json.loads(topology_path.read_text(encoding="utf-8"))
+    vertices = {i + 1: row for i, row in enumerate(topology["vertices"])}
+    route_paths = [
+        "heatdrive_ecc_coupled_se21/SMA_SHEX_RoutedInventory",
+        "heatdrive_ecc_coupled_se21/SMA_HHEX_RoutedInventory",
+        "heatdrive_ecc_coupled_se21/SMA_PumpFeedSHEXPrivateConnector",
+        "heatdrive_ecc_coupled_se21/SMA_PumpFeedHHEXPrivateConnector",
+        "heatdrive_ecc_coupled_se21/SMA_PumpReturnSHEXPrivateConnector",
+        "heatdrive_ecc_coupled_se21/SMA_PumpReturnHHEXPrivateConnector",
+    ]
+    h_vertices = {
+        row["block_path"]: i
+        for i, row in vertices.items()
+        if row["block_path"] in route_paths and row["name"] == "H"
+    }
+    h_edges = {
+        i
+        for edge in topology["edges"]
+        for i in (edge["a"], edge["b"])
+        if edge["kind"] == "physical_wire_net"
+    }
     return {
         "schema": "ecc_sma_resistive_C2_drift_attribution_v1",
         "source": {
@@ -123,6 +147,17 @@ def classify(readback, result, execution):
                 "not a demonstrated sign inversion."
             ),
             "requires_next_hhex_return_audit": True,
+        },
+        "routed_inventory_thermal_boundary": {
+            "route_H_ports": h_vertices,
+            "H_ports_connected_to_any_thermal_wire": {
+                path: index in h_edges for path, index in h_vertices.items()
+            },
+            "all_registered_route_H_ports_are_isolated": all(
+                index not in h_edges for index in h_vertices.values()
+            ),
+            "model_assumption": "adiabatic routed inventory; Q_H has no external thermal network",
+            "requires_physical_boundary_decision_before_C3": True,
         },
         "decision": {
             "c3_authorized": False,
