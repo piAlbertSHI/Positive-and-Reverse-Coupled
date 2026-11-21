@@ -143,6 +143,49 @@ def reference_entry(r,s,entry_reg,x,c1,ref):
     return e,full
 
 
+def reacquisition_reference(r,s,c1,x):
+    spec=r['terminal_reacquisition']
+    origin=spec['original_registration']
+    original_info=info(REPO/origin['repo_path'],origin['sha256'])
+    original=record(original_info)
+    descriptive={'fresh_output_root','scope','storage','terminal_reacquisition'}
+    if ({k:v for k,v in r.items() if k not in descriptive}!={k:v for k,v in original.items() if k not in descriptive}
+            or 'terminal_reacquisition' in original or Path(r['fresh_output_root']).resolve() in {
+                Path(original['fresh_output_root']).resolve(),Path(s['fresh_output_root']).resolve()}):
+        raise ValueError('The reacquisition changed the registered model, time or entry contract')
+    post=record(spec['post_exit_result'])
+    prior=record(post['original_run_result']);proof=record(post['cycle_readback']);decision=record(post['terminal_decision'])
+    ex=prior['cycle_matlab']['execution'];path=Path(ex['path'])
+    if (post['schema']!='ecc_sma_hhex_warm_C2_post_exit_result_v1' or not post['C2_scope_pass']
+            or post['new_simulation_calls']!=0 or post['candidate_written'] or post['restart_eligible']
+            or post['production_recovery_allowed'] or post['Table4_eligible']
+            or not same_record(prior['registration'],original_info) or not prior['entry_pass'] or prior['candidate_written']
+            or not same_record(prior['terminal_decision'],post['terminal_decision']) or prior['cycle_matlab']['completed']
+            or prior['cycle_matlab']['process_exit']!=1 or decision['written'] or decision['readback_exit']!=1
+            or not decision['readback_message'].strip().endswith("KeyError: 'cycle_review'")
+            or decision['execution_sha256']!=ex['sha256'] or not same_record(proof['source'],ex)
+            or path.resolve()!=(Path(original['fresh_output_root'])/CYCLE/'execution.json').resolve()
+            or any(path.parent.glob('QUARANTINE_*.mat'))
+            or proof['schema']!='ecc_sma_hhex_downstream_warm_C2_readback_v1'
+            or not same_record(proof['registration'],original_info) or not proof['post_exit_evidence_only']
+            or not proof['C2_scope_pass'] or not proof['C2_original_and_routed_mechanism_pass'] or not proof['C2_capacity_pass']
+            or proof['candidate_may_be_quarantined_for_separate_next_seam_audit'] or proof['restart_eligible']
+            or proof['sample_count']!=CYCLE_TICKS[1]-CYCLE_TICKS[0]+1 or proof['named_channels']!=COLS):
+        raise ValueError('Require the sealed completed C2 that lost only the terminal export')
+    check_producer(Path(__file__).name,post['readback_commit'],post['readback_source_sha256'])
+    e,digest=arm_output(path,CYCLE,CYCLE_TICKS,origin['sha256'],s['source_operating_point'],c1)
+    if ex['sha256']!=digest or not same_record(e['entry_readback'],prior['entry_readback']):
+        raise ValueError('Original C2 execution or short witness changed')
+    files=(original_info,spec['post_exit_result'],post['original_run_result'],post['terminal_decision'],post['cycle_readback'],
+           proof['cycle_review'],ex,prior['entry_readback'],prior['cycle_matlab']['logfile'],*e['packets'].values())
+    x['protected'].update({f['path']:f['sha256'] for f in files})
+    return ex,e,prior['entry_readback'],proof['cycle_review']
+
+
+def entire_replay_is_exact(parity):
+    return bool(exact(parity,COLS) and parity['window_samples']==CYCLE_TICKS[1]-CYCLE_TICKS[0]+1)
+
+
 def cycle_view(x,c1,template,e,path):
     t,full,clock=arm_packets(e,path.parent,*CYCLE_TICKS,groups=GROUPS|{'workspace':37})
     shifted=dict(template,tl=c1['tl'],thermal=c1['thermal'],boundary=record(c1['e']['boundary']))
@@ -156,6 +199,9 @@ def audit(a,r,s,entry_reg,x,old,c1,source,output,*,prior_cycle=None):
         raise ValueError('Wrong immutable warm C2 execution')
     e=record(source)
     post_exit=prior_cycle is not None
+    reacquisition='terminal_reacquisition' in r
+    if reacquisition and post_exit:
+        raise ValueError('The reacquisition requires live terminal admission')
     result=dict(schema='ecc_sma_hhex_downstream_warm_C2_readback_v1',source=source,
                 registration=info(a.registration,a.registration_sha256),C2_scope_pass=False,
                 C2_original_and_routed_mechanism_pass=False,C2_capacity_pass=False,full_cycle_mechanism_evaluated=False,
@@ -184,6 +230,18 @@ def audit(a,r,s,entry_reg,x,old,c1,source,output,*,prior_cycle=None):
         passed=bool(exact(prefix,COLS) and prefix['window_samples']==501 and exact(first,COLS) and m and cap)
         cycle=path.with_name('cycle_02_physics_review.json')
         g['absolute_window_s']=[10,20]
+        if reacquisition:
+            origin,old_run,old_entry,ledger=reacquisition_reference(r,s,c1,x)
+            if old_run['process_pid']==e['process_pid'] or not same_record(e['entry_readback'],old_entry):
+                raise ValueError('Reacquisition changed the independent witness or reused a process')
+            if not same_record(e['reference_C2_execution'],origin):
+                raise ValueError('The worker did not bind the original C2 before integration')
+            _,original,_=arm_packets(old_run,Path(origin['path']).parent,*CYCLE_TICKS,groups=GROUPS|{'workspace':37})
+            parity=compare_packet(original,full,*CYCLE_TICKS,reference_origin=CYCLE_TICKS[0])
+            same_ledger=record(ledger)==g
+            passed=passed and entire_replay_is_exact(parity) and same_ledger
+            result.update(reference_C2_execution=origin,reference_C2_physics_ledger=ledger,
+                          exact_reference_C2_trajectory=parity,reference_C2_physics_ledger_equal=same_ledger)
         if post_exit:
             if Path(prior_cycle['path']).resolve()!=cycle.resolve() or record(prior_cycle)!=g:
                 raise ValueError('Post-exit readback differs from the original physical ledger')
@@ -237,21 +295,29 @@ def attach_diagnostics(result,root,proof,x,old,c1):
 def schedule(a,r,s,entry_reg,x,old,c1):
     entry_root=Path(s['fresh_output_root'])
     cycle_root=Path(r['fresh_output_root'])
-    if entry_root.exists() or cycle_root.exists():
-        raise FileExistsError('Registered roots must be fresh; do not rerun a completed stage')
-    entry_root.mkdir()
+    if cycle_root.exists():
+        raise FileExistsError('Require a fresh cycle root; do not rerun a completed stage')
     result=dict(schema='ecc_sma_hhex_downstream_warm_C2_result_v1',registration=info(a.registration,a.registration_sha256),
         entry_pass=False,C2_scope_pass=False,candidate_written=False,periodic_gate_evaluated=False,
         production_recovery_allowed=False,Table4_eligible=False)
-    receipt=launch(a.matlab,entry_root,ENTRY,(REPO,entry_reg,r['entry_registration']['sha256'],entry_root,ENTRY,'',''))
-    result['entry_matlab']=receipt
-    if receipt['completed']:
-        try:
-            f,passed=review_entry(r,s,entry_reg,x,c1,receipt)
-            result['entry_readback']=info(f)
-            result['entry_pass']=passed
-        except Exception as error:
-            result['entry_readback_error']=f'{type(error).__name__}: {error}'
+    if 'terminal_reacquisition' in r:
+        origin,_,b,_=reacquisition_reference(r,s,c1,x)
+        reference_entry(r,s,entry_reg,x,c1,b)
+        verify_protected(x['protected'])
+        result.update(entry_pass=True,entry_readback=b,reference_C2_execution=origin,reused_existing_entry=True)
+    else:
+        if entry_root.exists():
+            raise FileExistsError('Require a fresh entry root; use a sealed reacquisition for an existing witness')
+        entry_root.mkdir()
+        receipt=launch(a.matlab,entry_root,ENTRY,(REPO,entry_reg,r['entry_registration']['sha256'],entry_root,ENTRY,'',''))
+        result['entry_matlab']=receipt
+        if receipt['completed']:
+            try:
+                f,passed=review_entry(r,s,entry_reg,x,c1,receipt)
+                result['entry_readback']=info(f)
+                result['entry_pass']=passed
+            except Exception as error:
+                result['entry_readback_error']=f'{type(error).__name__}: {error}'
     if result['entry_pass']:
         cycle_root.mkdir()
         b=result['entry_readback']
@@ -330,18 +396,26 @@ def recover(a,r,s,entry_reg,x,old,c1):
 
 
 def main(a):
-    r,s,e,x,old,c1=verified_sources(a)
+    r,s,entry_reg,x,old,c1=verified_sources(a)
     if a.execution:
         output=a.execution.with_name(CYCLE_REVIEW)
-        proof=audit(a,r,s,e,x,old,c1,info(a.execution,a.execution_sha256),output)
+        proof=audit(a,r,s,entry_reg,x,old,c1,info(a.execution,a.execution_sha256),output)
         print('C2_READBACK_JSON='+json.dumps(info(output)|{'C2_scope_pass':proof['C2_scope_pass']}))
         return 0 if proof['C2_scope_pass'] else 2
     if a.recover_post_exit:
-        return recover(a,r,s,e,x,old,c1)
+        return recover(a,r,s,entry_reg,x,old,c1)
     if a.preflight:
+        if 'terminal_reacquisition' in r:
+            src,prior_execution,b,_=reacquisition_reference(r,s,c1,x)
+            _,entry=reference_entry(r,s,entry_reg,x,c1,b)
+            _,full,_=arm_packets(prior_execution,Path(src['path']).parent,*CYCLE_TICKS,groups=GROUPS|{'workspace':37})
+            if not entire_replay_is_exact(compare_packet(full,full,*CYCLE_TICKS,reference_origin=CYCLE_TICKS[0])):
+                raise ValueError('The sealed reference cannot support an exact replay check')
+            verify_protected(x['protected'])
+            print(f'PREVIOUS_ENTRY_AND_FULL_C2_AVAILABLE: {len(entry)} and {len(full)} trace identities; no entry rerun.')
         print(f'PREFLIGHT_DOWNSTREAM_C2_VERIFIED: {len(c1["data"])} C1 traces, one complete 10 s point, immutable model and commands.')
         return 0
-    return schedule(a,r,s,e,x,old,c1)
+    return schedule(a,r,s,entry_reg,x,old,c1)
 
 
 if __name__=='__main__':
