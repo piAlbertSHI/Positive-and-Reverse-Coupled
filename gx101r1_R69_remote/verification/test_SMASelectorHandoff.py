@@ -1,8 +1,11 @@
 import unittest
 
 import numpy as np
+from scipy.interpolate import RegularGridInterpolator
 
-from Run_HeatDriveECC_SMASelectorHandoff import ARM_NAMES, STEPS, add_valve_meters, decide, score_flow, split_branch
+from Run_HeatDriveECC_SMASelectorHandoff import (
+    ARM_NAMES, STEPS, add_valve_meters, decide, eos_initial_temperature, score_flow, split_branch,
+)
 
 
 class SelectorFixtureTest(unittest.TestCase):
@@ -37,6 +40,15 @@ class SelectorFixtureTest(unittest.TestCase):
         rows[0]['ref_difference']['flow_gate_max_kg_s']=2e-5
         q['split38',.0005][2100]+=.002
         self.assertFalse(decide(b,rows,q)['switch_fixture_scope_pass'])
+
+    def test_fixed_mass_init_preserves_u_at_new_algebraic_pressure(self):
+        Ts=np.array([300.,320.,360.]);Ps=np.array([.4e6,.8e6,1.5e6])
+        table=RegularGridInterpolator((Ts,Ps),4200*(Ts[:,None]-273.16)-.0002*Ps[None,:])
+        u0=float(table((330.,.846e6)))
+        actual=eos_initial_temperature(table,.846e6-25.,u0)
+        self.assertNotEqual(actual,330.)
+        self.assertAlmostEqual(float(table((actual,.846e6-25.))),u0,places=8)
+        with self.assertRaises(ValueError):eos_initial_temperature(table,.8e6,-1e4)
 
 
 if __name__=='__main__':

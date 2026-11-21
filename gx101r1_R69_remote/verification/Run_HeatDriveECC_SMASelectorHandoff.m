@@ -40,6 +40,11 @@ function r=Run_HeatDriveECC_SMASelectorHandoff(repo,input,sha)
                 'ReturnWorkspaceOutputs','on','SimscapeLogType','all','SimscapeLogName','simlog', ...
                 'SimscapeLogLimitData','off','SimscapeLogToSDI','off','LoadInitialState','off', ...
                 'SaveState','off','SaveFinalState','off','SaveOperatingPoint','off');
+            if ~isempty(b.projection)
+                assert(strcmp(roles{j},'split38'));
+                r.initialization=match_initial_pipe_stock(model,b,d);
+                assert(r.initialization.converged,'The fresh native pipe-energy projection did not converge.');
+            end
             path=fullfile(root,[model '.slx']);save_system(model,path);
             graph=fullfile(root,[model '_topology.json']);write_json(graph,Export_HeatDriveECC_TLConnectivity(model));
             r.models{end+1}=struct('arm',roles{j},'name',model,'model',artifact(path),'topology',artifact(graph));
@@ -98,6 +103,52 @@ function r=Run_HeatDriveECC_SMASelectorHandoff(repo,input,sha)
     output=fullfile(root,'execution.json');write_json(output,r);
     fprintf('FINAL_JSON=%s\n',jsonencode(artifact(output)));
     assert(r.complete,'HeatDriveECC:SMASelectorHandoffFailed','%s',r.failure);
+end
+
+function evidence=match_initial_pipe_stock(model,b,d)
+% Solve native algebraic pressure at entry, then use the EOS to prescribe the same u.
+    rows=b.blocks(strcmp({b.blocks.kind},'pipe'));rule=b.projection;
+    evidence=struct('converged',false,'probes',{{}},'maximum_preintegration_pipe_U_error_J',Inf, ...
+        'maximum_temperature_departure_K',0,'rejected_trajectory_used_for_initialization',false);
+    for k=1:rule.maximum_checks
+        probe=Simulink.SimulationInput(model).setModelParameter('StopTime', ...
+            scalar(b.start_abs_s+b.steps_s(1)),'CaptureErrors','on');
+        out=sim(probe);
+        assert(isempty(out.ErrorMessage) && strcmp(out.SimulationMetadata.ExecutionInfo.StopEvent,'ReachedStopTime'), ...
+            'Initial-state-only integration failed: %s',out.ErrorMessage);
+        names={};P=[];T=[];U=[];target=[];Tnext=[];
+        for x=rows(:).'
+            node=simscape.logging.findNode(out.simlog,[model '/' x.name]);
+            p=initial(node,'p_I','Pa',b.start_abs_s);
+            t=initial(node,'T_I','K',b.start_abs_s);
+            u=initial(node,'u_I','J/kg',b.start_abs_s);
+            curve=interp1(d.init_p_grid_Pa,d.init_u_grid_J_kg.',p,'linear');
+            assert(all(isfinite(curve)) && all(diff(curve)>0));
+            required=interp1(curve(:),d.init_T_grid_K,x.U0_J/x.nominal_mass_kg,'linear');
+            assert(isfinite(required) && abs(required-x.T0_K)<=rule.max_derived_temperature_change_K, ...
+                'Unphysical or out of range thermal departure at %s',x.name);
+            names{end+1}=x.name;P(end+1)=p;T(end+1)=t;U(end+1)=u*x.nominal_mass_kg; %#ok<AGROW>
+            target(end+1)=x.U0_J;Tnext(end+1)=required; %#ok<AGROW>
+        end
+        clear out
+        err=max(abs(U-target));dT=max(abs(T-[rows.T0_K]));
+        fprintf('CONSERVATIVE_PIPE_ENTRY_CHECK=%d MAX_U_ERROR_J=%.9g MAX_DT_K=%.9g\n',k,err,dT);
+        evidence.probes{end+1}=struct('pipe_names',{names},'actual_p_Pa',P,'actual_T_K',T,'actual_U_J',U, ...
+            'target_U_J',target,'EOS_temperature_at_native_p_K',Tnext);
+        if err<rule.precheck_energy_limit_J && dT<=rule.max_derived_temperature_change_K
+            evidence.converged=true;evidence.maximum_preintegration_pipe_U_error_J=err;
+            evidence.maximum_temperature_departure_K=dT;return
+        end
+        if k<rule.maximum_checks
+            for j=1:numel(names),set_param([model '/' names{j}],'T0',scalar(Tnext(j)));end
+        end
+    end
+end
+
+function a=initial(node,name,target,t0)
+    [t,v,u]=Read_HeatDriveECC_NativeSeries(node.child(name));
+    assert(~isempty(t) && abs(t(1)-t0)<1e-10,'Expected fresh initialized first sample.');
+    a=value(simscape.Value(v(1),u),target);
 end
 
 function assemble(model,role,source,stock,b,d)

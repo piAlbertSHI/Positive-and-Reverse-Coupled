@@ -139,13 +139,7 @@ def every_check(value):
     return all(every_check(v) for v in value.values()) if isinstance(value,dict) else bool(value)
 
 
-def matched_reference_contract(reuse):
-    r=record(reuse['preceding_result']);a=record(reuse['preceding_readback']);e=record(r['execution'])
-    if (r['passed'] or r['solver_exit']!=0 or not e['complete'] or e['sim_calls']!=4
-            or not same_record(a['sealed_result'],reuse['preceding_result']) or not a['reference_reacquisition_pass']
-            or not a['split_has_guarded_numerical_flow_margin'] or a['split_physical_including_initial_coordinates_pass']
-            or a['switch_fixture_scope_pass']):
-        raise ValueError('Require sealed initial-coordinate rejection and an actually accepted reference')
+def require_pressure_only_initial_disagreement(a):
     for run in (row for row in a['arms'] if row['arm']=='split38'):
         if not all(every_check(v) for k,v in run['checks'].items() if k!='finite_stocks_retained_initialized_and_heat_observed'):
             raise ValueError('Must diagnose anything besides the initial-energy disagreement before rerunning')
@@ -155,19 +149,41 @@ def matched_reference_contract(reuse):
                 or abs(s['initial_minus_declared']['internal_energy_J']-
                        s['initial_minus_declared']['EOS_pressure_only_internal_energy_change_J'])>=1e-9 for s in failures):
             raise ValueError('Follow-up allowed only for the observed, pressure-predicted fixed-mass pipe U shift')
+
+
+def matched_reference_contract(reuse):
+    r=record(reuse['preceding_result']);a=record(reuse['preceding_readback']);e=record(r['execution'])
+    if (r['passed'] or r['solver_exit']!=0 or not e['complete'] or e['sim_calls']!=4
+            or not same_record(a['sealed_result'],reuse['preceding_result']) or not a['reference_reacquisition_pass']
+            or not a['split_has_guarded_numerical_flow_margin'] or a['split_physical_including_initial_coordinates_pass']
+            or a['switch_fixture_scope_pass']):
+        raise ValueError('Require sealed initial-coordinate rejection and an actually accepted reference')
+    require_pressure_only_initial_disagreement(a)
     return r,a,e
 
 
 def prepare(reg):
-    declared=record(reg);reuse=None;origin=0.;extra=[]
-    if declared['schema']=='ecc_sma_native_selector_low_flow_followup_v1':
-        p=ref_in_repo(declared['base_registration']);s=record(p);origin=declared['cycle_local_start_s']
-        reuse={k:declared[k] for k in ('preceding_result','preceding_readback')}
+    declared=record(reg);reuse=None;origin=0.;extra=[];projection=None
+    if declared['schema'] in ('ecc_sma_native_selector_low_flow_followup_v1','ecc_sma_native_selector_conservative_init_v1'):
+        follow=declared
+        if declared['schema']=='ecc_sma_native_selector_conservative_init_v1':
+            r2=record(declared['low_flow_result']);r2_read=record(r2['readback']);follow=record(r2['registration'])
+            projection=declared['projection']
+            if (r2['solver_exit']!=0 or r2['passed'] or follow['schema']!='ecc_sma_native_selector_low_flow_followup_v1'
+                    or not r2_read['reference_reacquisition_pass'] or not r2_read['split_has_guarded_numerical_flow_margin']
+                    or r2_read['split_physical_including_initial_coordinates_pass']
+                    or r2_read['new_simulation_window_local_s']!=[.075,10.]
+                    or projection!={'maximum_checks':3,'precheck_energy_limit_J':1e-8,'max_derived_temperature_change_K':1e-4}):
+                raise ValueError('Use conservative EOS initialization only for the diagnosed low-flow pipe shift')
+            require_pressure_only_initial_disagreement(r2_read)
+            extra.extend([declared['low_flow_result'],r2['registration'],r2['readback']])
+        p=ref_in_repo(follow['base_registration']);s=record(p);origin=follow['cycle_local_start_s']
+        reuse={k:follow[k] for k in ('preceding_result','preceding_readback')}
         old_arm,_,_=matched_reference_contract(reuse)
-        if (origin!=.075 or declared['absolute_start_s']!=40.075 or not same_record(p,old_arm['registration'])
+        if (origin!=.075 or follow['absolute_start_s']!=40.075 or not same_record(p,old_arm['registration'])
                 or declared['fresh_output_root']==s['fresh_output_root']):
             raise ValueError('Only the witnessed low-flow start is registered for the bounded new split arm')
-        extra=[p,*reuse.values(),old_arm['execution'],old_arm['inputs'],old_arm['stdout']]
+        extra.extend([p,*reuse.values(),old_arm['execution'],old_arm['inputs'],old_arm['stdout']])
     else:s=declared
     hand=record(s['selector_witness']);legacy=record(s['stock_witness'])
     if (s['schema']!='ecc_sma_native_selector_handoff_registration_v1' or s['steps_s']!=STEPS
@@ -245,6 +261,7 @@ def prepare(reg):
            components=components,installed=s['vendor'],scalars=scalars,fluid_params=fluid,protected_freeze=frozen,
            stop_abs_s=float(ticks[-1]),start_abs_s=float(ticks[start_index]),steps_s=STEPS,blocks=rows,
            clock_start_s=origin,active_arms=['split38'] if reuse else list(ARM_NAMES),matched_reference=reuse,
+           projection=projection,
            route_nets=dict(reference=ref,split38=wide),branches=[x[2] for x in cuts],
            controls=pi_blocks,pi_wires=[dict(dest=n,origins=list(src)) for n,src in PI_WIRES.items()],
            split=dict(geometry,volume_per_side_m3=vol,length_per_side_m=vol/area,area_m2=area),
@@ -255,6 +272,9 @@ def prepare(reg):
                 original_head_Pa=head[start_index:],original_integrator_Pa=i[start_index:],
                 original_stock_T_K=np.column_stack(T_history),heat_W=np.column_stack(heats),original_controls=np.column_stack(
                     [cmd[k][start_index:] for k in ('target','bias','enable','reset')]))
+    if projection:
+        tg,pg=table['u'].grid
+        data.update(init_T_grid_K=tg,init_p_grid_Pa=pg,init_u_grid_J_kg=table['u'].values)
     return b,data,table,deps
 
 
@@ -305,6 +325,13 @@ def score_flow(t,flow,bands):
     return rows
 
 
+def eos_initial_temperature(u_table,p,specific_u):
+    temp,_=u_table.grid;curve=u_table((temp,np.full_like(temp,p)))
+    if np.any(np.diff(curve)<=0.) or not curve[0]<=specific_u<=curve[-1]:
+        raise ValueError('Fixed-mass pipe initialization would extrapolate outside the original EOS')
+    return float(np.interp(specific_u,curve,temp))
+
+
 def review_arm(pkt,b,data,meta,ref_model,u_table):
     step=meta['step_s'];arm=meta['arm'];model=ref_model;wide=arm=='split38';p=model+'/'
     origin=b.get('clock_start_s',0.);relative=np.arange(round((10-origin)/step)+1)*step
@@ -348,7 +375,12 @@ def review_arm(pkt,b,data,meta,ref_model,u_table):
             coat=[by_tag[(role,k)] for k in opts]
         expected=np.interp(t,data['absolute_s'],data['heat_W'][:,r['heat_column']-1]);heat_err=near(Q-expected)
         L=ledger(clock,M,U,md,phi+Q);good=L['mass_closure_pass'] and L['energy_closure_pass']
-        initial=bool(abs(M[0]-r['M0_kg'])<1e-13 and abs(U[0]-r['U0_J'])<1e-7 and abs(T[0]-r['T0_K'])<1e-8)
+        policy='literal_public_M_U_T';expected_T=r['T0_K'];ok_thermal_shift=True
+        if wide and r['kind']=='pipe' and b.get('projection'):
+            policy='matched_public_M_U_and_EOS_temperature_at_actual_pressure'
+            expected_T=eos_initial_temperature(u_table,P[0],r['U0_J']/r['nominal_mass_kg'])
+            ok_thermal_shift=bool(abs(T[0]-r['T0_K'])<=b['projection']['max_derived_temperature_change_K'])
+        initial=bool(abs(M[0]-r['M0_kg'])<1e-13 and abs(U[0]-r['U0_J'])<1e-7 and abs(T[0]-expected_T)<1e-8 and ok_thermal_shift)
         if r['kind']=='common':initial=initial and bool(abs(P[0]-r['p0_Pa'])<1e-3)
         active_tags=all(x['isDifferential'] and x['isRetained'] for x in coat)
         gate_closure.append(good);network_checks.append(initial and heat_err<1e-6 and active_tags)
@@ -357,7 +389,8 @@ def review_arm(pkt,b,data,meta,ref_model,u_table):
         if r['kind']=='pipe':
             delta['EOS_pressure_only_internal_energy_change_J']=float(M[0]*(u_table((r['T0_K'],P[0]))-u_table((r['T0_K'],r['p0_Pa']))))
         stock_audit.append(dict(name=role,kind=r['kind'],initial_state_matches_public_coordinates=initial,ledger=L,
-            initial_minus_declared=delta,compiled_stock_tags=coat,native_thermal_source_error_W=heat_err,
+            initial_minus_declared=delta,initial_basis=policy,initial_temperature_minus_expected_K=float(T[0]-expected_T),
+            compiled_stock_tags=coat,native_thermal_source_error_W=heat_err,
             temperature_K=span(T),pressure_Pa=span(P)))
         energies.append(U);masses.append(M);heat.append(Q);scope_T.append(T)
     closure=ledger(clock,sum(masses),sum(energies),np.zeros_like(T),sum(heat)+power)
@@ -417,6 +450,10 @@ def audit(root,e,b,d):
             or {r['arm'] for r in e['models']}!=set(arms)):
         raise ValueError('A bounded arm pair did not finish; do not upgrade partial evidence')
     check_producer(RUNNER+'.m',e['producer_commit'],e['producer_sha256'])
+    proj=b.get('projection');init=e.get('initialization')
+    if proj and (not init or not init['converged'] or not 1<=len(init['probes'])<=proj['maximum_checks']
+                 or init['maximum_preintegration_pipe_U_error_J']>=proj['precheck_energy_limit_J']):
+        raise ValueError('No witnessed conservative native initialization before the two new runs')
     states=[];flow={};names={};u_table=fluid_transport(b['fluid_params'])['u']
     for q in e['models']:
         for r in (q['model'],q['topology']):
@@ -443,6 +480,7 @@ def audit(root,e,b,d):
     return dict(schema='ecc_sma_selector_handoff_readback_v1',arms=states,**decide(b,states,flow),
                 actual_C5_wall_heat_replay=True,closed_liquid_without_pressure_reservoir=True,
                 new_simulation_window_local_s=[origin,10.],reused_reference=bool(b.get('matched_reference')),
+                initial_pipe_energy_projection=init,
                 hardware_pump_or_packaging_approved=False,coupled_state_qualified=False,production_recovery_allowed=False,table4_eligible=False)
 
 
