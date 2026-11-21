@@ -2,6 +2,8 @@ function result=Run_HeatDriveECC_SegmentedRoutedSmoke(repo,c2_input,c2_input_sha
 % Short real-model smoke run for the runner-bound segmented routed library.
 assert(strcmp(version('-release'),'2025b'));
 repo=char(repo);c2_input=char(c2_input);output_root=char(output_root);
+assert(isfolder(fullfile(repo,'verification')), ...
+    'repo must be the gx101r1_R69_remote repository root.');
 assert(~isfolder(output_root) && stop_s>0 && stop_s<=0.5, ...
     'The smoke output root must not exist and stop time must be in (0, 0.5].');
 verify(c2_input,c2_input_sha);b=jsondecode(fileread(c2_input));
