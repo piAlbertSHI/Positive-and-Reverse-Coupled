@@ -442,12 +442,14 @@ def separated_budget(balance,bridge,pump,se_shaft):
         no_external_COP_or_complete_mechanical_first_law_claim=True)
 
 
-def routed_initial_budget(initial, design, routed, stocks):
+def routed_initial_budget(initial, design, routed, stocks, additional_chambers=()):
     budget=design['initialization_admission']
     T=[r for r in initial if r['unit']=='K']
     sites={r['block_path'] for r in routed['routes']}
+    count=98+len(additional_chambers)
     if (routed['schema']!='ecc_sma_routed_inventory_cold_prefix_v1' or len(sites)!=2
-            or len(T)!=98 or len({r['path'] for r in T})!=98 or set(stocks)!=sites
+            or len(T)!=count or len({r['path'] for r in T})!=count or set(stocks)!=sites
+            or not set(additional_chambers).issubset({r['path'].rsplit('/',1)[0] for r in T})
             or budget['authorizes_long_chain_seed']):
         raise ValueError('Incorrect coverage of the routed cold inventory')
     mass=sum(float(x['M'][0]) for x in stocks.values())
@@ -455,8 +457,8 @@ def routed_initial_budget(initial, design, routed, stocks):
     error_mass=abs(mass-routed['actual_common_mass0_kg'])
     error_E=abs(energy-routed['actual_common_E0_J'])
     error_T=max(r['abs_error'] for r in T)
-    gates=dict(all_98_initial_temperatures=error_T<=budget['temperature_budget_K'],
-               matched_common_mass=error_mass<=budget['common_mass_budget_kg'],
+    gates={f'all_{count}_initial_temperatures':error_T<=budget['temperature_budget_K']}
+    gates.update(matched_common_mass=error_mass<=budget['common_mass_budget_kg'],
                matched_common_expanded_energy=error_E<=budget['common_expanded_energy_budget_J'])
     return dict(budget=budget,checks=gates,pass_=all(gates.values()),temperature_count=len(T),
                 maximum_initial_temperature_error_K=error_T,combined_initial_mass_kg=mass,
@@ -465,16 +467,21 @@ def routed_initial_budget(initial, design, routed, stocks):
                 not_a_long_chain_seed=True)
 
 
-def evaluate_cycle(e,d,plan,init,design,liquid,*,cold_start,expected_hex_routes=None,routed=None):
+def evaluate_cycle(e,d,plan,init,design,liquid,*,cold_start,expected_hex_routes=None,routed=None,
+                   additional_endpoint_chambers=()):
     t=d['time'];o=d['options'];v=o['validation']
     rows=storage(d);stock,local,new_initial,motion,power,openings,face_volume=compliant_terms(d,plan,init,cold_start=cold_start)
     sma=[r for r in rows if r['kind'] in ('Endpoint Buffer','Endpoint Chamber')]
     sma_local=[dict(path=r['path'],**ledger(t,r['M'],r['U'],r['mdot'],r['power'])) for r in sma]
+    added=set(additional_endpoint_chambers)
+    if len(added)!=len(additional_endpoint_chambers) or (added and routed is None):
+        raise ValueError('Additional endpoint chambers require a separate routed inventory contract')
     if routed is None and len(sma)!=3:
         raise ValueError('The two retained SMA chambers and common buffer are required')
     if routed is not None:
         extra={r['block_path'] for r in routed['routes']}
-        if (len(extra)!=2 or len(sma)!=4 or not extra.issubset({x['path'] for x in sma})
+        if (len(extra)!=2 or len(sma)!=4+len(added) or added & extra
+                or not (extra|added).issubset({x['path'] for x in sma})
                 or any(r['kind']!='Endpoint Chamber' for r in sma)):
             raise ValueError('The two retained SMA chambers and both separate routed stocks are required')
     initial_budget=None;old_initial=[]
@@ -489,7 +496,8 @@ def evaluate_cycle(e,d,plan,init,design,liquid,*,cold_start,expected_hex_routes=
                 p=x['block_path']
                 old_initial.append(dict(path=p+'/T_I',unit='K',priority='High',
                     **compare_initial(native_value(d,p,'T_I','K')[0],x['T0_K'])))
-            initial_budget=routed_initial_budget(old_initial+new_initial,design,routed,{r['path']:r for r in sma if r['path'] in extra})
+            initial_budget=routed_initial_budget(old_initial+new_initial,design,routed,
+                {r['path']:r for r in sma if r['path'] in extra},additional_endpoint_chambers)
     boundary=sources(d,expected_roles=SE_SOURCE_ROLES)
     pump=engineering_pumps(d,0,10,expected_count=1)
     pump_path=pump[0]['source_path']

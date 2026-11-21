@@ -171,10 +171,12 @@ def read_C1_entry(reg, *, check_packets=False):
     return s, e
 
 
-def check_cycle(e,data,plan,init,design,d,expected_routes,*,cold_start,stock_faces=None):
+def check_cycle(e,data,plan,init,design,d,expected_routes,*,cold_start,stock_faces=None,
+                additional_endpoint_chambers=()):
     t=data['time']
     common,columns=evaluate_cycle(e,data,plan,init,design,wire_nets(data['tl'],**LIQUID_WIRE),
-        cold_start=cold_start,routed=d,expected_hex_routes=expected_routes)
+        cold_start=cold_start,routed=d,expected_hex_routes=expected_routes,
+        additional_endpoint_chambers=additional_endpoint_chambers)
     left,right=d['pressure_design']['original_pressure_box_Pa']
     new=[]
     stock_faces={} if stock_faces is None else stock_faces
