@@ -18,6 +18,7 @@ load_system(library);
 candidate=find_system('ecc_sma_routed_segmented_lib','SearchDepth',1, ...
     'BlockType','SimscapeBlock','SourceFile','ecc_sma_routed_segmented.segmented_routed_inventory');
 assert(isscalar(candidate));
+replacement_reference=candidate{1};
 
 target=fullfile(output_root,'heatdrive_ecc_coupled_se21.slx');copyfile(source_model,target);
 assert(strcmp(file_hash(target),file_hash(source_model)));
@@ -40,8 +41,7 @@ records=cell(1,numel(selected));
 for k=1:numel(selected)
     old=[model '/' selected{k}];assert(strcmp(get_param(old,'SourceFile'),'ecc_sma_routed.routed_inventory'));
     old_names=get_param(old,'MaskNames');old_values=get_param(old,'MaskValues');
-    replacement=replace_block(model,'Name',selected{k}, ...
-        'ecc_sma_routed_segmented_lib/segmented_routed_inventory','noprompt');
+    replacement=replace_block(model,'Name',selected{k},replacement_reference,'noprompt');
     if ischar(replacement),replacement={replacement};end
     assert(isscalar(replacement));new=replacement{1};
     copied=copy_common_mask_values(old_names,old_values,new);
