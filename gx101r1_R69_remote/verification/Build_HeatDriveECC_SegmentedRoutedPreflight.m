@@ -104,10 +104,16 @@ function yes=same_edges(a)
 yes=~isempty(a.edges);
 end
 function yes=same_edge_keys(a,b)
-f=@(x)sort(cellfun(@(e)sort({x.vertices{e.a}.key,x.vertices{e.b}.key}), ...
-    x.edges,'UniformOutput',false));
+f=@(x)edge_strings(x);
 % Compare the endpoint sets; edge ordering and generated handles are irrelevant.
 ea=f(a);eb=f(b);yes=isequal(ea,eb);
+end
+function out=edge_strings(x)
+out=cell(1,numel(x.edges));
+for k=1:numel(x.edges)
+    e=x.edges(k);q=sort({x.vertices{e.a}.key,x.vertices{e.b}.key});out{k}=strjoin(q,'|');
+end
+out=sort(out);
 end
 function r=read_json(path)
 r=jsondecode(fileread(path));
