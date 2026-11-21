@@ -1,0 +1,140 @@
+component inventory_chamber
+% Finite connector (TL) with explicit mass/energy coordinates and the same EOS.
+nodes
+    A = foundation.thermal_liquid.thermal_liquid;
+    B = foundation.thermal_liquid.thermal_liquid;
+    H = foundation.thermal.thermal;
+end
+parameters
+    volume = {1.6084954386379741e-6, 'm^3'};
+    area = {8.04247719318987e-6, 'm^2'};
+    length = {0.2, 'm'};
+    Dh = {0.0032, 'm'};
+    roughness = {15e-6, 'm'};
+    initial_mass = {0.0015915, 'kg'};
+    initial_energy = {178.74, 'J'};
+    temperature_grid = {[273.16; 373.16], 'K'};
+    pressure_grid = {[0.45 5], 'MPa'};
+    density_at_first_pressure = {[1000; 960], 'kg/m^3'};
+    pressure_density_factor = {[1 1.002], '1'};
+    internal_energy_table = {[100 80; 418000 417300], 'J/kg'};
+end
+variables
+    mass_delta = {value={0,'kg'}, priority=priority.high};
+    energy_delta = {value={0,'J'}, priority=priority.high};
+    p_I = {600000,'Pa'};
+    T_I = {300,'K'};
+end
+variables (Access=private)
+    mdot_A = {0,'kg/s'};
+    mdot_B = {0,'kg/s'};
+    Phi_A = {0,'W'};
+    Phi_B = {0,'W'};
+    Q_H = {0,'W'};
+end
+branches
+    mdot_A : A.mdot -> *;
+    mdot_B : B.mdot -> *;
+    Phi_A : A.Phi -> *;
+    Phi_B : B.Phi -> *;
+    Q_H : H.Q -> *;
+end
+intermediates (Access=private)
+    stored_mass = initial_mass+mass_delta;
+    stored_energy = initial_energy+energy_delta;
+    rho_I = stored_mass/volume;
+    u_I = stored_energy/stored_mass;
+    rho_forward = tablelookup(A.T_TLU,A.p_TLU,A.rho_TLU,T_I,p_I,interpolation=linear,extrapolation=linear);
+    u_forward = tablelookup(A.T_TLU,A.p_TLU,A.u_TLU,T_I,p_I,interpolation=linear,extrapolation=linear);
+    mu_I = tablelookup(A.T_TLU,A.p_TLU,A.mu_TLU,T_I,p_I,interpolation=linear,extrapolation=nearest);
+    pressure_loss_A = foundation.thermal_liquid.elements.pipe_friction( ...
+        mdot_A,rho_I,mu_I,area,Dh,length/2,roughness/Dh,2000,4000,64);
+    pressure_loss_B = foundation.thermal_liquid.elements.pipe_friction( ...
+        mdot_B,rho_I,mu_I,area,Dh,length/2,roughness/Dh,2000,4000,64);
+end
+annotations
+    [stored_mass,stored_energy,rho_forward,u_forward] : ExternalAccess=observe;
+    rho_forward : LoggingUnit='kg/m^3';
+    u_forward : LoggingUnit='J/kg';
+end
+equations
+    assert(volume>0 && area>0 && length>0 && Dh>0 && roughness>0)
+    assert(abs(volume-area*length)<{1e-15,'m^3'})
+    assert(initial_mass>0 && stored_mass>0)
+    let
+        [T,p] = invert_eos(rho_I,u_I,temperature_grid,pressure_grid, ...
+            density_at_first_pressure,pressure_density_factor,internal_energy_table);
+    in
+        T_I == T;
+        p_I == p;
+    end
+    H.T == T_I;
+    A.p-p_I == pressure_loss_A;
+    B.p-p_I == pressure_loss_B;
+    der(mass_delta) == mdot_A+mdot_B;
+    der(energy_delta) == Phi_A+Phi_B+Q_H;
+    assert(p_I>=A.p_min && p_I<=A.p_max)
+    assert(T_I>=A.T_min && T_I<=A.T_max)
+    assert(A.p>=A.p_min && A.p<=A.p_max && B.p>=A.p_min && B.p<=A.p_max)
+    assert(A.T>=A.T_min && A.T<=A.T_max && B.T>=A.T_min && B.T<=A.T_max)
+end
+components (ExternalAccess=none)
+    convection_A = foundation.thermal_liquid.port_convection(flow_area=area,length_scale=Dh);
+    convection_B = foundation.thermal_liquid.port_convection(flow_area=area,length_scale=Dh);
+end
+connections
+    connect(A,convection_A.port)
+    connect(B,convection_B.port)
+end
+equations
+    convection_A.mdot == mdot_A;
+    convection_B.mdot == mdot_B;
+    convection_A.Phi == Phi_A;
+    convection_B.Phi == Phi_B;
+    convection_A.u_I == u_I;
+    convection_B.u_I == u_I;
+end
+end
+
+function [T,p] = invert_eos(rho,u,T_grid,p_grid,rho_first,factor,u_table)
+    definitions
+        % Bilinear density is a product of two linear interpolants for this water table.
+        t0 = tablelookup(u_table(:,1),T_grid,u,interpolation=linear,extrapolation=linear);
+        t_prior = t0+{0.05,'K'};
+        e_prior = energy_at_density(t_prior,rho,T_grid,p_grid,rho_first,factor,u_table)-u;
+        e0 = energy_at_density(t0,rho,T_grid,p_grid,rho_first,factor,u_table)-u;
+        t1 = next_temperature(t0,t_prior,e0,e_prior);
+        e1 = energy_at_density(t1,rho,T_grid,p_grid,rho_first,factor,u_table)-u;
+        t2 = next_temperature(t1,t0,e1,e0);
+        e2 = energy_at_density(t2,rho,T_grid,p_grid,rho_first,factor,u_table)-u;
+        t3 = next_temperature(t2,t1,e2,e1);
+        e3 = energy_at_density(t3,rho,T_grid,p_grid,rho_first,factor,u_table)-u;
+        T = next_temperature(t3,t2,e3,e2);
+        p = pressure_at_density(T,rho,T_grid,p_grid,rho_first,factor);
+    end
+end
+
+function p = pressure_at_density(T,rho,T_grid,p_grid,rho_first,factor)
+    definitions
+        reference = tablelookup(T_grid,rho_first,T,interpolation=linear,extrapolation=linear);
+        p = tablelookup(factor,p_grid,rho/reference,interpolation=linear,extrapolation=linear);
+    end
+end
+
+function u = energy_at_density(T,rho,T_grid,p_grid,rho_first,factor,u_table)
+    definitions
+        p = pressure_at_density(T,rho,T_grid,p_grid,rho_first,factor);
+        u = tablelookup(T_grid,p_grid,u_table,T,p,interpolation=linear,extrapolation=linear);
+    end
+end
+
+function next = next_temperature(T,prior,e,e_prior)
+    definitions
+        % Smooth fallback at roundoff; intermediate trial pressures are not clipped.
+        d = T-prior;
+        width = {1e-9,'K'};
+        slope = ((e-e_prior)*d+{3500,'J/(kg*K)'}*width^2)/(d^2+width^2);
+        safe = min(max(slope,{2400,'J/(kg*K)'}),{4900,'J/(kg*K)'});
+        next = T-e/safe;
+    end
+end
