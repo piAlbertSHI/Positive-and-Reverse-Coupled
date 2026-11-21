@@ -272,7 +272,7 @@ def audit_arm(t,pkt,a,b,data,table):
     hydraulic=-h*qA
     p_bound=min(p_min-p_lo,p_hi-p_max)
     checks=dict(native_pressure_source_head_and_PI=h_source<1e-4 and h_fixed<1e-6 and source_flow_err<1e-10,
-        pi_starts_at_original_release=abs(I[0]-a['integral_initial_Pa'])<1e-8 and abs(z[0]-a['lag_initial_kg_s'])<1e-9,
+        pi_starts_at_original_release=bool(abs(I[0]-a['integral_initial_Pa'])<1e-8 and abs(z[0]-a['lag_initial_kg_s'])<1e-9),
         exterior_and_K_laws=ext_err<.1 and float(rat.max())<2. and near(head_ext+fit)<1e6,
         prescribed_exterior_pressure=anchor_err<1e-4,
         positive_usable_absolute_pressure_reserve=p_bound>0.,
