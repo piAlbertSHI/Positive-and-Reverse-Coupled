@@ -19,6 +19,10 @@ target=fullfile(output_root,'heatdrive_ecc_coupled_se21.slx');copyfile(source_mo
 Load_HeatDriveECC_SMARoutedRuntime(v,s,ref,target,output_root);
 verify_library(b.routed_library.path,b.routed_library.sha256);addpath(fileparts(b.routed_library.path));
 if bdIsLoaded('ecc_sma_routed_lib'),close_system('ecc_sma_routed_lib',0);end
+if isfield(b,'staged_library')
+    verify_library(b.staged_library.path,b.staged_library.sha256);
+    addpath(fileparts(b.staged_library.path),'-begin');load_system(b.staged_library.path);
+end
 load_system(library);load_system(target);[~,model]=fileparts(target);
 liquid=Export_HeatDriveECC_TLConnectivity(model);
 thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
