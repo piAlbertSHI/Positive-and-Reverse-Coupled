@@ -3,8 +3,26 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
     assert(strcmp(version('-release'),'2025b'));
     s=read_verified(registration,digest);
     whole=strcmp(arm,'C003');down_entry=strcmp(arm,'D_entry');down_cycle=strcmp(arm,'D_C002');
-    downstream=down_entry || down_cycle;held=whole || down_cycle;
-    if down_cycle
+    down_next=strcmp(arm,'D_C2_entry');down_c3=strcmp(arm,'D_C003');
+    from_downstream_C2=down_next || down_c3;
+    downstream=down_entry || down_cycle || from_downstream_C2;held=whole || down_cycle || down_c3;
+    if from_downstream_C2
+        c=s;
+        assert(strcmp(c.schema,'ecc_sma_hhex_downstream_warm_C3_registration_v1') && ...
+            c.command_end_tick==30000 && c.terminal_state_held_in_memory_until_review && ...
+            ~c.production_recovery_allowed && ~c.table4_eligible && same_file(root,c.fresh_output_root));
+        parent=read_verified(fullfile(repo,c.C2_registration.repo_path),c.C2_registration.sha256);
+        assert(strcmp(parent.schema,'ecc_sma_hhex_downstream_warm_C2_registration_v1') && ...
+            isfield(parent,'terminal_reacquisition') && ~parent.production_recovery_allowed && ~parent.table4_eligible);
+        s=read_verified(fullfile(repo,parent.entry_registration.repo_path),parent.entry_registration.sha256);
+        if down_next
+            assert(nargin==7 && isempty(cut_review) && isempty(cut_digest));
+            win=c.seam_ticks(:).';assert(isequal(win,[20000 20500]));
+        else
+            assert(nargin==8 && ~isempty(cut_review) && ~isempty(cut_digest));
+            win=c.absolute_ticks(:).';assert(isequal(win,[20000 30000]));
+        end
+    elseif down_cycle
         assert(nargin==8 && ~isempty(cut_review) && ~isempty(cut_digest));
         c=s;
         assert(strcmp(c.schema,'ecc_sma_hhex_downstream_warm_C2_registration_v1') && ...
@@ -63,6 +81,7 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
     if held
         validator=fullfile(v,'Run_HeatDriveECC_SMARoutedWarmC3.py');
         if down_cycle,validator=fullfile(v,'Run_HeatDriveECC_HHEXDownstreamWarm.py');end
+        if down_c3,validator=fullfile(v,'Run_HeatDriveECC_HHEXDownstreamC3.py');end
         run.independent_readback_source_sha256=file_hash(validator);
         run.terminal_state_held_in_memory_until_review=true;
         if whole,run.warm_handoff_sha256=c.warm_handoff.sha256;end
@@ -72,6 +91,11 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
             [e,q,d,origin]=downstream_origin(repo,s);
             run.C1_execution_sha256=origin.execution.sha256;
             run.return_observation=e.return_observation;
+            if from_downstream_C2
+                [prior,q]=downstream_C2_origin(c,parent,e);
+                run.C2_execution_sha256=prior.cycle_matlab.execution.sha256;
+                run.C2_readback_sha256=prior.cycle_readback.sha256;
+            end
         else
             e=record(s.C2_execution);
             r=record(s.C2_readback);
@@ -119,11 +143,12 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
         horizons=ref.two_cycle_program.existing_input_horizons_s;
         run.original_command_hashes=Read_HeatDriveECC_SMARoutedCommands(model,horizons);
         assert(isequaln(run.original_command_hashes,e.commands),'The sealed original command prefix changed.');
-        if downstream
+        if downstream && ~from_downstream_C2
             assert(stop<=20 && numel(fieldnames(run.original_command_hashes))==28);
             run.command_hashes=run.original_command_hashes;run.unchanged_command_count=28;
         else
-            [horizons,witness]=extend_commands(names,horizons,s.command_end_tick);
+            if from_downstream_C2,last=c.command_end_tick;else,last=s.command_end_tick;end
+            [horizons,witness]=extend_commands(names,horizons,last);
             run.command_hashes=Read_HeatDriveECC_SMARoutedCommands(model,horizons);
             run.unchanged_command_count=numel(setdiff(fieldnames(horizons),names));
             for k=setdiff(fieldnames(horizons),names).'
@@ -141,15 +166,19 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
                 a.samples==501 && b.process_pid~=run.process_pid && ...
                 strcmp(b.model_sha256,e.model_sha256) && strcmp(b.source.sha256,s.C2_operating_point.sha256));
             assert(isequaln(run.command_hashes,b.command_hashes),'C3 must use the already tested warm commands.');
-        elseif strcmp(arm,'anchor')
+        elseif strcmp(arm,'anchor') || down_next
             file=fullfile(folder,'extended_command_witness.mat');
             save(file,'witness','-v7');
             run.command_witness=struct('path',file,'sha256',file_hash(file));
         end
 
         if downstream
-            assert(start==10);
-            src=s.source_operating_point;expected=q.named_public_memory;
+            if from_downstream_C2
+                assert(start==20);src=c.C2_operating_point;
+            else
+                assert(start==10);src=s.source_operating_point;
+            end
+            expected=q.named_public_memory;
             assert(same_file(src.path,q.path));
             if down_cycle
                 entry=read_verified(cut_review,cut_digest);
@@ -181,6 +210,19 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
                     run.reference_C2_execution=previous.cycle_matlab.execution;
                 end
             end
+            if down_c3
+                seam=read_verified(cut_review,cut_digest);short=record(seam.execution);
+                assert(same_file(cut_review,fullfile(root,'D_C2_entry','independent_C3_entry_readback.json')) && ...
+                    strcmp(seam.schema,'ecc_sma_hhex_downstream_C3_entry_readback_v1') && seam.scope_pass && ...
+                    strcmp(seam.registration.sha256,digest) && strcmp(seam.C2_operating_point.sha256,src.sha256) && ...
+                    seam.exact_C2_terminal_entry.bitwise_matching_trace_keys==751 && seam.samples==501 && ...
+                    ~seam.production_recovery_allowed && ~seam.checkpoint_written && ...
+                    short.physics_completed && short.process_pid~=run.process_pid && ...
+                    strcmp(short.model_sha256,run.model_sha256) && strcmp(short.source.sha256,src.sha256) && ...
+                    strcmp(short.C2_execution_sha256,run.C2_execution_sha256) && isequaln(short.command_hashes,run.command_hashes));
+                verify(seam.command_witness.path,seam.command_witness.sha256);
+                run.entry_readback=struct('path',cut_review,'sha256',cut_digest);
+            end
         elseif strcmp(arm,'resume')
             b=read_verified(cut_review,cut_digest);
             assert(strcmp(b.arm,'cut') && b.scope_pass && b.may_test_candidate_in_next_arm && ...
@@ -202,7 +244,11 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
         op=data.operating_point;m=data.metadata;
         assert(isa(op,'Simulink.op.ModelOperatingPoint') && op.snapshotTime==start && ...
             m.global_time_s==start && strcmp(m.model_sha256,e.model_sha256) && ~m.production_recovery_allowed);
-        if downstream
+        if from_downstream_C2
+            assert(m.candidate_not_restore_authority && strcmp(m.registration_sha256,c.C2_registration.sha256) && ...
+                strcmp(m.source_execution_sha256,run.C2_execution_sha256) && ...
+                strcmp(m.independent_readback_sha256,run.C2_readback_sha256));
+        elseif downstream
             assert(m.candidate_not_restore_authority && ...
                 strcmp(m.cycle_registration_sha256,s.source_registration.sha256) && ...
                 strcmp(m.source_execution_sha256,origin.execution.sha256) && ...
@@ -307,6 +353,25 @@ function [e,q,d,z]=downstream_origin(repo,s)
     d=record(first.design);
 end
 
+function [z,q]=downstream_C2_origin(c,parent,model_evidence)
+    z=record(c.C2_result);e=record(z.cycle_matlab.execution);
+    p=record(z.cycle_readback);q=record(z.terminal_decision);
+    assert(strcmp(z.schema,'ecc_sma_hhex_downstream_warm_C2_result_v1') && ...
+        strcmp(z.registration.sha256,c.C2_registration.sha256) && z.reused_existing_entry && ...
+        z.C2_scope_pass && z.candidate_written && z.cycle_matlab.completed && z.cycle_matlab.process_exit==0 && ...
+        ~z.production_recovery_allowed && ~z.Table4_eligible && e.physics_completed && e.collection_complete && ...
+        e.used_complete_operating_point && ~e.source_state_modified && ...
+        strcmp(e.registration_sha256,c.C2_registration.sha256) && strcmp(e.model_sha256,model_evidence.model_sha256) && ...
+        isequaln(e.command_hashes,model_evidence.commands) && isequal(e.window_s(:).',[10 20]) && ...
+        p.C2_scope_pass && p.C2_original_and_routed_mechanism_pass && p.C2_capacity_pass && ~p.post_exit_evidence_only && ...
+        strcmp(p.source.sha256,z.cycle_matlab.execution.sha256) && p.reference_C2_physics_ledger_equal && ...
+        p.exact_reference_C2_trajectory.bitwise_matching_trace_keys==751 && p.exact_reference_C2_trajectory.window_samples==10001 && ...
+        q.written && q.scope_pass && ~q.restart_eligible && ~q.production_recovery_allowed && q.snapshot_s==20 && ...
+        same_file(q.path,c.C2_operating_point.path) && strcmp(q.sha256,c.C2_operating_point.sha256) && ...
+        same_file(q.path,fullfile(parent.fresh_output_root,'D_C002','QUARANTINE_HHEX_downstream_C2_operating_point.mat')) && ...
+        strcmp(q.execution_sha256,z.cycle_matlab.execution.sha256) && strcmp(q.readback_sha256,z.cycle_readback.sha256));
+end
+
 function r=decide_terminal(operating_point,folder,model,run,execution,python,validator,registration,digest,down_cycle)
     r=struct('schema','ecc_sma_routed_C3_terminal_decision_v1','written',false, ...
         'execution_sha256',file_hash(execution),'registration_sha256',digest, ...
@@ -317,6 +382,9 @@ function r=decide_terminal(operating_point,folder,model,run,execution,python,val
         r.schema='ecc_sma_hhex_downstream_C2_terminal_decision_v1';
         review=fullfile(folder,'independent_C2_readback.json');
         result_key='C2_scope_pass';prefix_count=751;basename='QUARANTINE_HHEX_downstream_C2_operating_point.mat';
+    elseif strcmp(run.arm,'D_C003')
+        r.schema='ecc_sma_hhex_downstream_C3_terminal_decision_v1';
+        prefix_count=751;basename='QUARANTINE_HHEX_downstream_C3_operating_point.mat';
     end
     try
         verify(validator,run.independent_readback_source_sha256);
