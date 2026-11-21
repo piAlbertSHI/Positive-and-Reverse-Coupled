@@ -27,8 +27,12 @@ load_system(library);load_system(target);[~,model]=fileparts(target);
 selected={'SMA_SHEX_RoutedInventory','SMA_HHEX_RoutedInventory'};
 blocks=cell(1,numel(selected));
 for k=1:numel(selected)
-    p=[model '/' selected{k}];assert(strcmp(get_param(p,'SourceFile'),'ecc_sma_routed.routed_inventory'));
-    blocks{k}=struct('path',p,'source_file',get_param(p,'SourceFile'));
+    p=[model '/' selected{k}];
+    assert(strcmp(get_param(p,'BlockType'),'SimscapeBlock'));
+    component_path=get_param(p,'ComponentPath');
+    assert(strcmp(component_path,'ecc_sma_routed.routed_inventory'));
+    blocks{k}=struct('path',p,'component_path',component_path, ...
+        'mask_type',get_param(p,'MaskType'));
 end
 close_system(model,0);close_system('ecc_sma_routed_lib',0);
 result=struct('schema','ecc_sma_segmented_routed_library_preflight_v1', ...
