@@ -49,6 +49,7 @@ for k=1:numel(selected)
     records{k}=struct('path',new,'old_source_file','ecc_sma_routed.routed_inventory', ...
         'new_source_file',get_param(new,'SourceFile'),'copied_mask_names',{copied});
 end
+restore_missing_connections(model,before,thermal_before,selected);
 after=Export_HeatDriveECC_TLConnectivity(model);
 thermal_after=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
 write_json(fullfile(output_root,'liquid_topology_before.json'),before);
@@ -99,6 +100,47 @@ function yes=same_network(a,b)
 yes=strcmp(a.domain,b.domain) && same_keys(a.vertices,b.vertices) && same_edges(a);
 yes=yes && same_keys(a.vertices,b.vertices) && same_edges(b) && ...
     same_edge_keys(a,b);
+end
+function restore_missing_connections(model,before,thermal_before,selected)
+current=Export_HeatDriveECC_TLConnectivity(model);
+current_thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
+for k=1:numel(selected)
+    block=[model '/' selected{k}];
+    for port={'A','B'}
+        key=[block ':' port{1}];
+        if ~has_edge(current,key)
+            for neighbor=topology_neighbors(before,key)
+                [other,face]=split_port(neighbor);
+                simscape.addConnection(block,port{1},other,face);
+            end
+        end
+    end
+    key=[block ':H'];
+    if ~has_edge(current_thermal,key)
+        for neighbor=topology_neighbors(thermal_before,key)
+            [other,face]=split_port(neighbor);
+            simscape.addConnection(block,'H',other,face);
+        end
+    end
+end
+end
+function yes=has_edge(topology,key)
+idx=find(cellfun(@(v)strcmp(v.key,key),topology.vertices));assert(isscalar(idx));yes=false;
+for k=1:numel(topology.edges)
+    e=topology.edges{k};yes=yes || e.a==idx || e.b==idx;
+end
+end
+function neighbors=topology_neighbors(topology,key)
+idx=find(cellfun(@(v)strcmp(v.key,key),topology.vertices));assert(isscalar(idx));neighbors={};
+for k=1:numel(topology.edges)
+    e=topology.edges{k};
+    if e.a==idx,neighbors{end+1}=topology.vertices{e.b}.key; %#ok<AGROW>
+    elseif e.b==idx,neighbors{end+1}=topology.vertices{e.a}.key; %#ok<AGROW>
+    end
+end
+end
+function [block,port]=split_port(key)
+idx=find(key==':',1,'last');assert(~isempty(idx));block=key(1:idx-1);port=key(idx+1:end);
 end
 function yes=same_keys(a,b)
 yes=isequal(sort(cellfun(@(x)x.key,a,'UniformOutput',false)), ...
