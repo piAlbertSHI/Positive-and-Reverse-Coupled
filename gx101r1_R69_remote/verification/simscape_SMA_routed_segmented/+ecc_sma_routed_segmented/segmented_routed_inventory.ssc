@@ -126,10 +126,7 @@ equations
     stored_energy == fluid_energy+auxiliary_energy+wall_load_energy+frozen_preload_datum;
     mass_offset == stored_mass-cold_mass;
     energy_offset == stored_energy-cold_energy;
-    der(mass_1) == (mdot_A+mdot_B)/4;
-    der(mass_2) == (mdot_A+mdot_B)/4;
-    der(mass_3) == (mdot_A+mdot_B)/4;
-    der(mass_4) == (mdot_A+mdot_B)/4;
+    der(stored_mass) == mdot_A+mdot_B;
     if mdot_A >= 0
         Phi_B == -mdot_A*h_4;
         der(energy_1) == Phi_A-mdot_A*h_1+Q_H/4;

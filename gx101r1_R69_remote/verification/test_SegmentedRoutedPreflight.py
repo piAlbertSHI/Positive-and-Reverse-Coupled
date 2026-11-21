@@ -25,6 +25,8 @@ class SegmentedRoutedPreflightTest(unittest.TestCase):
         self.assertNotIn("\n    u_I ==", component_text)
         self.assertNotIn("der(mass_offset)", component_text)
         self.assertNotIn("der(energy_offset)", component_text)
+        self.assertNotIn("der(mass_1)", component_text)
+        self.assertIn("der(stored_mass)", component_text)
         self.assertNotIn("Q_H == 0", component_text)
         self.assertIn("+Q_H/4", component_text)
 
