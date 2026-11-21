@@ -135,8 +135,41 @@ def verified_commands(d,blocks,wires,defaults,ws,e,ticks,s,hand):
     return data,pc,cmd
 
 
+def every_check(value):
+    return all(every_check(v) for v in value.values()) if isinstance(value,dict) else bool(value)
+
+
+def matched_reference_contract(reuse):
+    r=record(reuse['preceding_result']);a=record(reuse['preceding_readback']);e=record(r['execution'])
+    if (r['passed'] or r['solver_exit']!=0 or not e['complete'] or e['sim_calls']!=4
+            or not same_record(a['sealed_result'],reuse['preceding_result']) or not a['reference_reacquisition_pass']
+            or not a['split_has_guarded_numerical_flow_margin'] or a['split_physical_including_initial_coordinates_pass']
+            or a['switch_fixture_scope_pass']):
+        raise ValueError('Require sealed initial-coordinate rejection and an actually accepted reference')
+    for run in (row for row in a['arms'] if row['arm']=='split38'):
+        if not all(every_check(v) for k,v in run['checks'].items() if k!='finite_stocks_retained_initialized_and_heat_observed'):
+            raise ValueError('Must diagnose anything besides the initial-energy disagreement before rerunning')
+        failures=[s for s in run['stocks'] if not s['initial_state_matches_public_coordinates']]
+        if not failures or any(s['kind']!='pipe' or abs(s['initial_minus_declared']['T_K'])>=1e-8
+                or abs(s['initial_minus_declared']['mass_kg'])>=1e-13
+                or abs(s['initial_minus_declared']['internal_energy_J']-
+                       s['initial_minus_declared']['EOS_pressure_only_internal_energy_change_J'])>=1e-9 for s in failures):
+            raise ValueError('Follow-up allowed only for the observed, pressure-predicted fixed-mass pipe U shift')
+    return r,a,e
+
+
 def prepare(reg):
-    s=record(reg);hand=record(s['selector_witness']);legacy=record(s['stock_witness'])
+    declared=record(reg);reuse=None;origin=0.;extra=[]
+    if declared['schema']=='ecc_sma_native_selector_low_flow_followup_v1':
+        p=ref_in_repo(declared['base_registration']);s=record(p);origin=declared['cycle_local_start_s']
+        reuse={k:declared[k] for k in ('preceding_result','preceding_readback')}
+        old_arm,_,_=matched_reference_contract(reuse)
+        if (origin!=.075 or declared['absolute_start_s']!=40.075 or not same_record(p,old_arm['registration'])
+                or declared['fresh_output_root']==s['fresh_output_root']):
+            raise ValueError('Only the witnessed low-flow start is registered for the bounded new split arm')
+        extra=[p,*reuse.values(),old_arm['execution'],old_arm['inputs'],old_arm['stdout']]
+    else:s=declared
+    hand=record(s['selector_witness']);legacy=record(s['stock_witness'])
     if (s['schema']!='ecc_sma_native_selector_handoff_registration_v1' or s['steps_s']!=STEPS
             or s['cycle_local_window_s']!=[0,10] or any(s[k] for k in ('checkpoint_allowed','warmup_allowed','retune_allowed'))
             or hand['native_sim_calls'] or not same_record(hand['admitted_stock_fixture'],s['stock_witness'])
@@ -151,7 +184,7 @@ def prepare(reg):
             or not same_record(source['registration'],c.reg) or tuple(c.window)!=(40000,50000)):
         raise ValueError('Only the previously audited complete native C5 is the external authority')
     deps=c.x['protected']|{x['path']:x['sha256'] for x in (reg,s['selector_witness'],s['stock_witness'],legacy['readback'],
-        hand['original_controller_read_only'],contract['C5_result'],exr,model,workspace,frozen,*components,*s['vendor'])}
+        hand['original_controller_read_only'],contract['C5_result'],exr,model,workspace,frozen,*components,*s['vendor'],*extra)}
     deps.update({str(REPO/f[k+'_relative_path']):f[k+'_sha256'] for k in ('result','checkpoint')})
     deps[str(REPO/'heatdrive_ecc_coupled_se21.slx')]=s['protected_worktree_model_sha256'];verify_protected(deps)
     blocks,wires,defaults=read_blocks(Path(model['path']));mapping,nets=mapped_graph(d['tl'],blocks)
@@ -159,10 +192,13 @@ def prepare(reg):
     if near(ticks-ticks[0]-clock)>1e-12 or len(ticks)!=10001:
         raise ValueError('Unexpected C5 trace clock')
     solver,=[p for p,(_,v) in blocks.items() if v.get('LocalSolverChoice')=='NE_BACKWARD_EULER_ADVANCER']
-    rows=[];heats=[];T_history=[]
+    rows=[];heats=[];T_history=[];start_index=round(origin/DT)
     with h5py.File(workspace['path'],'r') as ws:
         data,pi,cmd=verified_commands(d,blocks,wires,defaults,ws,ex,ticks,contract,hand)
         head,i,m,qa,baseline=original_control(d,q,pi,cmd)
+        if origin and (abs(m[start_index])>1e-8 or abs(head[start_index]-1.)>1e-7 or cmd['reset'][start_index]!=1.
+                or ticks[start_index]!=hand['switch_windows'][0]['zero_command_snapshot_abs_s']):
+            raise ValueError('Do not choose custom tuning or project a loaded pressure into the new topology')
         scalars={n:float(np.asarray(v).item()) for n,v in ws.items() if re.fullmatch(r'[A-Za-z]\w*',n)
                  and isinstance(v,h5py.Dataset) and v.attrs.get('MATLAB_class')==b'double' and v.size==1
                  and v.dtype.kind in 'fiu' and np.isfinite(np.asarray(v).item())}
@@ -177,16 +213,16 @@ def prepare(reg):
                 T,P,Q=(get(k,u) for k,u in (('T_I','K'),('p_I','Pa'),('Q_H','W')))
                 if kind=='common' and near(Q)>1e-12:
                     raise ValueError('Equal-charge split assumes the observed adiabatic connector')
-                row.update(T0_K=float(T[0]),p0_Pa=float(P[0]));T_history.append(T)
+                row.update(T0_K=float(T[start_index]),p0_Pa=float(P[start_index]));T_history.append(T[start_index:])
                 if kind=='pipe':
                     if (v['dynamic_compressibility'],v['inertia'],v['p_nominal_unit'],v['T_nominal_unit'])!=('false','false','MPa','K'):
                         raise ValueError('Require original fixed mass and original inertia mode')
                     A,L,p0,T0=(resolve_scalar(v[k],ws) for k in ('area','length','p_nominal','T_nominal'))
-                    M=float(A*L*table['rho']((T0,p0*1e6)));U=M*float(get('u_I','J/kg')[0])
+                    M=float(A*L*table['rho']((T0,p0*1e6)));U=M*float(get('u_I','J/kg')[start_index])
                     row['nominal_mass_kg']=M
                 else:
-                    M,U=(float(get(k,u)[0]) for k,u in (('stored_mass','kg'),('stored_energy','J')))
-                row.update(M0_kg=M,U0_J=U);heats.append(Q);row['heat_column']=len(heats)
+                    M,U=(float(get(k,u)[start_index]) for k,u in (('stored_mass','kg'),('stored_energy','J')))
+                row.update(M0_kg=M,U0_J=U);heats.append(Q[start_index:]);row['heat_column']=len(heats)
             rows.append(row)
     if len(heats)!=27 or [x['kind'] for x in rows].count('pipe')!=23:
         raise ValueError('External heating and mass/energy inventories must cover original SMA only')
@@ -207,16 +243,18 @@ def prepare(reg):
     pi_blocks=sorted(set(PI_WIRES)|{n for srcs in PI_WIRES.values() for n in srcs})
     b=dict(registration=reg,source_model=model,settings_source=MODEL+'/SMA_ThermalLiquidSettings',solver_source=solver,
            components=components,installed=s['vendor'],scalars=scalars,fluid_params=fluid,protected_freeze=frozen,
-           stop_abs_s=float(ticks[-1]),start_abs_s=float(ticks[0]),steps_s=STEPS,blocks=rows,
+           stop_abs_s=float(ticks[-1]),start_abs_s=float(ticks[start_index]),steps_s=STEPS,blocks=rows,
+           clock_start_s=origin,active_arms=['split38'] if reuse else list(ARM_NAMES),matched_reference=reuse,
            route_nets=dict(reference=ref,split38=wide),branches=[x[2] for x in cuts],
            controls=pi_blocks,pi_wires=[dict(dest=n,origins=list(src)) for n,src in PI_WIRES.items()],
            split=dict(geometry,volume_per_side_m3=vol,length_per_side_m=vol/area,area_m2=area),
            controller=asdict(pi),pressure_domain_Pa=old['stages'][0]['pressure_domain_Pa'],acceptance=s['acceptance'],
            old_pump_work_J=baseline['discharge_volumetric_hydraulic_signed_J'],registered_switches=[x['original_cycle_local_s'] for x in hand['switch_windows']],
            flow_bands_kg_s=[x['flow_min_max_kg_s'] for x in old['stages']])
-    data.update(absolute_s=ticks,original_flow_kg_s=m,original_pressure_Pa=q['p'],original_head_Pa=head,original_integrator_Pa=i,
+    data.update(absolute_s=ticks[start_index:],original_flow_kg_s=m[start_index:],original_pressure_Pa=q['p'][start_index:],
+                original_head_Pa=head[start_index:],original_integrator_Pa=i[start_index:],
                 original_stock_T_K=np.column_stack(T_history),heat_W=np.column_stack(heats),original_controls=np.column_stack(
-                    [cmd[k] for k in ('target','bias','enable','reset')]))
+                    [cmd[k][start_index:] for k in ('target','bias','enable','reset')]))
     return b,data,table,deps
 
 
@@ -353,9 +391,7 @@ def decide(b,rows,series):
     if len(rows)!=4 or {(r['arm'],r['grid_s']) for r in rows}!={(a,s) for a in ARM_NAMES for s in STEPS}:
         raise ValueError('Need both actual arm/step contrasts')
     by={(r['arm'],r['grid_s']):r for r in rows};reference=[by['reference',step] for step in STEPS]
-    def physical(r):
-        def passing(v):return all(passing(x) for x in v.values()) if isinstance(v,dict) else bool(v)
-        return passing(r['checks'])
+    def physical(r):return every_check(r['checks'])
     limits=b['acceptance']['ref_difference_limits']
     base=all(physical(r) and all(r['ref_difference'][k]<=v for k,v in limits.items()) and
              all(g['out_of_band_count']==0 for g in r['settled_flow']) for r in reference)
@@ -374,7 +410,11 @@ def decide(b,rows,series):
 
 
 def audit(root,e,b,d):
-    if (not e['complete'] or e['sim_calls']!=4 or e['used_operating_point'] or e['source_model_integrated']):
+    arms=b.get('active_arms',list(ARM_NAMES));origin=b.get('clock_start_s',0.)
+    expected={(a,s) for a in arms for s in STEPS}
+    if (not e['complete'] or e['sim_calls']!=len(expected) or e['used_operating_point'] or e['source_model_integrated']
+            or len(e['packets'])!=len(expected) or {(r['arm'],r['step_s']) for r in e['packets']}!=expected
+            or {r['arm'] for r in e['models']}!=set(arms)):
         raise ValueError('A bounded arm pair did not finish; do not upgrade partial evidence')
     check_producer(RUNNER+'.m',e['producer_commit'],e['producer_sha256'])
     states=[];flow={};names={};u_table=fluid_transport(b['fluid_params'])['u']
@@ -385,10 +425,24 @@ def audit(root,e,b,d):
         verify_graph(b,q['arm'],q['name'],record(q['topology']));names[q['arm']]=q['name']
     for q in e['packets']:
         pkt=observed(root,q)
-        if any(len(v['time_s'])!=round(10/q['step_s'])+1 for v in pkt.values()):raise ValueError('Partial or irregular native packet')
+        if any(len(v['time_s'])!=round((10-origin)/q['step_s'])+1 for v in pkt.values()):
+            raise ValueError('Partial or irregular native packet')
         r,m=review_arm(pkt,b,d,q,names[q['arm']],u_table);states.append(dict(r,solver_wall_s=q['wall_s']));flow[q['arm'],q['step_s']]=m
+    if b.get('matched_reference'):
+        reuse=b['matched_reference'];_,old,native=matched_reference_contract(reuse)
+        folder=Path(reuse['preceding_result']['path']).parent
+        name,=[w['name'] for w in native['models'] if w['arm']=='reference']
+        for q in (w for w in native['packets'] if w['arm']=='reference'):
+            step=q['step_s'];t=40+np.arange(round(10/step)+1)*step;pack=observed(folder,q);j=round(origin/step)
+            p=-1e6*read_trace(pack,name,'PressureCommand_MPa','model-signal',t)[:,0]
+            qa=read_trace(pack,name+'/Pump','q_A','m^3/s',t)
+            previous,=[w for w in old['arms'] if w['arm']=='reference' and w['grid_s']==step]
+            work=right_integral(t[j:],(-p*qa)[j:])
+            states.append(dict(previous,reused_reference=True,matched_reference_work_window_s=[origin,10.],
+                               matched_reference_work_J=work,reference_packet_sha256=q['sha256']))
     return dict(schema='ecc_sma_selector_handoff_readback_v1',arms=states,**decide(b,states,flow),
                 actual_C5_wall_heat_replay=True,closed_liquid_without_pressure_reservoir=True,
+                new_simulation_window_local_s=[origin,10.],reused_reference=bool(b.get('matched_reference')),
                 hardware_pump_or_packaging_approved=False,coupled_state_qualified=False,production_recovery_allowed=False,table4_eligible=False)
 
 

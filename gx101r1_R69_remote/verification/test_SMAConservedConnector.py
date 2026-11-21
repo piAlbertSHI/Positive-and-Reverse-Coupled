@@ -50,6 +50,11 @@ class StockEOS(unittest.TestCase):
         same=work_partition(finer_t,1e5*x,-1e-5*x,.05*x,x,3.*x,step_s=.0005)
         self.assertAlmostEqual(same['signed_total_J'],a['signed_total_J'])
         self.assertEqual(sum(v['intervals'] for v in same['windows']),20000)
+        clipped=finer_t[150:];x=np.ones_like(clipped)
+        after=work_partition(clipped,1e5*x,-1e-5*x,.05*x,x,3.*x,step_s=.0005,start_s=.075)
+        self.assertEqual(after['window_s'],[.075,10.])
+        self.assertEqual(after['windows'][0]['intervals'],150)
+        self.assertAlmostEqual(after['signed_total_J'],9.925)
 
 
 if __name__=='__main__':

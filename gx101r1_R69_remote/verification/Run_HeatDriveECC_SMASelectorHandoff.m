@@ -31,7 +31,7 @@ function r=Run_HeatDriveECC_SMASelectorHandoff(repo,input,sha)
         end
         load_system('ecc_inventory_lib');stock=find_system('ecc_inventory_lib','SearchDepth',1, ...
             'BlockType','SimscapeBlock','SourceFile','ecc_inventory.conservative_chamber');assert(isscalar(stock));
-        roles={'reference','split38'};models=cell(size(roles));
+        roles=b.active_arms;models=cell(size(roles));
         for j=1:numel(roles)
             model=['se21_sma_selector_' roles{j}];models{j}=model;assert(~bdIsLoaded(model));new_system(model);
             assemble(model,roles{j},source,stock{1},b,d);
@@ -90,6 +90,7 @@ function r=Run_HeatDriveECC_SMASelectorHandoff(repo,input,sha)
                 r.packets{end+1}=q;clear logs out packet columns tags
             end
         end
+        for j=1:numel(models),close_system(models{j},0);end
         r.complete=true;
     catch error_info
         r.failure=getReport(error_info,'extended','hyperlinks','off');
