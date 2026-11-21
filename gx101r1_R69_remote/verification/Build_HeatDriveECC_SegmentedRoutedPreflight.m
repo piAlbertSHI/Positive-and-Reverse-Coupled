@@ -111,9 +111,10 @@ end
 function out=edge_strings(x)
 out=cell(1,numel(x.edges));
 for k=1:numel(x.edges)
-    e=x.edges(k);q=sort({x.vertices{e.a}.key,x.vertices{e.b}.key});out{k}=strjoin(q,'|');
+    e=x.edges(k);u=x.vertices{e.a}.key;v=x.vertices{e.b}.key;
+    q=sort(string({u,v}));out{k}=char(strjoin(q,'|'));
 end
-out=sort(out);
+out=sort(string(out));
 end
 function r=read_json(path)
 r=jsondecode(fileread(path));
