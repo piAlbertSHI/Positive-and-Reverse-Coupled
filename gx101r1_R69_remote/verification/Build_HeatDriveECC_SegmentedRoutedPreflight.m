@@ -11,7 +11,7 @@ source=fullfile(repo,'verification','simscape_SMA_routed_segmented', ...
     '+ecc_sma_routed_segmented','segmented_routed_inventory.ssc');
 source_digest=file_hash(source);copyfile(source,fullfile(pkg,'segmented_routed_inventory.ssc'));
 assert(strcmp(file_hash(fullfile(pkg,'segmented_routed_inventory.ssc')),source_digest));
-addpath(fullfile(repo,'verification'));cd(build);ssc_build('ecc_sma_routed_segmented');
+v=fullfile(repo,'verification');addpath(v);cd(build);ssc_build('ecc_sma_routed_segmented');
 library=fullfile(build,'ecc_sma_routed_segmented_lib.slx');assert(isfile(library));
 load_system(library);
 candidate=find_system('ecc_sma_routed_segmented_lib','SearchDepth',1, ...
@@ -22,7 +22,7 @@ target=fullfile(output_root,'heatdrive_ecc_coupled_se21.slx');copyfile(source_mo
 assert(strcmp(file_hash(target),file_hash(source_model)));
 % Recreate the exact runtime library/workspace context used by the C2 runner.
 s=read_json(b.program.path);ref=read_json(b.reference.path);
-Load_HeatDriveECC_SMARoutedRuntime(repo,s,ref,target,output_root);
+Load_HeatDriveECC_SMARoutedRuntime(v,s,ref,target,output_root);
 load_system(target);[~,model]=fileparts(target);
 before=Export_HeatDriveECC_TLConnectivity(model);
 thermal_before=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
