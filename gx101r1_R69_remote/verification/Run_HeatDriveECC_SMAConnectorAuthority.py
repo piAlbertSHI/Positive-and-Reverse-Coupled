@@ -143,6 +143,9 @@ def prepare(reg):
             a=dict(phase=phase,anchor_pressure_Pa=float(pb[0]),pA_initial_Pa=float(pa[0]),
                    target_kg_s=float(tar),bias_Pa=float(bias),integral_initial_Pa=float(I[i0]),
                    lag_initial_kg_s=float((H[i0]-bias-I[i0])/cfg.kp))
+            if s.get('explicit_inventory_state_initialization',False):
+                a['explicit_inventory_states']=explicit_inventory_states(
+                    a,data,tables,area,length,chosen['common_fraction'])
             for desc,law,split in (('Ref','quadratic',False),('WideL','linear',True),('WideQ','quadratic',True)):
                 arms.append(dict(a,name=phase+desc,residual_law=law,split=split))
     b=dict(registration=reg,arms=arms,stages=staged,components=components,fluid_params=fluid,
@@ -188,6 +191,27 @@ def right_tangent(table,T,p):
     gradT=((1-w)*(g[i+1,j]-g[i,j])+w*(g[i+1,j+1]-g[i,j+1]))/dt
     gradp=((1-a)*(g[i,j+1]-g[i,j])+a*(g[i+1,j+1]-g[i+1,j]))/dp
     return gradT*np.diff(T)+gradp*np.diff(p)
+
+
+def explicit_inventory_states(arm, data, tables, area, length, common_fraction):
+    """Return EOS-consistent initial M/U values for the explicit-state fixture."""
+    fractions = dict(Main=common_fraction, Run=(1-common_fraction)/2,
+                     Blind=(1-common_fraction)/2)
+    result = {}
+    for side in ('A', 'B'):
+        temperature = float(data[f"{arm['phase']}_T{side}_K"][0])
+        pressure = float(arm['pA_initial_Pa'] if side == 'A'
+                         else arm['anchor_pressure_Pa'])
+        rho = float(tables['rho']((temperature, pressure)))
+        u = float(tables['u']((temperature, pressure)))
+        result[side] = {}
+        for part, fraction in fractions.items():
+            volume = area*length*fraction
+            mass = rho*volume
+            result[side][part] = dict(mass_kg=mass, energy_J=mass*u,
+                                      temperature_K=temperature,
+                                      pressure_Pa=pressure)
+    return result
 
 
 def tangent_ledger(t,m0,u0,dM,dU,mdot,power):
