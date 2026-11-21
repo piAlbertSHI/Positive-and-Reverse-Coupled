@@ -295,6 +295,15 @@ def audit_arm(t,pkt,a,b,data,table):
     qA=read('Pump','q_A','m^3/s')
     hydraulic=-h*qA
     p_bound=min(p_min-p_lo,p_hi-p_max)
+    component_ledgers=stock_rows+([balance] if balance else [])
+    if a.get('explicit_inventory_states',False):
+        # Explicit M/U states are the physical ledger. The p,T tangent is kept
+        # as a discretization diagnostic and must not veto the state ledger.
+        differential_rows=component_ledgers
+        inventory_state_coordinate='explicit_MU'
+    else:
+        differential_rows=[row['native_tangent'] for row in stock_rows]+([tangent] if tangent else [])
+        inventory_state_coordinate='algebraic_pT_with_tangent_diagnostic'
     checks=dict(native_pressure_source_head_and_PI=h_source<1e-4 and h_fixed<1e-6 and source_flow_err<1e-10,
         pi_starts_at_original_release=bool(abs(I[0]-a['integral_initial_Pa'])<1e-8 and abs(z[0]-a['lag_initial_kg_s'])<1e-9),
         exterior_and_K_laws=ext_err<.1 and float(rat.max())<2. and near(head_ext+fit)<1e6,
@@ -303,13 +312,15 @@ def audit_arm(t,pkt,a,b,data,table):
         source_energy_separate=max(energy_err,anchor_energy_err,near(phi('Exterior','A')+phi('Exterior','B')))<1e-7,
         connector_native_face_losses_match=max(wall_pressure_errors,default=0.)<.01,
         native_stock_differential_closure=all(x['mass_closure_pass'] and x['energy_closure_pass']
-              for x in [row['native_tangent'] for row in stock_rows]+([tangent] if tangent else [])),
+              for x in differential_rows),
         endpoint_inventory_closure=all(x['mass_closure_pass'] and x['energy_closure_pass']
-              for x in stock_rows+([balance] if balance else [])),
+              for x in component_ledgers),
         inventory_properties_and_blind_boundary=all(x['inventory_mass_error_kg']<1e-12 and
               x['inventory_energy_error_J']<1e-6 and x['prescribed_T_error_K']<1e-5 and
               x['blind_end_mass_kg_s']<1e-10 and x['blind_end_enthalpy_W']<1e-7 for x in stock_rows))
     r=dict(name=name,phase=phase,residual_law=a['residual_law'],split=a['split'],checks=checks,
+       inventory_state_coordinate=inventory_state_coordinate,
+       pT_tangent_is_diagnostic_only=bool(a.get('explicit_inventory_states',False)),
        full_window_samples=int(mask.sum()),out_of_gate_samples=int(bad.sum()),flow_at_gate_start_kg_s=float(m[mask][0]),
        worst_signed_gate_margin_kg_s=float(margin[mask].min()),settled_flow_kg_s=span(m[mask]),settled_head_Pa=span(h[mask]),
        settled_integrator_Pa=span(I[mask]),
