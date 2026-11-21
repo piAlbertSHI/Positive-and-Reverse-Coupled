@@ -5,17 +5,20 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
     whole=strcmp(arm,'C003');down_entry=strcmp(arm,'D_entry');down_cycle=strcmp(arm,'D_C002');
     down_next=strcmp(arm,'D_C2_entry');down_c3=strcmp(arm,'D_C003');
     finite_next=down_next && strcmp(s.schema,'ecc_sma_hhex_finite_bundle_C2_entry_registration_v1');
+    finite_c3=down_c3 && strcmp(s.schema,'ecc_sma_hhex_finite_bundle_warm_C3_registration_v1');
+    finite_from_C2=finite_next || finite_c3;
     from_downstream_C2=down_next || down_c3;
     downstream=down_entry || down_cycle || from_downstream_C2;held=whole || down_cycle || down_c3;
     if from_downstream_C2
         c=s;
-        assert((finite_next || strcmp(c.schema,'ecc_sma_hhex_downstream_warm_C3_registration_v1')) && ...
+        assert((finite_from_C2 || strcmp(c.schema,'ecc_sma_hhex_downstream_warm_C3_registration_v1')) && ...
             c.command_end_tick==30000 && ...
             ~c.production_recovery_allowed && ~c.table4_eligible && same_file(root,c.fresh_output_root));
         parent=read_verified(fullfile(repo,c.C2_registration.repo_path),c.C2_registration.sha256);
-        if finite_next
+        if finite_from_C2
             assert(strcmp(parent.schema,'ecc_sma_hhex_finite_bundle_warm_C2_registration_v1') && ...
-                ~c.entry_saves_state && ~isfield(parent,'terminal_reacquisition'));
+                ~isfield(parent,'terminal_reacquisition'));
+            if finite_next,assert(~c.entry_saves_state);else,assert(c.terminal_state_held_in_memory_until_review);end
         else
             assert(c.terminal_state_held_in_memory_until_review && ...
                 strcmp(parent.schema,'ecc_sma_hhex_downstream_warm_C2_registration_v1') && isfield(parent,'terminal_reacquisition'));
@@ -54,8 +57,9 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
         assert(nargin==7);
         win=s.arms.(arm)(:).';
     end
-    finite_bundle=(down_entry || down_cycle || finite_next) && strcmp(s.schema,'ecc_sma_hhex_finite_bundle_C1_entry_registration_v1');
-    assert(~finite_next || finite_bundle);
+    finite_bundle=(down_entry || down_cycle || finite_from_C2) && ...
+        strcmp(s.schema,'ecc_sma_hhex_finite_bundle_C1_entry_registration_v1');
+    assert(~finite_from_C2 || finite_bundle);
     if down_cycle
         assert(finite_bundle==strcmp(c.schema,'ecc_sma_hhex_finite_bundle_warm_C2_registration_v1'));
     end
@@ -96,6 +100,7 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
         if down_cycle,validator=fullfile(v,'Run_HeatDriveECC_HHEXDownstreamWarm.py');end
         if down_cycle && finite_bundle,validator=fullfile(v,'Run_HeatDriveECC_HHEXFiniteWarmC2.py');end
         if down_c3,validator=fullfile(v,'Run_HeatDriveECC_HHEXDownstreamC3.py');end
+        if finite_c3,validator=fullfile(v,'Run_HeatDriveECC_HHEXFiniteWarmC3.py');end
         run.independent_readback_source_sha256=file_hash(validator);
         run.terminal_state_held_in_memory_until_review=true;
         if whole,run.warm_handoff_sha256=c.warm_handoff.sha256;end
@@ -107,7 +112,7 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
             run.return_observation=e.return_observation;
             if finite_bundle,run.finite_bundle_C1_origin=true;end
             if from_downstream_C2
-                if finite_next
+                if finite_from_C2
                     [prior,q]=finite_bundle_C2_origin(c,parent,e);
                     run.finite_bundle_C2_origin=true;
                 else
@@ -242,9 +247,26 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
             end
             if down_c3
                 seam=read_verified(cut_review,cut_digest);short=record(seam.execution);
-                assert(same_file(cut_review,fullfile(root,'D_C2_entry','independent_C3_entry_readback.json')) && ...
+                entry_root=root;entry_digest=digest;
+                if finite_c3
+                    r=c.qualified_entry_registration;
+                    registered=read_verified(fullfile(repo,r.repo_path),r.sha256);
+                    qualified=record(c.qualified_entry_result);
+                    entry_root=registered.fresh_output_root;entry_digest=r.sha256;
+                    assert(strcmp(registered.schema,'ecc_sma_hhex_finite_bundle_C2_entry_registration_v1') && ...
+                        ~registered.entry_saves_state && strcmp(registered.C2_registration.sha256,c.C2_registration.sha256) && ...
+                        strcmp(registered.C2_result.sha256,c.C2_result.sha256) && ...
+                        same_file(registered.C2_operating_point.path,src.path) && strcmp(registered.C2_operating_point.sha256,src.sha256) && ...
+                        strcmp(qualified.schema,'ecc_sma_hhex_finite_bundle_C2_entry_result_v1') && ...
+                        qualified.entry_pass && qualified.entry_matlab.completed && qualified.entry_matlab.process_exit==0 && ...
+                        strcmp(qualified.registration.sha256,entry_digest) && ...
+                        same_file(cut_review,qualified.entry_readback.path) && strcmp(cut_digest,qualified.entry_readback.sha256) && ...
+                        same_file(cut_review,c.qualified_entry_readback.path) && strcmp(cut_digest,c.qualified_entry_readback.sha256) && ...
+                        short.finite_bundle_C2_origin);
+                end
+                assert(same_file(cut_review,fullfile(entry_root,'D_C2_entry','independent_C3_entry_readback.json')) && ...
                     strcmp(seam.schema,'ecc_sma_hhex_downstream_C3_entry_readback_v1') && seam.scope_pass && ...
-                    strcmp(seam.registration.sha256,digest) && strcmp(seam.C2_operating_point.sha256,src.sha256) && ...
+                    strcmp(seam.registration.sha256,entry_digest) && strcmp(seam.C2_operating_point.sha256,src.sha256) && ...
                     seam.exact_C2_terminal_entry.bitwise_matching_trace_keys==751 && seam.samples==501 && ...
                     ~seam.production_recovery_allowed && ~seam.checkpoint_written && ...
                     short.physics_completed && short.process_pid~=run.process_pid && ...
@@ -451,6 +473,10 @@ function r=decide_terminal(operating_point,folder,model,run,execution,python,val
         r.schema='ecc_sma_hhex_finite_bundle_warm_C2_terminal_decision_v1';
         basename='QUARANTINE_HHEX_finite_bundle_C2_operating_point.mat';
     end
+    if strcmp(run.arm,'D_C003') && finite_bundle
+        r.schema='ecc_sma_hhex_finite_bundle_warm_C3_terminal_decision_v1';
+        basename='QUARANTINE_HHEX_finite_bundle_C3_operating_point.mat';
+    end
     try
         verify(validator,run.independent_readback_source_sha256);
         command=sprintf('"%s" "%s" --registration "%s" --registration-sha256 "%s" --execution "%s" --execution-sha256 "%s"', ...
@@ -473,6 +499,11 @@ function r=decide_terminal(operating_point,folder,model,run,execution,python,val
             if down_cycle && finite_bundle
                 assert(proof.sample_count==10001 && proof.exact_C1_terminal_entry.bitwise_matching_trace_keys==751 && ...
                     proof.exact_C1_terminal_entry.window_samples==1 && proof.full_cycle_mechanism_evaluated && ...
+                    proof.signed_HHEX_and_shared_sink_pass);
+            end
+            if strcmp(run.arm,'D_C003') && finite_bundle
+                assert(proof.sample_count==10001 && proof.exact_C2_terminal_entry.bitwise_matching_trace_keys==751 && ...
+                    proof.exact_C2_terminal_entry.window_samples==1 && proof.full_cycle_mechanism_evaluated && ...
                     proof.signed_HHEX_and_shared_sink_pass);
             end
             if isfield(run,'reference_C2_execution')
