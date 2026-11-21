@@ -366,7 +366,7 @@ def chambers_and_pressures(d, original, inputs, design, bounds):
                 pressure_alias_residual_Pa=common_alias_error, pressure_box_Pa=[low,high])
 
 
-def review(x,c,parent,inputs,e,root,t,thermal,added):
+def review(x,c,parent,inputs,e,root,t,thermal,added, *, connector_review=chambers_and_pressures):
     _, template, plan, init, old, expected, *_ = mechanism_context(c.old,x)
     if record(e['boundary']) != record(parent['e']['boundary']):
         raise ValueError('Original measured source definitions changed')
@@ -389,7 +389,7 @@ def review(x,c,parent,inputs,e,root,t,thermal,added):
                     additional_endpoint_chambers=sorted(added))
     if g['checks'].keys()!=parent['review']['C1_cycle_checks'].keys():
         raise ValueError('The original seventeen full-device gates have not all been evaluated')
-    focused=chambers_and_pressures(now,base,inputs,x['design'],old['initialization_admission'])
+    focused=connector_review(now,base,inputs,x['design'],old['initialization_admission'])
     diag=diagnostics(c,clock,now,raw[ret]['values'][:,0])
     proof=dict(focused,preserved_gate_results=g['checks'], failed_original_gates=g['failed_mechanism_checks'],
                capacity_pass=g['original_diagnostic_capacity_conditions_met'], HHEX_diagnostics=diag,
