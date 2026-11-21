@@ -130,25 +130,24 @@ equations
     der(mass_2) == (mdot_A+mdot_B)/4;
     der(mass_3) == (mdot_A+mdot_B)/4;
     der(mass_4) == (mdot_A+mdot_B)/4;
-    Q_H == 0;
     if mdot_A >= 0
         Phi_B == -mdot_A*h_4;
-        der(energy_1) == Phi_A-mdot_A*h_1;
-        der(energy_2) == mdot_A*(h_1-h_2);
-        der(energy_3) == mdot_A*(h_2-h_3);
-        der(energy_4) == mdot_A*h_3+Phi_B;
+        der(energy_1) == Phi_A-mdot_A*h_1+Q_H/4;
+        der(energy_2) == mdot_A*(h_1-h_2)+Q_H/4;
+        der(energy_3) == mdot_A*(h_2-h_3)+Q_H/4;
+        der(energy_4) == mdot_A*h_3+Phi_B+Q_H/4;
     elseif mdot_A < 0
         Phi_A == mdot_A*h_1;
-        der(energy_4) == Phi_B+mdot_A*h_4;
-        der(energy_3) == -mdot_A*(h_4-h_3);
-        der(energy_2) == -mdot_A*(h_3-h_2);
-        der(energy_1) == -mdot_A*h_2+Phi_A;
+        der(energy_4) == Phi_B+mdot_A*h_4+Q_H/4;
+        der(energy_3) == -mdot_A*(h_4-h_3)+Q_H/4;
+        der(energy_2) == -mdot_A*(h_3-h_2)+Q_H/4;
+        der(energy_1) == -mdot_A*h_2+Phi_A+Q_H/4;
     else
         Phi_B == 0;
-        der(energy_1) == 0;
-        der(energy_2) == 0;
-        der(energy_3) == 0;
-        der(energy_4) == 0;
+        der(energy_1) == Q_H/4;
+        der(energy_2) == Q_H/4;
+        der(energy_3) == Q_H/4;
+        der(energy_4) == Q_H/4;
     end
 end
 
