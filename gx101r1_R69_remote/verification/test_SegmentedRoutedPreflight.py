@@ -3,6 +3,7 @@ from pathlib import Path
 
 
 SOURCE = Path(__file__).with_name("Build_HeatDriveECC_SegmentedRoutedPreflight.m")
+COMPONENT = Path(__file__).parent / "simscape_SMA_routed_segmented" / "+ecc_sma_routed_segmented" / "segmented_routed_inventory.ssc"
 
 
 class SegmentedRoutedPreflightTest(unittest.TestCase):
@@ -17,6 +18,9 @@ class SegmentedRoutedPreflightTest(unittest.TestCase):
             "SMA_HHEX_RoutedInventory",
         ):
             self.assertIn(token, text)
+        component_text = COMPONENT.read_text(encoding="utf-8")
+        self.assertIn("rho_I == stored_mass/volume", component_text)
+        self.assertIn("u_I == fluid_energy/stored_mass", component_text)
 
 
 if __name__ == "__main__":

@@ -123,6 +123,8 @@ equations
     energy_4 == mass_4*u_4;
     stored_mass == mass_1+mass_2+mass_3+mass_4;
     fluid_energy == energy_1+energy_2+energy_3+energy_4;
+    rho_I == stored_mass/volume;
+    u_I == fluid_energy/stored_mass;
     wall_load_energy == p_reference*wall_offset+wall_offset^2/(2*compliance);
     auxiliary_energy == auxiliary_capacity*(T_I-auxiliary_reference_temperature);
     stored_energy == fluid_energy+auxiliary_energy+wall_load_energy+frozen_preload_datum;
