@@ -51,8 +51,12 @@ for k=1:numel(selected)
 end
 after=Export_HeatDriveECC_TLConnectivity(model);
 thermal_after=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
-assert(same_network(before,after));
-assert(same_network(thermal_before,thermal_after));
+write_json(fullfile(output_root,'liquid_topology_before.json'),before);
+write_json(fullfile(output_root,'liquid_topology_after.json'),after);
+write_json(fullfile(output_root,'thermal_topology_before.json'),thermal_before);
+write_json(fullfile(output_root,'thermal_topology_after.json'),thermal_after);
+assert(same_network(before,after),'Liquid topology changed during replacement.');
+assert(same_network(thermal_before,thermal_after),'Thermal topology changed during replacement.');
 save_system(model,target);close_system(model,0);close_system('ecc_sma_routed_segmented_lib',0);
 result=struct('schema','ecc_sma_segmented_routed_preflight_v1', ...
     'source_model',struct('path',source_model,'sha256',file_hash(source_model)), ...
