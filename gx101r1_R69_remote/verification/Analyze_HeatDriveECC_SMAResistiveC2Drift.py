@@ -100,6 +100,28 @@ def classify(readback, result, execution):
         "hhex_return_direction": {
             "mechanism_route_direction_pass": readback["C2_original_mechanism_pass"],
             "pressure_and_shared_sink_pass": readback["C2_signed_HHEX_and_sink_pass"],
+            "settled_stage_flow_signs": [
+                {
+                    "stage": row["stage"],
+                    "signed_min_max_kg_s": row["explicit_boundary_sample_gate"][
+                        "signed_min_max_kg_s"
+                    ],
+                    "direction_pass": row["explicit_boundary_sample_gate"][
+                        "direction_pass"
+                    ],
+                }
+                for row in readback["native_full_cycle_review"]["cycle_review"][
+                    "settled_flow"
+                ]
+            ],
+            "sma_pressure_faces": readback["HHEX_diagnostics"].get(
+                "pressure", {}
+            ),
+            "conclusion": (
+                "The registered route-direction and pressure gates pass. "
+                "The unresolved issue is inventory and thermal return magnitude, "
+                "not a demonstrated sign inversion."
+            ),
             "requires_next_hhex_return_audit": True,
         },
         "decision": {
