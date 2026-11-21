@@ -162,7 +162,12 @@ function h=handle_for_key(model,key,topology,scratch,domain)
 idx=find(cellfun(@(v)strcmp(v.key,key),topology.vertices));
 if isscalar(idx),h=topology.vertices{idx}.handle;return;end
 [block,port]=split_port(key);rows=Map_HeatDriveECC_PhysicalPortHandles(block,scratch,domain);
-idx=find(cellfun(@(r)strcmp(r.name,port),rows));assert(isscalar(idx));h=rows{idx}.handle;
+idx=find(cellfun(@(r)strcmp(r.name,port),rows));
+if ~isscalar(idx)
+    available=strjoin(cellfun(@(r)r.name,rows,'UniformOutput',false),',');
+    error('Port map mismatch for %s: requested %s; available %s',block,port,available);
+end
+h=rows{idx}.handle;
 end
 function detach(handles)
 for k=1:numel(handles)
