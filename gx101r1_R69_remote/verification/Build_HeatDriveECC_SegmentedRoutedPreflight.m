@@ -24,9 +24,11 @@ assert(strcmp(file_hash(target),file_hash(source_model)));
 s=read_json(b.program.path);ref=read_json(b.reference.path);
 Load_HeatDriveECC_SMARoutedRuntime(v,s,ref,target,output_root);
 verify_library(b.routed_library.path,b.routed_library.sha256);
+addpath(fileparts(b.routed_library.path));
 load_system(b.routed_library.path);
 if isfield(b,'staged_library')
     verify_library(b.staged_library.path,b.staged_library.sha256);
+    addpath(fileparts(b.staged_library.path),'-begin');
     load_system(b.staged_library.path);
 end
 load_system(target);[~,model]=fileparts(target);
