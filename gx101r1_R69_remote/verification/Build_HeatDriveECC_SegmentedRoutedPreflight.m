@@ -127,6 +127,9 @@ end
 function restore_all_connections(model,before,thermal_before,selected)
 current=Export_HeatDriveECC_TLConnectivity(model);
 current_thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
+detach_selected_ports(current,current_thermal,model,selected);
+current=Export_HeatDriveECC_TLConnectivity(model);
+current_thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
 for k=1:numel(selected)
     block=[model '/' selected{k}];
     for port={'A','B'}
