@@ -8,14 +8,15 @@ from types import SimpleNamespace
 import numpy as np
 from scipy.io import loadmat, savemat
 
-from Analyze_HeatDriveECC_CoupledCVBalance import native_value
+from Analyze_HeatDriveECC_CoupledCVBalance import convert, native_value
 from Analyze_HeatDriveECC_CoupledCVTrajectories import geometric_value
 from Analyze_HeatDriveECC_HHEXDownstreamWarmMargin import observed_cases
 from Analyze_HeatDriveECC_HHEXStageSequencing import hhex_ports
 from Audit_HeatDriveECC_NativeWindowLedger import validate_grid
 from Review_HeatDriveECC_SECompliantCycle import check_producer
+from Review_HeatDriveECC_SMARoutedColdProbe import read_trace
 from Run_HeatDriveECC_HHEXOrderFixture import (
-    RUNNER, STEPS, V2, WRAP, actual_rows, arm_review, enthalpy_temperature, topology_checks,
+    MODEL, RUNNER, STEPS, V2, WRAP, actual_rows, arm_review, enthalpy_temperature, topology_checks,
 )
 from Run_HeatDriveECC_MechanicalMatrix import write
 from Run_HeatDriveECC_ReservoirBracket import verified
@@ -78,6 +79,53 @@ def matched_geometry(report, meta):
         total_internal_film_area_m2=4*base['bore_area_m2']*base['length_m']/base['hydraulic_diameter_m'],
         total_external_wall_conduction_W_K=base['outer_wall_area_m2']*base['outer_wall_conductivity_W_mK']/
                                           base['outer_wall_thickness_m'])
+
+
+def same_forcing(actual, expected):
+    return all(actual[k].dtype==v.dtype and np.array_equal(actual[k].view(np.uint64),v.view(np.uint64))
+               for k,v in expected.items())
+
+
+def quiescent_first_sample(raw):
+    y=raw['commands']
+    if y[0,0]<FLOOR:
+        raise ValueError('No inherited through-flow to remove from the initial sample')
+    result=y.copy();result[0,0]=0.
+    return dict(raw,commands=result)
+
+
+def correct_charge(plan, registration, raw, tbl):
+    r=record(plan['rejected_readback']);b=record(r['binding']);e=record(r['execution'])
+    h=r['history'];meta=b['source_pipe'];mode=meta['model_modes']
+    if (plan['schema']!='ecc_sma_hhex_pipe_wrap_quiescent_start_v1'
+            or not same_record(b['registration'],registration) or r['schema']!='ecc_sma_hhex_pipe_wrap_readback_v1'
+            or r['status']!='rejected_diagnostic' or r['component_physics_pass'] or r['component_candidate']
+            or not e['collection_complete'] or [x['step_s'] for x in h]!=STEPS
+            or any(x['equal_cold_charge_pass'] or not all(all(a['checks'].values()) for a in x['arms']) for x in h)):
+        raise ValueError('Only a proven isolated initial-charge error can authorize this repair')
+    verify_protected({b['forcing']['path']:b['forcing']['sha256']})
+    prior=loadmat(b['forcing']['path'],simplify_cells=True,variable_names=['time_s','commands'])
+    if not same_forcing(prior,raw):
+        raise ValueError('The original driven forcing has changed')
+    nominal=[float(convert(float(mode[k]),mode[k+'_unit'],unit)) for k,unit in (('T_nominal','K'),('p_nominal','Pa'))]
+    m=float(tbl['rho']([nominal])[0])*r['actual_geometry']['pipe_liquid_volume_m3']
+    proof=[]
+    for (run,t,trace),step in zip(actual_rows(e,stop_s=PERIODS*10),h,strict=True):
+        def value(arm,block,k,u):
+            return float(read_trace(trace,f'{MODEL}/{arm}_{block}',k,u,t)[0])
+        stock=[[value(arm,'Stock01',k,u) for k,u in (('stored_mass','kg'),('stored_energy','J'),('T_I','K'))]
+               for arm in ('Downstream','Wrap')]
+        pipes=[(value(arm,p,'T_I','K'),value(arm,p,'p_I','Pa'))
+               for arm,p in (('Downstream','HHEX'),('Wrap','HHEX'),('Wrap','HHEXOut'))]
+        u0,u1,u2=tbl['u'](pipes);explained=m*((u1+u2)/2-u0)
+        signed=step['arms'][1]['cold_expanded_energy_J']-step['arms'][0]['cold_expanded_energy_J']
+        if stock[0]!=stock[1] or len({p[0] for p in pipes})!=1 or abs(signed-explained)>1e-8 or abs(signed)<=1e-5:
+            raise ValueError('The initial mismatch is not fully explained by the fixed-mass pipe pressure term')
+        proof.append(dict(step_s=run['step_s'],pipe_initial_T_K_and_p_Pa=pipes,
+                          observed_initial_energy_difference_J=signed,pressure_only_difference_J=float(explained)))
+    return quiescent_first_sample(raw),dict(rejected_readback=plan['rejected_readback'],pressure_proof=proof,
+        initial_mdot_before_after_kg_s=[float(raw['commands'][0,0]),0.], all_1ms_right_rows_unchanged=True,
+        linear_interpolation_changes_first_0p5ms_sample=True, later_repeat_boundaries_unchanged=True)
 
 
 def comparison(steps):
@@ -156,6 +204,7 @@ def audit(s,b,binding,e_record,old,table,box,root,keep):
     candidate=valid and contrast['preferred_for_next_screen']
     result=root/'independent_pipe_wrap_readback.json'
     write(result,dict(schema='ecc_sma_hhex_pipe_wrap_readback_v1',binding=binding,execution=e_record,
+        initial_charge_repair=b.get('initial_charge_repair'),
         original_template_check=e['V6_source_command_sha256'],actual_geometry=geometry,actual_nets=nets,
         history=history,comparison=contrast,component_physics_pass=valid,component_candidate=candidate,
         status='candidate_for_screen' if candidate else 'rejected_diagnostic',
@@ -173,26 +222,34 @@ def main(a):
             (WRAP,10,PERIODS,STEPS,ARMS,.001)):
         raise ValueError('Require the preregistered paired pipe comparison')
     b,old,source,keep,table,box,raw,scope=bound_sources(a,s)
-    verify_protected(keep)
-    root=Path(s['fresh_output_root']).resolve();contract=root/'binding.json'
     registration=info(a.registration,a.registration_sha256)
+    root=Path(s['fresh_output_root']).resolve()
+    repair=None
+    if a.initialization_correction:
+        p=info(a.initialization_correction,a.initialization_correction_sha256);plan=record(p)
+        raw,details=correct_charge(plan,registration,raw,table)
+        root=Path(plan['fresh_output_root']).resolve();repair=p
+        keep.update({p['path']:p['sha256'],plan['rejected_readback']['path']:plan['rejected_readback']['sha256']})
+        scope=dict(scope,quiescent_initial_sample=details)
+    verify_protected(keep)
+    contract=root/'binding.json'
     if a.audit_only:
         binding=info(contract);value=record(binding)
         if (not same_record(value['registration'],registration) or value['V6_template']!=s['V6_binding']
+                or value.get('initial_charge_repair')!=repair
                 or any(value[k]!=b[k] for k in ('stock','source_pipe','reference_model','library','source_valve_command_sha256'))
                 or value['source_forcing_predecessor']!=source or value['forcing_scope']!=scope):
             raise ValueError('The original run was not bound to the same physical inputs')
         verify_protected({value['forcing']['path']:value['forcing']['sha256']})
         witness=loadmat(value['forcing']['path'],simplify_cells=True,variable_names=['time_s','commands'])
-        if not all(witness[k].dtype==v.dtype and np.array_equal(witness[k].view(np.uint64),v.view(np.uint64))
-                   for k,v in raw.items()):
+        if not same_forcing(witness,raw):
             raise ValueError('The saved forcing is not the same physical program')
         return audit(s,value,binding,info(root/'fixture'/'execution.json',a.audit_only),old,table,box,root,keep)
     root.mkdir()
     forcing=root/'forcing.mat'
     with forcing.open('xb') as stream:
         savemat(stream,raw,do_compression=True)
-    b=dict(b,registration=registration,forcing=info(forcing),forcing_scope=scope,
+    b=dict(b,registration=registration,forcing=info(forcing),forcing_scope=scope,initial_charge_repair=repair,
            source_forcing_predecessor=source,V6_template=s['V6_binding'])
     write(contract,b);binding=info(contract)
     args=(REPO,a.registration,a.registration_sha256,binding['path'],binding['sha256'],root/'fixture')
@@ -212,10 +269,14 @@ if __name__=='__main__':
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--registration',type=Path,required=True)
     cli.add_argument('--registration-sha256',required=True)
+    cli.add_argument('--initialization-correction',type=Path)
+    cli.add_argument('--initialization-correction-sha256')
     mode=cli.add_mutually_exclusive_group(required=True)
     mode.add_argument('--matlab',type=Path)
     mode.add_argument('--audit-only',metavar='EXECUTION_SHA256')
     args=cli.parse_args()
+    if bool(args.initialization_correction)!=bool(args.initialization_correction_sha256):
+        cli.error('Correction path and SHA-256 must be supplied together')
     args.registration=args.registration.resolve()
     if args.matlab:args.matlab=args.matlab.resolve(strict=True)
     raise SystemExit(main(args))

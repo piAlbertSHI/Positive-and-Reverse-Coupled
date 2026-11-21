@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
-from Run_HeatDriveECC_HHEXPipeWrapFixture import comparison, matched_geometry, program
+from Run_HeatDriveECC_HHEXPipeWrapFixture import comparison, matched_geometry, program, quiescent_first_sample
 
 
 class HHEXWrapTest(unittest.TestCase):
@@ -33,6 +33,15 @@ class HHEXWrapTest(unittest.TestCase):
         args[1][4000:8000]*=-1
         with self.assertRaisesRegex(ValueError,'too much of the native mass dose'):
             program(*args)
+
+    def test_quiescent_correction_changes_only_initial_mdot(self):
+        args=self.forcing();args[1][0]=args[1][1];args[2][0]=args[2][1]
+        raw,_=program(*args)
+        fixed=quiescent_first_sample(raw)
+        np.testing.assert_array_equal(raw['commands'][1:],fixed['commands'][1:])
+        np.testing.assert_array_equal(raw['commands'][0,1:],fixed['commands'][0,1:])
+        self.assertEqual(fixed['commands'][0,0],0.)
+        self.assertEqual(raw['commands'][0,0],.05)
 
     def test_half_tube_must_preserve_wetted_and_outer_area(self):
         g=dict(length_m=.15,local_loss_length_m=.1,bore_area_m2=1.8e-5,hydraulic_diameter_m=.005,
