@@ -86,6 +86,7 @@ assert(result.complete,'%s',result.failure);
 end
 
 function r=read_json(path),r=jsondecode(fileread(path));end
+function r=read_verified(path,digest),verify(path,digest);r=jsondecode(fileread(path));end
 function verify(path,digest),assert(strcmp(file_hash(path),upper(char(digest))));end
 function r=trace(path,key,unit,t,y)
 r=struct('block_path',path,'state_name',key,'unit',unit,'time_s',t(:),'values',y(:), ...
