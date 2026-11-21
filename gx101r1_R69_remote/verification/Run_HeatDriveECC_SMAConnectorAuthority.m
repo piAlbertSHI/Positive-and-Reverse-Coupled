@@ -117,8 +117,10 @@ function assemble(model,b,a,d,stock,load_block)
         'reservoir_pressure',num(a.anchor_pressure_Pa),'reservoir_pressure_unit','Pa', ...
         'area',area,'area_unit','m^2');
     temp_b=d.(tag('TB_K'));gauge=d.(tag('pB_Pa'))-a.anchor_pressure_Pa;
-    ports=simscape.connectionPortProperties(res);temp_port=setdiff({ports.Name},{'A'});assert(isscalar(temp_port));
-    command(model,[p 'ReservoirTemp'],t,temp_b,'K',res,temp_port{1});
+    ports=simscape.connectionPortProperties(res);
+    temp_port=ports(arrayfun(@(q) string(q.Type.InterfaceType)=="Input",ports));
+    assert(isscalar(temp_port),'Expected one physical signal input: %s',res);
+    command(model,[p 'ReservoirTemp'],t,temp_b,'K',res,char(temp_port.Name));
     simscape.addConnection(res,'A',settings,only_port(settings));
     simscape.addConnection(res,'A',solver,only_port(solver));
     for name={'AnchorPressure','Pump'}

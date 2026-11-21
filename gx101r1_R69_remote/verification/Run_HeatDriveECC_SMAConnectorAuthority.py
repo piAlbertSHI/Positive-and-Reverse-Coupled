@@ -54,6 +54,14 @@ def loss_charts(pipes, head, ratio):
 
 def prepare(reg):
     s = record(reg)
+    if 'prior_construction_attempt' in s:
+        old=record(s['prior_construction_attempt'])
+        execution=record(old['execution'])
+        before=record(old['registration'])
+        if (old['passed'] or execution['sim_calls']!=0 or execution['complete']
+                or before['fresh_output_root']==s['fresh_output_root']
+                or any(s[k]!=v for k,v in before.items() if k!='fresh_output_root')):
+            raise ValueError('Port repair must preserve the preregistered physical contract')
     if (s['schema'] != 'ecc_sma_connector_authority_registration_v1' or s['steps_s'] != STEPS
             or s['horizon_s'] != STOP or s['gate_start_s'] != GATE_START
             or any(s[k] for k in ('changes_plant_or_gains', 'imports_operating_point', 'admits_long_run'))):
@@ -84,6 +92,8 @@ def prepare(reg):
             info(REPO/f['result_relative_path'],f['result_sha256']),
             info(REPO/f['checkpoint_relative_path'],f['checkpoint_sha256']))
     }
+    if 'prior_construction_attempt' in s:
+        protected.update({r['path']:r['sha256'] for r in (s['prior_construction_attempt'],old['registration'],old['execution'])})
     verify_protected(protected)
     if (not same_record(wide['base_case'],spec['C5_result']) or not same_record(wide['C5_model'],native_model)
             or not same_record(parent['registration'],c.reg)):
