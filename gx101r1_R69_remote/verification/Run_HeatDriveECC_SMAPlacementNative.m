@@ -23,8 +23,10 @@ function r=Run_HeatDriveECC_SMAPlacementNative(repo,input_file,digest,python)
         verify(b.chamber_source.path,b.chamber_source.sha256);
         verify(p.original_model.path,p.original_model.sha256);
         [~,model]=fileparts(p.original_model.path);assert(~bdIsLoaded(model));
-        copy=fullfile(root,[model '.slx']);assert(~isfile(copy));copyfile(p.original_model.path,copy);
-        verify(copy,p.original_model.sha256);
+        copy=fullfile(root,[model '.slx']);assert(~isfile(copy));
+        r.reused_unintegrated_model=isfield(b,'unintegrated_model');
+        template=p.original_model;if r.reused_unintegrated_model,template=b.unintegrated_model;end
+        verify(template.path,template.sha256);copyfile(template.path,copy);verify(copy,template.sha256);
         library=e.sealed_component_library;
         verify(library.path,library.sha256);addpath(fileparts(library.path));load_system(library.path);
         Load_HeatDriveECC_SMARoutedRuntime(v,s,ref,copy,root);
@@ -40,16 +42,19 @@ function r=Run_HeatDriveECC_SMAPlacementNative(repo,input_file,digest,python)
         for key={'LoadInitialState','SaveState','SaveFinalState','SaveOperatingPoint'}
             assert(strcmp(get_param(model,key{1}),'off'),'The cold discriminator may not transfer a state.');
         end
-        apply_root_wires(model,b);
-        for k=1:numel(b.chambers)
-            row=b.chambers(k);assert(strcmp(get_param(row.path,'SourceFile'),b.chamber_source_name));
-            set_param(row.path,'volume',row.volume_expression,'volume_unit','m^3');
+        if ~r.reused_unintegrated_model
+            apply_root_wires(model,b);
+            for k=1:numel(b.chambers)
+                row=b.chambers(k);assert(strcmp(get_param(row.path,'SourceFile'),b.chamber_source_name));
+                set_param(row.path,'volume',row.volume_expression,'volume_unit','m^3');
+            end
+            save_system(model,copy);
         end
         t=Export_HeatDriveECC_TLConnectivity(model);
         h=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
         r.topology=write_record(fullfile(root,'liquid_topology.json'),t);
         r.thermal_topology=write_record(fullfile(root,'thermal_topology.json'),h);
-        save_system(model,copy);r.model=struct('path',copy,'sha256',file_hash(copy));
+        r.model=struct('path',copy,'sha256',file_hash(copy));
         [r.control_volumes,r.retained_public_targets]=inventory(e,b);
         r.rate_limited=e.rate_limited;
         s.workspace_signals=[s.workspace_signals(:);{e.return_observation};{b.taps.signal}.'];

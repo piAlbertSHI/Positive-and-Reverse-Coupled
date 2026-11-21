@@ -3,6 +3,7 @@ import argparse
 from copy import deepcopy
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from xml.etree import ElementTree as ET
@@ -166,11 +167,44 @@ def saved_liquid_nets(topology, path_blocks, target):
     return {frozenset(port[k] for k in g) for g in target}
 
 
+def save_metadata_comparison(path,name):
+    with ZipFile(path) as z:
+        root=ET.fromstring(z.read(name))
+    if name=='simulink/blockdiagram.xml':
+        for owner in root.iter('UserParameters'):
+            for key in ('PhysicalModelingChecksum','PhysicalModelingParameterChecksum'):
+                item=owner.find(f"P[@Name='{key}']")
+                if item is not None and re.fullmatch(r'[0-9]+',item.text or ''):
+                    item.text='REGENERATED_'+key
+        for owner in root.iter('ConfigManagerSettings'):
+            item=owner.find("P[@Name='ModelVersionFormat']")
+            if item is not None and re.fullmatch(r'%<AutoIncrement:[0-9]+\.[0-9]+>',item.text or ''):
+                item.text='REGENERATED_SAVE_REVISION'
+    else:
+        for obj in root.iter('Object'):
+            cls=obj.get('ClassName')
+            names={'InternalSimMechanicsExplorerSettings','SimMechanicsOpenEditorOnUpdate'}
+            slots=[i for i,k in enumerate(obj) if k.tag=='P' and (
+                (cls=='simmechanics.DiagnosticsConfigSet' and k.get('Name','').startswith('SimMechanics')) or
+                (cls=='simmechanics.ExplorerConfigSet' and k.get('Name') in names))]
+            fields=sorted((obj[i] for i in slots),key=lambda k:k.get('Name'))
+            if len({k.get('Name') for k in fields})!=len(fields):
+                raise ValueError('Duplicate named mechanical configuration property')
+            for i,k in zip(slots,fields):
+                obj[i]=k
+    return canonical(root)
+
+
 def model_documents(original, specimen, chambers, taps, before, after, inputs):
     old, new = protected_xml(original), protected_xml(specimen)
     del old[ROOT_XML], new[ROOT_XML]
-    if old != new:
-        raise ValueError('Scientific XML outside the top level changed')
+    normalized = {'simulink/blockdiagram.xml','simulink/configSet0.xml'}
+    for name in old.keys()|new.keys():
+        if old.get(name)==new.get(name):
+            continue
+        if (name not in normalized or name not in old or name not in new
+                or save_metadata_comparison(original,name)!=save_metadata_comparison(specimen,name)):
+            raise ValueError('Scientific XML outside the top level changed: '+name)
     a,b = document(original),document(specimen)
     ab,bb = ({x.get('Name'): x for x in rt.findall('Block')} for rt in (a,b))
     discard = []
@@ -251,6 +285,9 @@ def verify_model(inputs, execution, output):
     path = Path(execution['model']['path']).resolve()
     if path != output/(MODEL+'.slx') or sha256(path) != execution['model']['sha256']:
         raise ValueError('Readback must use the isolated saved model')
+    if 'unintegrated_model' in inputs and (not execution.get('reused_unintegrated_model') or
+            execution['model']['sha256']!=inputs['unintegrated_model']['sha256']):
+        raise ValueError('The resumed procedure must use the identical saved, never-integrated model')
     for file,key in ((RUNNER+'.m','producer_sha256'),('Capture_HeatDriveECC_SECyclePackets.m','collector_sha256')):
         check_producer(file,execution['execution_commit'],execution[key])
     model_documents(Path(p['original_model']['path']), path, chambers, taps, original, t, inputs)
@@ -394,7 +431,6 @@ def launch(reg_path, reg_sha, matlab):
     root=Path(s['fresh_output_root']).resolve()
     if root.parent!=Path('<local-path>').resolve() or not root.name.startswith('se21_SMA_connector_placement_native_'):
         raise ValueError('Require an owned isolated placement directory')
-    root.mkdir(exist_ok=False)
     a=root_wire_nets(baseline['tl'])
     chambers,taps,new=build_layout(p,a)
     d=c.x['design']
@@ -404,6 +440,18 @@ def launch(reg_path, reg_sha, matlab):
            original_execution=baseline['C1_execution'],chamber_source=chsrc,chamber_source_name=SOURCE,
            chambers=chambers,taps=taps,previous_root_nets=sorted_nets(a-new),
            target_root_nets=sorted_nets(new-a),**program_refs)
+    if 'unintegrated_model_result' in s:
+        prev=record(s['unintegrated_model_result']);before=record(prev['inputs'])
+        attempt=record(prev['execution'])
+        if (prev['scope_pass'] or prev['checkpoint_written'] or prev['subprocess_exit']!=1
+                or attempt['physics_completed'] or attempt['simulation_calls']!=0
+                or attempt['collection_complete'] or not same_record(before['plan'],planned)
+                or not same_record(before['original_execution'],baseline['C1_execution'])
+                or attempt['input_sha256']!=prev['inputs']['sha256']):
+            raise ValueError('Only an exact saved specimen from a preintegration failure may be copied')
+        verify_model(before,attempt,Path(prev['execution']['path']).resolve().parent)
+        b['unintegrated_model']=attempt['model']
+    root.mkdir(exist_ok=False)
     infile=root/'placement_inputs.json';write(infile,b);inp=info(infile)
     args=','.join(map(matlab_string,(REPO,infile,inp['sha256'],sys.executable)))
     body=f"addpath({matlab_string(REPO/'verification')}); {RUNNER}({args});"
@@ -429,7 +477,10 @@ def launch(reg_path, reg_sha, matlab):
         result.update(readback=info(report),scope_pass=audited['bounded_scope_pass'])
     except Exception as failure:
         result['failure']=str(failure)
-    verify_protected(c.x['protected']|{chsrc['path']:chsrc['sha256']})
+    protected=c.x['protected']|{chsrc['path']:chsrc['sha256']}
+    if 'unintegrated_model' in b:
+        a=b['unintegrated_model'];protected[a['path']]=a['sha256']
+    verify_protected(protected)
     if not result['scope_pass']:
         write(root/'REJECTED_DO_NOT_RESUME.json', result)
     answer=root/'native_placement_result.json';write(answer,result)
