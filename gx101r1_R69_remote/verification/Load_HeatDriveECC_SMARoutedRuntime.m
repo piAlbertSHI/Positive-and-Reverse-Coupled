@@ -1,10 +1,21 @@
-function names=Load_HeatDriveECC_SMARoutedRuntime(v,s,ref,model_path,folder)
+function names=Load_HeatDriveECC_SMARoutedRuntime(v,s,ref,model_path,folder,varargin)
 % Rebuild the exact 0..20 s workspace inputs without importing a full state.
+segmented=[];
+if nargin>=6,segmented=varargin{1};end
     plan=read_verified(s.blow_plan_path,s.blow_plan_sha256);
     prior=read_verified(s.r8_execution_path,s.r8_execution_sha256);
     for r=plan.original_sources(:).',verify(r.path,r.sha256);end
     for r=plan.component_dependencies(:).'
-        verify(r.path,r.sha256);library(r.library_path,r.library_sha256);
+        verify(r.path,r.sha256);
+        if ~isempty(segmented) && isfield(segmented,'original_path') && ...
+                strcmp(r.library_path,segmented.original_path)
+            continue
+        end
+        library(r.library_path,r.library_sha256);
+    end
+    if ~isempty(segmented)
+        verify(segmented.path,segmented.sha256);addpath(fileparts(segmented.path));
+        load_system(segmented.path);
     end
     pkg=fullfile(v,'simscape_SE_compliant_piston','+ecc_se_compliance');
     verify(fullfile(pkg,'interlocked_drive.ssc'),prior.valve_interlock_sha256);

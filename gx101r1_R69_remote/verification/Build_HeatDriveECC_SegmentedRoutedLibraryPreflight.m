@@ -16,14 +16,14 @@ library=fullfile(build,'ecc_sma_routed_lib.slx');assert(isfile(library));
 
 v=fullfile(repo,'verification');s=read_json(b.program.path);ref=read_json(b.reference.path);
 target=fullfile(output_root,'heatdrive_ecc_coupled_se21.slx');copyfile(source_model,target);
-Load_HeatDriveECC_SMARoutedRuntime(v,s,ref,target,output_root);
-verify_library(b.routed_library.path,b.routed_library.sha256);addpath(fileparts(b.routed_library.path));
-if bdIsLoaded('ecc_sma_routed_lib'),close_system('ecc_sma_routed_lib',0);end
+segmented=struct('path',library,'sha256',file_hash(library), ...
+    'original_path',b.routed_library.path);
+Load_HeatDriveECC_SMARoutedRuntime(v,s,ref,target,output_root,segmented);
 if isfield(b,'staged_library')
     verify_library(b.staged_library.path,b.staged_library.sha256);
     addpath(fileparts(b.staged_library.path),'-begin');load_system(b.staged_library.path);
 end
-load_system(library);load_system(target);[~,model]=fileparts(target);
+load_system(target);[~,model]=fileparts(target);
 selected={'SMA_SHEX_RoutedInventory','SMA_HHEX_RoutedInventory'};
 blocks=cell(1,numel(selected));
 for k=1:numel(selected)
