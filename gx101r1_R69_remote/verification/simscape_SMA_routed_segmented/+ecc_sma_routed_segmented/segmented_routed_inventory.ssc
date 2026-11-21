@@ -134,8 +134,6 @@ equations
     der(mass_2) == (mdot_A+mdot_B)/4;
     der(mass_3) == (mdot_A+mdot_B)/4;
     der(mass_4) == (mdot_A+mdot_B)/4;
-    der(mass_offset) == mdot_A+mdot_B;
-    der(energy_offset) == Phi_A+Phi_B+Q_H;
     Q_H == 0;
     if mdot_A >= 0
         Phi_B == -mdot_A*h_4;

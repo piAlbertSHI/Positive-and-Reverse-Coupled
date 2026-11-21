@@ -21,6 +21,8 @@ class SegmentedRoutedPreflightTest(unittest.TestCase):
         component_text = COMPONENT.read_text(encoding="utf-8")
         self.assertIn("rho_I == stored_mass/volume", component_text)
         self.assertIn("u_I == fluid_energy/stored_mass", component_text)
+        self.assertNotIn("der(mass_offset)", component_text)
+        self.assertNotIn("der(energy_offset)", component_text)
 
 
 if __name__ == "__main__":
