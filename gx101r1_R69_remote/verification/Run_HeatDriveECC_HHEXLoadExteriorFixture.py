@@ -178,17 +178,19 @@ def cold_budget(t, m, E, qi, qo, phi_i, phi_o, heat, start, stop, target):
                 excess_without_storage_credit_vs_observed_C2_J=eo + du - target * mo, closure=close)
 
 
-def review_arm(arm, t, rows, b, g, table, box, cmd, target):
+def review_arm(arm, t, rows, b, g, table, box, cmd, target, *, imposed_bath=True):
     col = 1 if arm['load_case'] == 'C3' else 2
     r = arm_review(arm, t, rows, b['stock'], b['source_pipe'], table, box, cmd[:, [0, col, 3]], layout=[g])
     prefix = f"{MODEL}/{arm['name']}_"
     val = lambda n, k, unit: read_trace(rows, prefix+n, k, unit, t)
     pipe, stock = 'HHEX', 'Stock01'
     heat = val(pipe, 'Q_H', 'W')
-    errors = dict(bath_command_K=peak(val('Bath', 'T', 'K') - cmd[:, 3]),
-                  bath_to_pipe_conservation_W=peak(val('Bath', 'Q', 'W') + heat))
-    r['checks'].update(bath_command_measured=errors['bath_command_K'] <= 1e-6,
-                       bath_to_pipe_conservation=errors['bath_to_pipe_conservation_W'] <= 1e-8)
+    errors = {}
+    if imposed_bath:
+        errors.update(bath_command_K=peak(val('Bath', 'T', 'K') - cmd[:, 3]),
+                      bath_to_pipe_conservation_W=peak(val('Bath', 'Q', 'W') + heat))
+        r['checks'].update(bath_command_measured=errors['bath_command_K'] <= 1e-6,
+                           bath_to_pipe_conservation=errors['bath_to_pipe_conservation_W'] <= 1e-8)
     if not arm['ideal_exterior']:
         drop = val('HeatLink', 'T', 'K')
         wall = val('HeatLink', 'Q', 'W')

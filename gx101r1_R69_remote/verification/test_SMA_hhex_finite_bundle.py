@@ -4,6 +4,7 @@ import unittest
 import numpy as np
 
 from Analyze_HeatDriveECC_HHEXFiniteBundle import film, friction, geometry_at
+from Run_HeatDriveECC_HHEXFiniteBundleFixture import audit_finite_sink
 
 
 class FiniteHHEXTest(unittest.TestCase):
@@ -37,6 +38,18 @@ class FiniteHHEXTest(unittest.TestCase):
         self.assertEqual(re[0],0.)
         self.assertAlmostEqual(ideal[0],cond*10)
         self.assertTrue(np.all((ideal>finite)&(finite>0)))
+
+    def test_finite_sink_owns_the_sma_se_and_ambient_balance(self):
+        t = np.array([0., .1, .2])
+        s = dict(capacity_J_K=10., initial_temperature_K=300., ambient_temperature_K=300., ambient_conduction_W_K=5.)
+        T = np.array([300.,301.,302.])
+        ambient = (T-300.)*5
+        sq = 98.+ambient
+        values = {('Bath','T'):T,('Bath','Q'):np.full(3,100.),('HHEX','Q_H'):np.full(3,-2.),
+                  ('SEInput','Q'):sq,('Ambient','Q'):ambient,('AmbientLink','Q'):ambient,('AmbientLink','T'):T-300.}
+        val = lambda n,k,_:values[n,k]
+        self.assertTrue(audit_finite_sink(t,val,s,sq)['all_pass'])
+        self.assertFalse(audit_finite_sink(t,val,s,sq*.9)['all_pass'])
 
 
 if __name__=='__main__':
