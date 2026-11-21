@@ -23,6 +23,12 @@ assert(strcmp(file_hash(target),file_hash(source_model)));
 % Recreate the exact runtime library/workspace context used by the C2 runner.
 s=read_json(b.program.path);ref=read_json(b.reference.path);
 Load_HeatDriveECC_SMARoutedRuntime(v,s,ref,target,output_root);
+verify_library(b.routed_library.path,b.routed_library.sha256);
+load_system(b.routed_library.path);
+if isfield(b,'staged_library')
+    verify_library(b.staged_library.path,b.staged_library.sha256);
+    load_system(b.staged_library.path);
+end
 load_system(target);[~,model]=fileparts(target);
 before=Export_HeatDriveECC_TLConnectivity(model);
 thermal_before=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
@@ -102,6 +108,9 @@ ea=f(a);eb=f(b);yes=isequal(ea,eb);
 end
 function r=read_json(path)
 r=jsondecode(fileread(path));
+end
+function verify_library(path,digest)
+assert(strcmp(file_hash(path),upper(char(digest))));
 end
 function h=file_hash(path)
 f=fopen(path,'rb');assert(f>=0);c=onCleanup(@()fclose(f));d=java.security.MessageDigest.getInstance('SHA-256');
