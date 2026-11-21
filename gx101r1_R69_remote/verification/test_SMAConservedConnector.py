@@ -46,6 +46,10 @@ class StockEOS(unittest.TestCase):
         self.assertAlmostEqual(a['by_window_kind_J']['route_hold'],3.)
         self.assertAlmostEqual(a['by_window_kind_J']['flow_gate'],4.7)
         self.assertEqual(sum(x['intervals'] for x in a['windows']),10000)
+        finer_t=np.arange(20001)*.0005;x=np.ones_like(finer_t)
+        same=work_partition(finer_t,1e5*x,-1e-5*x,.05*x,x,3.*x,step_s=.0005)
+        self.assertAlmostEqual(same['signed_total_J'],a['signed_total_J'])
+        self.assertEqual(sum(v['intervals'] for v in same['windows']),20000)
 
 
 if __name__=='__main__':

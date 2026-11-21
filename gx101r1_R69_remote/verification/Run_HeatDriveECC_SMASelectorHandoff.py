@@ -12,6 +12,7 @@ from scipy.io import loadmat, savemat
 
 from Analyze_HeatDriveECC_CoupledCVBalance import native_value
 from Analyze_HeatDriveECC_CoupledCVTrajectories import right_integral
+from Analyze_HeatDriveECC_HHEXFiniteBundle import fluid_transport
 from Audit_HeatDriveECC_ColdCoordinateSmoke import ledger
 from Audit_HeatDriveECC_CompiledInventoryStates import decode_tags
 from Audit_HeatDriveECC_RouteGeometryResult import route_paths
@@ -236,10 +237,12 @@ def verify_graph(b,arm,model,topo):
     actual=[g&core for g in connected_nets(topo) if g&core]
     if {frozenset(g) for g in actual}!={frozenset(g) for g in expected}:
         raise ValueError('Built native SMA network has an open face, added crossover or disconnected valve')
-    current={x['block_path'].removeprefix(p):x['source_file'] for x in topo['blocks']}
+    block_rows={x['block_path'].removeprefix(p):x for x in topo['blocks']}
+    current={k:x['source_file'] for k,x in block_rows.items()}
     admitted={x.split(':')[0] for net in b['route_nets'][arm] for x in net['ports']}
     for k,source in current.items():
         if k in admitted or k in ('Fluid','Solver'):continue
+        if k=='Solver/port' and source=='' and block_rows[k]['block_type']=='PMIOPort':continue
         if not re.fullmatch(r'P\d+Probe',k) or source!='foundation.thermal_liquid.sensors.pressure_temperature_sensor':
             raise ValueError('Unexpected extra physical liquid component: '+k)
     for row in b['blocks']:
@@ -264,9 +267,10 @@ def score_flow(t,flow,bands):
     return rows
 
 
-def review_arm(pkt,b,data,meta,ref_model):
+def review_arm(pkt,b,data,meta,ref_model,u_table):
     step=meta['step_s'];arm=meta['arm'];model=ref_model;wide=arm=='split38';p=model+'/'
-    t0=b['start_abs_s'];t=t0+np.arange(round(10/step)+1)*step;clock=np.arange(len(t))*step
+    origin=b.get('clock_start_s',0.);relative=np.arange(round((10-origin)/step)+1)*step
+    t=b['start_abs_s']+relative;clock=origin+relative
     suffix=lambda key:read_trace(pkt,model,key,'model-signal',t)
     read=lambda blk,key,unit:read_trace(pkt,p+blk,key,unit,t)
     u=lambda key:suffix(key)[:,0]
@@ -310,13 +314,19 @@ def review_arm(pkt,b,data,meta,ref_model):
         if r['kind']=='common':initial=initial and bool(abs(P[0]-r['p0_Pa'])<1e-3)
         active_tags=all(x['isDifferential'] and x['isRetained'] for x in coat)
         gate_closure.append(good);network_checks.append(initial and heat_err<1e-6 and active_tags)
+        delta=dict(mass_kg=float(M[0]-r['M0_kg']),internal_energy_J=float(U[0]-r['U0_J']),
+                   T_K=float(T[0]-r['T0_K']),loaded_pressure_Pa=float(P[0]-r['p0_Pa']))
+        if r['kind']=='pipe':
+            delta['EOS_pressure_only_internal_energy_change_J']=float(M[0]*(u_table((r['T0_K'],P[0]))-u_table((r['T0_K'],r['p0_Pa']))))
         stock_audit.append(dict(name=role,kind=r['kind'],initial_state_matches_public_coordinates=initial,ledger=L,
-            compiled_stock_tags=coat,native_thermal_source_error_W=heat_err,temperature_K=span(T),pressure_Pa=span(P)))
+            initial_minus_declared=delta,compiled_stock_tags=coat,native_thermal_source_error_W=heat_err,
+            temperature_K=span(T),pressure_Pa=span(P)))
         energies.append(U);masses.append(M);heat.append(Q);scope_T.append(T)
     closure=ledger(clock,sum(masses),sum(energies),np.zeros_like(T),sum(heat)+power)
     switch=[]
     for x in b['registered_switches']:
-        j=round(x/step);ix=slice(j-round(.005/step),j+round(.005/step)+1)
+        j=round((x-origin)/step);n=round(.005/step)
+        ix=slice(max(0,j-n),min(len(t),j+n+1))
         switch.append(dict(center_s=x,min_max_all_absolute_pressure_Pa=span([v[ix] for v in pressures.values()]),
             center_pressure_Pa=[ports[f'Pump:{a}'][j].item() for a in 'BA'],center_pump_flow_kg_s=float(flow[j]),
             center_valve_flows_kg_s=valve_flow[j].tolist(),physical_samples=(ix.stop-ix.start)))
@@ -333,7 +343,7 @@ def review_arm(pkt,b,data,meta,ref_model):
     physical=dict(commands=dict(commands),pressure_domain_all_ports=bool(bounds[0]<=p_min<=p_max<=bounds[1]),pump=dict(act),
         finite_stocks_retained_initialized_and_heat_observed=all(network_checks),passive_native_valves=passive<1e-6,
         local_MU_and_whole_liquid_first_law=all(gate_closure) and closure['mass_closure_pass'] and closure['energy_closure_pass'])
-    g=score_flow(clock,flow,b['flow_bands_kg_s']);work=work_partition(clock,h,qA,flow,feedback,nz)
+    g=score_flow(clock,flow,b['flow_bands_kg_s']);work=work_partition(clock,h,qA,flow,feedback,nz,step_s=step,start_s=origin)
     return dict(arm=arm,grid_s=step,checks=physical,valve_passivity_error_Pa_kg_s=passive,all_face_absolute_pressure_Pa=[p_min,p_max],
         switch=switch,fittings=fits,settled_flow=g,ref_difference=baseline_errors,stocks=stock_audit,global_ledger=closure,
         pump_work=work,peak_head_Pa=float(h.max()),bench_only=True),flow
@@ -352,19 +362,22 @@ def decide(b,rows,series):
     allowance=max(r['ref_difference']['flow_gate_max_kg_s'] for r in reference);result=[]
     wide=[by['split38',step] for step in STEPS];c,f=(series['split38',step] for step in STEPS)
     for j,(a,z,_) in enumerate(GRADES):
-        lo,hi=round(a/DT),round(z/DT);refinement=near((f[::2]-c)[lo:hi+1]);margin=min(r['settled_flow'][j]['raw_margin_kg_s'] for r in wide)
+        start=b.get('clock_start_s',0.)
+        lo,hi=round((a-start)/DT),round((z-start)/DT);refinement=near((f[::2]-c)[lo:hi+1]);margin=min(r['settled_flow'][j]['raw_margin_kg_s'] for r in wide)
         result.append(dict(window=[a,z],reference_allowance_kg_s=allowance,refinement_difference_kg_s=refinement,
                            margin_after_allowances_kg_s=margin-allowance-refinement,passed=bool(margin>allowance+refinement)))
-    candidate=all(map(physical,wide)) and all(x['passed'] for x in result)
-    return dict(reference_reacquisition_pass=base,split_has_guarded_numerical_flow_margin=candidate,
-                switch_fixture_scope_pass=base and candidate,margin=result,switch_pass_does_not_authorize_warmup=True)
+    margin_pass=all(x['passed'] for x in result);split_physical=all(map(physical,wide))
+    return dict(reference_reacquisition_pass=base,split_has_guarded_numerical_flow_margin=margin_pass,
+                split_physical_including_initial_coordinates_pass=split_physical,
+                switch_fixture_scope_pass=base and split_physical and margin_pass,margin=result,
+                switch_pass_does_not_authorize_warmup=True)
 
 
 def audit(root,e,b,d):
     if (not e['complete'] or e['sim_calls']!=4 or e['used_operating_point'] or e['source_model_integrated']):
         raise ValueError('A bounded arm pair did not finish; do not upgrade partial evidence')
     check_producer(RUNNER+'.m',e['producer_commit'],e['producer_sha256'])
-    states=[];flow={};names={}
+    states=[];flow={};names={};u_table=fluid_transport(b['fluid_params'])['u']
     for q in e['models']:
         for r in (q['model'],q['topology']):
             if Path(r['path']).resolve().parent!=root or sha256(Path(r['path']))!=r['sha256']:
@@ -373,7 +386,7 @@ def audit(root,e,b,d):
     for q in e['packets']:
         pkt=observed(root,q)
         if any(len(v['time_s'])!=round(10/q['step_s'])+1 for v in pkt.values()):raise ValueError('Partial or irregular native packet')
-        r,m=review_arm(pkt,b,d,q,names[q['arm']]);states.append(dict(r,solver_wall_s=q['wall_s']));flow[q['arm'],q['step_s']]=m
+        r,m=review_arm(pkt,b,d,q,names[q['arm']],u_table);states.append(dict(r,solver_wall_s=q['wall_s']));flow[q['arm'],q['step_s']]=m
     return dict(schema='ecc_sma_selector_handoff_readback_v1',arms=states,**decide(b,states,flow),
                 actual_C5_wall_heat_replay=True,closed_liquid_without_pressure_reservoir=True,
                 hardware_pump_or_packaging_approved=False,coupled_state_qualified=False,production_recovery_allowed=False,table4_eligible=False)
@@ -383,9 +396,16 @@ def read_back(result,out):
     x=record(result);root=Path(result['path']).parent;e=record(x['execution']);b=record(x['inputs'])
     if out.exists() or x['solver_exit']!=0 or e['inputs_sha256']!=x['inputs']['sha256'] or not same_record(b['registration'],x['registration']):
         raise ValueError('Only an already completed signed execution can be re-read')
-    if not same_record(b['tape'],info(root/'fixture_tape.mat')):raise ValueError('Changed witnessed case tape')
+    for k,n in (('execution','execution.json'),('inputs','inputs.json'),('stdout','matlab_stdout.log')):
+        if not same_record(x[k],info(root/n)):raise ValueError('Incomplete sealed execution '+k)
+    terminal,=(json.loads(s.split('=',1)[1]) for s in (root/'matlab_stdout.log').read_text(
+        encoding='utf-8',errors='replace').splitlines() if s.startswith('FINAL_JSON='))
+    if not same_record(terminal,x['execution']) or not same_record(b['tape'],info(root/'fixture_tape.mat')):
+        raise ValueError('Changed witnessed case tape or actual terminal record')
+    freeze=record(b['protected_freeze']);verify_protected({str(REPO/freeze[k+'_relative_path']):freeze[k+'_sha256'] for k in ('result','checkpoint')})
+    p=commit();check_producer(Path(__file__).name,p,sha256(Path(__file__)))
     d=loadmat(root/'fixture_tape.mat',simplify_cells=True);a=audit(root,e,b,d)
-    write(out,dict(a,sealed_result=result,readonly_producer=commit(),no_additional_simulations=True))
+    write(out,dict(a,sealed_result=result,readonly_producer=p,no_additional_simulations=True))
     print('FINAL_JSON='+json.dumps(info(out)|{'passed':a['switch_fixture_scope_pass'],'native_sim_calls':0}),flush=True)
     return 0 if a['switch_fixture_scope_pass'] else 2
 
