@@ -182,11 +182,12 @@ def fixture_checkpoints(ref, ex, base, table):
 def measured_head(c3, ref, base, table, limit, box):
     clock,x,_ = arm_packets(c3,Path(ref['path']).parent,*WINDOW,groups=NATIVE)
     path, = (p for p,k in x if p.endswith('/SMAHotPipe') and k=='p_I')
-    s = lambda k,u:read_trace(x,ROOT_MODEL,k,u,clock)
+    # Workspace probes keep their converter unit in the signal contract, not the MAT trace unit tag.
+    s = lambda k:read_trace(x,ROOT_MODEL,k,'model-signal',clock)[:,0]
     z = lambda k,u:read_trace(x,path,k,u,clock)
     Q, T, P = (z(k,u) for k,u in (('mdot_A','kg/s'),('T_I','K'),('p_I','Pa')))
-    a,b = (s(f'cv_hhex_sma_{f}_P_Pa','Pa') for f in 'ab')
-    pump_a,pump_b = (1e6*s(f'pump_pressure_sma_port_{f}_MPa','MPa') for f in 'ab')
+    a,b = (s(f'cv_hhex_sma_{f}_P_Pa') for f in 'ab')
+    pump_a,pump_b = (1e6*s(f'pump_pressure_sma_port_{f}_MPa') for f in 'ab')
     nominal = friction(base,Q,T,P,table)
     # The head screen covers the resolved forward-flow samples; the fixture still carries every time tick.
     supported = Q >= .005
@@ -271,7 +272,9 @@ def run(reg, receipt, output):
         rows.append(dict(channels=n, diameter_m=q['Dh'], original_nu_only_diagnostic=old, round_tube=new,
                          candidate=bool(new['minimum_thermal_score_J']>0 and new['remaining_pressure_room_Pa']>0)))
     selected = next((r for r in rows if r['candidate']),None)
-    methods = 'Frozen waveform stresses from measured intact/ideal liquid bulk and local colder source/sink level; '+ +              'minimum across these stresses is not a full dynamic or fabrication bound. No fit to capacity or phase. '+ +              'Pressure head is a directional envelope at measured temperatures with native C3 flow held; no header loss measured.'
+    methods = ('Frozen waveform stresses from measured intact/ideal liquid bulk and local colder source/sink level; '
+               'minimum across these stresses is not a full dynamic or fabrication bound. No fit to capacity or phase. '
+               'Pressure head is a directional envelope at measured temperatures with native C3 flow held; no header loss measured.')
     summary = dict(schema='ecc_sma_hhex_finite_parallel_readback_v1',registration=reg,reference_four_arm=s['reference_four_arm'],
         original_model=model,workspace=ws,screen_producer=receipt,pipe=pipe,pressure_command_limits_Pa=limit,pressure_box_Pa=box,
         geometry=f['geometry'],native_need_J=native_need,benchmark=f['benchmark'],forcing=b['forcing'],pressure_replay=pd,
