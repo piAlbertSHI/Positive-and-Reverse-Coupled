@@ -37,6 +37,7 @@ load_system(target);[~,model]=fileparts(target);
 before=Export_HeatDriveECC_TLConnectivity(model);
 thermal_before=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
 selected={'SMA_SHEX_RoutedInventory','SMA_HHEX_RoutedInventory'};
+detach_selected_ports(before,thermal_before,model,selected);
 records=cell(1,numel(selected));
 for k=1:numel(selected)
     old=[model '/' selected{k}];assert(strcmp(get_param(old,'SourceFile'),'ecc_sma_routed.routed_inventory'));
@@ -49,7 +50,7 @@ for k=1:numel(selected)
     records{k}=struct('path',new,'old_source_file','ecc_sma_routed.routed_inventory', ...
         'new_source_file',get_param(new,'SourceFile'),'copied_mask_names',{copied});
 end
-restore_missing_connections(model,before,thermal_before,selected);
+restore_all_connections(model,before,thermal_before,selected);
 after=Export_HeatDriveECC_TLConnectivity(model);
 thermal_after=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
 write_json(fullfile(output_root,'liquid_topology_before.json'),before);
@@ -101,33 +102,43 @@ yes=strcmp(a.domain,b.domain) && same_keys(a.vertices,b.vertices) && same_edges(
 yes=yes && same_keys(a.vertices,b.vertices) && same_edges(b) && ...
     same_edge_keys(a,b);
 end
-function restore_missing_connections(model,before,thermal_before,selected)
-current=Export_HeatDriveECC_TLConnectivity(model);
-current_thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
+function detach_selected_ports(before,thermal_before,model,selected)
+handles=[];
+for k=1:numel(selected)
+    path=[model '/' selected{k}];
+    for top={before,thermal_before}
+        verts=top{1}.vertices;
+        for j=1:numel(verts)
+            if strcmp(verts{j}.block_path,path),handles(end+1)=verts{j}.handle;end %#ok<AGROW>
+        end
+    end
+end
+handles=unique(handles);detach(handles);
+end
+function detach(handles)
+for k=1:numel(handles)
+    line=get_param(handles(k),'Line');
+    if line<0,continue;end
+    parent=get_param(line,'LineParent');
+    while parent>0,line=parent;parent=get_param(line,'LineParent');end
+    delete_line(line);
+end
+end
+function restore_all_connections(model,before,thermal_before,selected)
 for k=1:numel(selected)
     block=[model '/' selected{k}];
     for port={'A','B'}
         key=[block ':' port{1}];
-        if ~has_edge(current,key)
-            for neighbor=topology_neighbors(before,key)
-                [other,face]=split_port(neighbor);
-                simscape.addConnection(block,port{1},other,face);
-            end
+        for neighbor=topology_neighbors(before,key)
+            [other,face]=split_port(neighbor);
+            simscape.addConnection(block,port{1},other,face);
         end
     end
     key=[block ':H'];
-    if ~has_edge(current_thermal,key)
-        for neighbor=topology_neighbors(thermal_before,key)
-            [other,face]=split_port(neighbor);
-            simscape.addConnection(block,'H',other,face);
-        end
+    for neighbor=topology_neighbors(thermal_before,key)
+        [other,face]=split_port(neighbor);
+        simscape.addConnection(block,'H',other,face);
     end
-end
-end
-function yes=has_edge(topology,key)
-idx=find(cellfun(@(v)strcmp(v.key,key),topology.vertices));assert(isscalar(idx));yes=false;
-for k=1:numel(topology.edges)
-    e=topology.edges{k};yes=yes || e.a==idx || e.b==idx;
 end
 end
 function neighbors=topology_neighbors(topology,key)
