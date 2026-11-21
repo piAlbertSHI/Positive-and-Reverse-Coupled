@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
+from Audit_HeatDriveECC_SMAConnectorSwitchBoundary import trapped_envelope
 from Run_HeatDriveECC_SMAConservedConnector import eos_basis, invert
 
 
@@ -26,6 +27,17 @@ class StockEOS(unittest.TestCase):
     def test_no_approximation_for_nonseparable_density(self):
         with self.assertRaisesRegex(ValueError,'nonseparable'):
             eos_basis(self.property_tables(.000001))
+
+    def test_trapped_boundary_preserves_both_mass_and_pump_head(self):
+        r=trapped_envelope(self.property_tables(),[315.,325.],[700000.,750000.],[500000.,1500000.],1.6e-6)
+        cool,warm=r['limits']
+        self.assertAlmostEqual(cool['p_B_p_A_Pa'][0],500000.)
+        self.assertAlmostEqual(warm['p_B_p_A_Pa'][1],1500000.)
+        for edge in (cool,warm):
+            pB,pA=edge['p_B_p_A_Pa'];self.assertAlmostEqual(pA-pB,50000.)
+            self.assertLess(edge['mass_root_error_kg'],1e-18)
+        self.assertLess(cool['temperature_change_K'],0.)
+        self.assertGreater(warm['temperature_change_K'],0.)
 
 
 if __name__=='__main__':
