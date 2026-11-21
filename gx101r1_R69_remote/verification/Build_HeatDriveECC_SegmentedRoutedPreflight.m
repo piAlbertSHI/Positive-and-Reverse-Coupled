@@ -125,20 +125,34 @@ for k=1:numel(handles)
 end
 end
 function restore_all_connections(model,before,thermal_before,selected)
+current=Export_HeatDriveECC_TLConnectivity(model);
+current_thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
 for k=1:numel(selected)
     block=[model '/' selected{k}];
     for port={'A','B'}
         key=[block ':' port{1}];
-        for neighbor=topology_neighbors(before,key)
-            [other,face]=split_port(neighbor);
-            simscape.addConnection(block,port{1},other,face);
+        if ~has_edge(current,key)
+            for neighbor=topology_neighbors(before,key)
+                [other,face]=split_port(neighbor);
+                simscape.addConnection(block,port{1},other,face);
+            end
+            current=Export_HeatDriveECC_TLConnectivity(model);
         end
     end
     key=[block ':H'];
-    for neighbor=topology_neighbors(thermal_before,key)
-        [other,face]=split_port(neighbor);
-        simscape.addConnection(block,'H',other,face);
+    if ~has_edge(current_thermal,key)
+        for neighbor=topology_neighbors(thermal_before,key)
+            [other,face]=split_port(neighbor);
+            simscape.addConnection(block,'H',other,face);
+        end
+        current_thermal=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
     end
+end
+end
+function yes=has_edge(topology,key)
+idx=find(cellfun(@(v)strcmp(v.key,key),topology.vertices));assert(isscalar(idx));yes=false;
+for k=1:numel(topology.edges)
+    e=topology.edges{k};yes=yes || e.a==idx || e.b==idx;
 end
 end
 function neighbors=topology_neighbors(topology,key)
