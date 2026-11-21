@@ -25,6 +25,7 @@ MODEL = 'ecc_SMA_HHEX_order_fixture'
 STEPS = [.001, .0005]
 ARMS = [('Upstream', 1, True), ('Downstream', 1, False), ('Segmented', 4, True)]
 V2 = 'ecc_sma_hhex_order_fixture_v2_valve_pair'
+WRAP = 'ecc_sma_hhex_pipe_wrap_fixture_v1'
 DRIVE_TICKS = 3500
 PERIOD_TICKS = 5000
 COUNT = 5
@@ -173,18 +174,18 @@ def make_binding(a,s,old,x,source,stock,link,sink,meta,root,original):
     return row,info(path)
 
 
-def actual_rows(e):
+def actual_rows(e, *, stop_s=COUNT*5):
     if [r['step_s'] for r in e['runs']]!=STEPS:
         raise ValueError('A fixed-step arm pair is missing')
     for r in e['runs']:
         root=Path(e['fixture_model']['path']).parent
         packet=observed(root,r['packet'])
         t=next(iter(packet.values()))['time_s']
-        stop=int(round(COUNT*5/r['step_s']))
+        stop=int(round(stop_s/r['step_s']))
         expected=np.arange(stop+1)*r['step_s']
         for k,row in packet.items():
             clock=row['time_s']
-            if not np.all(np.diff(clock)>0) or clock.shape!=expected.shape or peak(clock-expected)>16*np.spacing(25.):
+            if not np.all(np.diff(clock)>0) or clock.shape!=expected.shape or peak(clock-expected)>16*np.spacing(float(stop_s)):
                 raise ValueError(f'Missing actual fixture time observations: {k}')
         yield r,t,packet
 
@@ -199,17 +200,21 @@ def topology_checks(ex,s):
         chain=[(c+':B',c+':A') for c in cells]
         pipe=(p+'HHEX:A',p+'HHEX:B')
         chain=chain+[pipe] if z['stock_upstream'] else [pipe]+chain
+        if z.get('pipe_wrap'):
+            chain.append((p+'HHEXOut:A',p+'HHEXOut:B'))
         # Every source-flow, stock, pipe and passive observation has a measured physical net.
         wires=[(p+'Inlet:A',p+'Flow:A'),(p+'Flow:B',chain[0][0],p+'inlet_Sensor:A')]
-        if s['schema']==V2:
+        if s['schema'] in (V2,WRAP):
             wires.extend([(chain[-1][1],p+'V6:B',p+'outlet_Sensor:A'),(p+'V6:A',p+'Outlet:A')])
         else:
             wires.append((chain[-1][1],p+'Outlet:A',p+'outlet_Sensor:A'))
         wires += [(a[1],b[0]) for a,b in zip(chain,chain[1:])]
         if not all(any(set(pair)<=n for n in nets) for pair in wires):
             raise ValueError('Mismatched fitted liquid route: '+z['name'])
-        if not all(any(set(pair)<=n for n in therm) for pair in (
-                (p+'Bath:B',p+'HeatLink:A'),(p+'HeatLink:B',p+'HHEX:H'))):
+        thermal_wires=[(p+'Bath:B',p+'HeatLink:A'),(p+'HeatLink:B',p+'HHEX:H')]
+        if z.get('pipe_wrap'):
+            thermal_wires.extend(((p+'Bath:B',p+'HeatLinkOut:A'),(p+'HeatLinkOut:B',p+'HHEXOut:H')))
+        if not all(any(set(pair)<=n for n in therm) for pair in thermal_wires):
             raise ValueError('Wrong thermal path to the common prescribed bath')
         if any(any(q.startswith(p) for q in n) and any(not q.startswith(p) for q in n) for n in [*nets,*therm]):
             raise ValueError('Cross-coupled physical networks in the fixture')
@@ -217,13 +222,15 @@ def topology_checks(ex,s):
     return resolved
 
 
-def arm_review(d,t,packet,stock,meta,table,box,command):
+def arm_review(d,t,packet,stock,meta,table,box,command, *, layout=None):
     name=d['name'];prefix=MODEL+'/'+name+'_'
     n=d['cells'];hx=prefix+'HHEX'
     first,last=(prefix+'Stock01',hx) if d['stock_upstream'] else (hx,prefix+'Stock01')
     inlet,exit=(('B','B') if d['stock_upstream'] else ('A','A'))
+    if d.get('pipe_wrap'):
+        last,exit=prefix+'HHEXOut','B'
     get=lambda p,k,u:read_trace(packet,p,k,u,t)
-    inv=[];mass=[];energy=[];pressure=[];volume=[]
+    inv=[];mass=[];energy=[];pressure=[];volume=[];stock_heat=[]
     for i in range(n):
         p=prefix+f'Stock{i+1:02d}'
         T,P,V,M,E=(get(p,k,u) for k,u in (('T_I','K'),('p_I','Pa'),('volume','m^3'),
@@ -234,7 +241,8 @@ def arm_review(d,t,packet,stock,meta,table,box,command):
             stock['auxiliary_capacity_J_K']*(T-stock['auxiliary_T_reference_K'])+stock['frozen_preload_datum_J'])/n
         mdot=get(p,'mdot_A','kg/s')+get(p,'mdot_B','kg/s')
         phi=get(p,'Phi_A','W')+get(p,'Phi_B','W')
-        rec=ledger(t,M,E,mdot,phi+get(p,'Q_H','W'))
+        heat=get(p,'Q_H','W');stock_heat.append(heat)
+        rec=ledger(t,M,E,mdot,phi+heat)
         rec.update(wall_law_max_abs_m3=rule,
                    EOS_mass_residual_kg=peak(M-table['rho']((T,P))*V),stored_energy_residual_J=peak(E-Ecalc))
         inv.append(rec);mass.append(M);energy.append(E);volume.append(V);pressure.append(P)
@@ -243,30 +251,42 @@ def arm_review(d,t,packet,stock,meta,table,box,command):
         raise ValueError('Not the sealed fixed-nominal-mass HHEX pipe')
     nc=[float(convert(float(mode['T_nominal']),mode['T_nominal_unit'],'K')),
         float(convert(float(mode['p_nominal']),mode['p_nominal_unit'],'Pa'))]
-    mpipe=float(table['rho']([nc])[0])*float(p['area']['value'])*float(p['length']['value'])
-    pipe_energy=mpipe*get(hx,'u_I','J/kg')
-    q=get(hx,'Q_H','W')
-    near=ledger(t,np.full_like(t,mpipe),pipe_energy,get(hx,'mdot_A','kg/s')+get(hx,'mdot_B','kg/s'),
-                get(hx,'Phi_A','W')+get(hx,'Phi_B','W')+q)
-    m=sum(mass)+mpipe;u=sum(energy)+pipe_energy
+    if layout is None:
+        dims=[(float(p['area']['value']),float(p['length']['value']))]
+    else:
+        dims=[(v['bore_area_m2'],v['length_m']) for v in layout]
+    pipes=(hx,prefix+'HHEXOut') if d.get('pipe_wrap') else (hx,)
+    pipe_ledgers=[];mpipe=0.;pipe_energy=np.zeros_like(t);q=np.zeros_like(t)
+    for path,(area,length) in zip(pipes,dims,strict=True):
+        liquid_mass=float(table['rho']([nc])[0])*area*length
+        internal=liquid_mass*get(path,'u_I','J/kg');heat=get(path,'Q_H','W')
+        pipe_ledgers.append(ledger(t,np.full_like(t,liquid_mass),internal,get(path,'mdot_A','kg/s')+get(path,'mdot_B','kg/s'),
+                                  get(path,'Phi_A','W')+get(path,'Phi_B','W')+heat))
+        mpipe+=liquid_mass;pipe_energy+=internal;q+=heat
+        pressure.append(get(path,'p_I','Pa'))
+    stored_mass=sum(mass);stored_energy=sum(energy)
+    m=stored_mass+mpipe;u=stored_energy+pipe_energy
     signed_in=get(first,'mdot_'+inlet,'kg/s');signed_out=get(last,'mdot_'+exit,'kg/s')
-    ph=get(first,'Phi_'+inlet,'W')+get(last,'Phi_'+exit,'W')+q
+    exit_phi=get(last,'Phi_'+exit,'W')
+    ph=get(first,'Phi_'+inlet,'W')+exit_phi+q
+    if layout is not None:
+        ph+=sum(stock_heat)
     closure=ledger(t,m,u,signed_in+signed_out,ph)
     drive_power=get(prefix+'Flow','power','W')
     flow_error=peak(get(prefix+'Flow','mdot_A','kg/s')-command[:,0])
     temp_error=peak(get(prefix+'Inlet','T_I','K')-command[:,1])
     p_in=get(prefix+'Observations','inlet_P_Pa','Pa');p_out=get(prefix+'Observations','outlet_P_Pa','Pa')
     T_out=get(prefix+'Observations','outlet_T_K','K')
-    pressure=np.r_[*pressure,p_in,p_out,get(hx,'p_I','Pa')]
+    pressure=np.r_[*pressure,p_in,p_out]
     lo,hi=box
     checks=dict(fixed_pressure_and_positive_volume=bool(pressure.min()>=lo and pressure.max()<=hi and np.min(volume)>0),
-        local_stock_and_pipe_ledgers=all(z['mass_closure_pass'] and z['energy_closure_pass'] for z in [*inv,near]),
+        local_stock_and_pipe_ledgers=all(z['mass_closure_pass'] and z['energy_closure_pass'] for z in [*inv,*pipe_ledgers]),
         stock_EOS_wall_and_energy_law=all(z['wall_law_max_abs_m3']<=1e-18 and z['EOS_mass_residual_kg']<=1e-15
             and z['stored_energy_residual_J']<=1e-8 for z in inv),
         full_open_boundary_balance=closure['mass_closure_pass'] and closure['energy_closure_pass'],
         inlet_forcing_measured=flow_error<=1e-10 and temp_error<=1e-6,
         no_injected_liquid_pump_power=peak(drive_power)<=1e-8)
-    dt=t[1]-t[0];nperiod=round(5/dt);nflow=round(3.5/dt);tail=round(.5/dt)
+    dt=t[1]-t[0];nperiod=round((5 if layout is None else 10)/dt);nflow=round(3.5/dt);tail=round(.5/dt)
     def describe(a,b):
         ix=slice(a+1,b+1)
         w=np.maximum(-signed_out[ix],0.)*np.diff(t[a:b+1])
@@ -274,14 +294,43 @@ def arm_review(d,t,packet,stock,meta,table,box,command):
         return dict(mean_exit_K=float(w@T_out[ix]/w.sum()),mass_kg=float(w.sum()),
                     HHEX_liquid_heat_removed_J=float(-np.diff(t[a:b+1])@q[ix]))
     cycles=[]
-    for k in range(COUNT):
+    for k in range((len(t)-1)//nperiod):
         a,b=k*nperiod,(k+1)*nperiod;c=a+nflow
-        cycles.append(dict(cycle=k+1,forced_span_s=t[[a,c]].tolist(),outlet=describe(a,c),
-                           tail=describe(c-tail,c),stock_delta_J=float(sum(energy)[b]-sum(energy)[a])))
-    return dict(name=name,checks=checks,pressure_Pa=[float(pressure.min()),float(pressure.max())],
+        if layout is None:
+            cycles.append(dict(cycle=k+1,forced_span_s=t[[a,c]].tolist(),outlet=describe(a,c),
+                               tail=describe(c-tail,c),stock_delta_J=float(stored_energy[b]-stored_energy[a])))
+        else:
+            cold=a+round(5/dt);blow=cold+nflow;sl=slice(a+1,b+1);steps=np.diff(t[a:b+1])
+            qualified=signed_out[sl]<=-.005
+            h_mass=float(steps[qualified] @ -signed_out[sl][qualified])
+            if h_mass<=0:
+                raise ValueError('No resolved returning enthalpy above the original inversion floor')
+            cycles.append(dict(cycle=k+1,forced_span_s=t[[a,b]].tolist(),stage3=describe(cold,blow),
+                               stage4=describe(blow,b),cold_half=describe(cold,b),tail=describe(b-tail,b),
+                               native_cycle_wall_rejection_J=float(-steps@q[sl]),
+                               forward_exit_effective_enthalpy_J_kg=float(-(steps[qualified]@exit_phi[sl][qualified])/h_mass),
+                               enthalpy_sample_mass_kg=h_mass,stock_delta_kg=float(stored_mass[b]-stored_mass[a]),
+                               stock_delta_J=float(stored_energy[b]-stored_energy[a]),
+                               entire_pipe_plus_stock_delta_J=float(u[b]-u[a])))
+    result=dict(name=name,checks=checks,pressure_Pa=[float(pressure.min()),float(pressure.max())],
         actual_flow_program_max_abs_error_kg_s=flow_error,actual_inlet_temperature_max_abs_error_K=temp_error,
         cold_mass_kg=float(m[0]),cold_expanded_energy_J=float(u[0]),cold_active_stock_volume_m3=float(sum(v[0] for v in volume)),
-        individual_stock_ledgers=inv,HHEX_ledger=near,open_CV_ledger=closure,cycles=cycles)
+        individual_stock_ledgers=inv,open_CV_ledger=closure,cycles=cycles)
+    if layout is None:
+        result['HHEX_ledger']=pipe_ledgers[0]
+    else:
+        joins=[(hx,'B',prefix+'Stock01','B')]
+        if d.get('pipe_wrap'):
+            joins.append((prefix+'Stock01','A',last,'A'))
+        cancellation=[dict(mass_max_abs_kg_s=peak(get(a,'mdot_'+f,'kg/s')+get(b,'mdot_'+g,'kg/s')),
+                           power_max_abs_W=peak(get(a,'Phi_'+f,'W')+get(b,'Phi_'+g,'W')))
+                      for a,f,b,g in joins]
+        result['pipe_ledgers']=pipe_ledgers
+        result['internal_faces']=cancellation
+        checks.update(unheated_stock=all(peak(q)<=1e-10 for q in stock_heat),
+                      internal_faces_close=all(r['mass_max_abs_kg_s']<=1e-11 and r['power_max_abs_W']<=1e-8
+                                               for r in cancellation))
+    return result
 
 
 def audit(a,s,x,stock,meta,root,digest_b):

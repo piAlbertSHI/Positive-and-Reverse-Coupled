@@ -2,7 +2,8 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
 % Matched, independent open circuits. Import boundary waveforms, never a state.
     assert(strcmp(version('-release'),'2025b') && ~isfolder(folder));
     reg=read_verified(registration,digest);b=read_verified(binding,binding_sha);
-    pair=strcmp(reg.schema,'ecc_sma_hhex_order_fixture_v2_valve_pair');
+    wrap_pair=strcmp(reg.schema,'ecc_sma_hhex_pipe_wrap_fixture_v1');
+    pair=wrap_pair || strcmp(reg.schema,'ecc_sma_hhex_order_fixture_v2_valve_pair');
     assert((pair || strcmp(reg.schema,'ecc_sma_hhex_order_fixture_v1')) && ~reg.production_recovery_allowed && ...
         ~reg.table4_eligible && strcmp(b.schema,'ecc_sma_hhex_order_bound_inputs_v1') && ...
         strcmp(b.registration.sha256,digest) && isequal(reg.steps_s(:).',[.001 .0005]));
@@ -52,10 +53,20 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
         model='ecc_SMA_HHEX_order_fixture';assert(~bdIsLoaded(model));new_system(model);
         cleanup_model=onCleanup(@() close_system(model,0));
         load_system('fl_lib');load_system('nesl_utility');
-        stop=reg.period_s*reg.periods;assert(stop==25);
+        stop=reg.period_s*reg.periods;
+        if wrap_pair
+            assert(reg.period_s==10 && reg.periods==3 && ...
+                isequal({reg.arms.name},{'Downstream','Wrap'}) && ...
+                all([reg.arms.cells]==1) && ~any([reg.arms.stock_upstream]) && ...
+                isequal([reg.arms.pipe_wrap],[false true]));
+        else
+            assert(stop==25);
+        end
         cfg=ref.execution_numerics;
         for arm=reg.arms(:).'
-            run.reservoir_temperature_input_names.(arm.name)=assemble(model,arm,b.stock,src);
+            [port,witness]=assemble(model,arm,b.stock,src);
+            run.reservoir_temperature_input_names.(arm.name)=port;
+            if wrap_pair,run.geometry.(arm.name)=witness;end
         end
         set_param(model,'Solver',cfg.global_Solver,'FixedStep',cfg.global_FixedStep, ...
             'RelTol',cfg.global_RelTol,'AbsTol',cfg.global_AbsTol,'StartTime','0','StopTime',num(stop), ...
@@ -70,7 +81,8 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
         write_json(file,Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal'));
         run.thermal=struct('path',file,'sha256',file_hash(file));
         verify(b.forcing.path,b.forcing.sha256);data=load(b.forcing.path,'time_s','commands');
-        t=data.time_s(:);assert(isequal(t,(0:25000)'*.001) && isequal(size(data.commands),[25001 3]) && ...
+        ticks=round(stop/.001);
+        t=data.time_s(:);assert(isequal(t,(0:ticks)'*.001) && isequal(size(data.commands),[ticks+1 3]) && ...
             all(isfinite(data.commands),'all') && min(data.commands(:,1))>=0);
         run.forcing=b.forcing;run.arms=reg.arms;
         for step=reg.steps_s(:).'
@@ -110,10 +122,21 @@ function run=Run_HeatDriveECC_HHEXOrderFixture(repo,registration,digest,binding,
     assert(run.collection_complete,'HeatDriveECC:HHEXFixtureIncomplete','%s',run.failure);
 end
 
-function temp_port=assemble(model,arm,g,src)
+function [temp_port,witness]=assemble(model,arm,g,src)
     p=[model '/' arm.name '_'];n=arm.cells;
     cp=@(b,name) copy_block(b,[p name]);
     hx=cp(src.pipe,'HHEX');h=cp(src.link,'HeatLink');settings=cp(src.settings,'Settings');solver=cp(src.solver,'Solver');
+    witness=struct();
+    wrap=isfield(arm,'pipe_wrap') && arm.pipe_wrap;
+    if wrap
+        hx_after=cp(src.pipe,'HHEXOut');h_after=cp(src.link,'HeatLinkOut');
+        for key={'length','length_add'},split_parameter(hx,hx_after,key{1});end
+        split_parameter(h,h_after,'area');
+    end
+    if isfield(arm,'pipe_wrap')
+        witness=geometry(hx,h);
+        if wrap,witness(2)=geometry(hx_after,h_after);end
+    end
     fields={'nominal_volume','port_area','compliance','p_reference','cold_temperature','cold_mass','cold_energy', ...
         'auxiliary_reference_temperature','auxiliary_capacity','frozen_preload_datum'};
     base=[g.nominal_volume_m3 g.area_m2 g.compliance_m3_Pa g.p0_Pa g.T0_K g.mass0_kg g.E0_J ...
@@ -131,6 +154,9 @@ function temp_port=assemble(model,arm,g,src)
         simscape.addConnection(cells{end},'A',hx,'A');in={cells{1},'B'};out={hx,'B'};
     else
         simscape.addConnection(hx,'B',cells{1},'B');in={hx,'A'};out={cells{end},'A'};
+        if wrap
+            simscape.addConnection(out{:},hx_after,'A');out={hx_after,'B'};
+        end
     end
     inlet=[p 'Inlet'];sink=[p 'Outlet'];drive=[p 'Flow'];bath=[p 'Bath'];zero=[p 'ThermalReference'];
     set={'pressure_spec','foundation.enum.pressure_spec.specified','reservoir_pressure',num(g.p0_Pa), ...
@@ -154,11 +180,36 @@ function temp_port=assemble(model,arm,g,src)
     add_block('fl_lib/Thermal/Thermal Elements/Thermal Reference',zero);
     simscape.addConnection(zero,only_port(zero),bath,'A');
     simscape.addConnection(bath,'B',h,'A');simscape.addConnection(h,'B',hx,'H');
+    if wrap
+        simscape.addConnection(bath,'B',h_after,'A');simscape.addConnection(h_after,'B',hx_after,'H');
+    end
     command(model,[arm.name '_InputFlow'],'fixture_flow','kg/s',drive,'M');
     temp_port=sole_input(inlet);
     command(model,[arm.name '_InputTemp'],'fixture_inlet_T','K',inlet,temp_port);
     command(model,[arm.name '_WallTemp'],'fixture_wall_T','K',bath,'S');
     probe(model,arm.name,'inlet',in);probe(model,arm.name,'outlet',out);
+end
+
+function split_parameter(a,b,field)
+    half=mask_number(a,field)/2;
+    set_param(a,field,num(half));set_param(b,field,num(half));
+end
+
+function w=geometry(pipe,wall)
+    assert(strcmp(get_param(wall,'thermal_type'),'foundation.enum.ConstantVariableTabulated.Constant') && ...
+        strcmp(get_param(wall,'wall_geometry'),'foundation.enum.ConductionWallGeometry.Planar'));
+    w=struct('length_m',mask_number(pipe,'length','m'), ...
+        'local_loss_length_m',mask_number(pipe,'length_add','m'), ...
+        'bore_area_m2',mask_number(pipe,'area','m^2'),'hydraulic_diameter_m',mask_number(pipe,'Dh','m'), ...
+        'outer_wall_area_m2',mask_number(wall,'area','m^2'), ...
+        'outer_wall_thickness_m',mask_number(wall,'thickness','m'), ...
+        'outer_wall_conductivity_W_mK',mask_number(wall,'th_cond','W/(m*K)'));
+end
+
+function x=mask_number(block,field,unit)
+    x=slResolve(get_param(block,field),block);
+    assert(isnumeric(x) && isscalar(x) && isfinite(x),'Invalid frozen mask value: %s/%s',block,field);
+    if nargin>2,x=value(simscape.Value(x,get_param(block,[field '_unit'])),unit);end
 end
 
 function dest=copy_block(source,dest)
@@ -216,6 +267,9 @@ function rows=capture(out,model,arms)
         for n=names,rows=[rows,node(out.simlog,[p n{1}],stock)];end %#ok<AGROW>
         rows=[rows,node(out.simlog,[p 'HHEX'],pipe),node(out.simlog,[p 'Flow'],{'power','mdot_A','mdot_B'}), ...
             node(out.simlog,[p 'Inlet'],{'T_I','p_I'})]; %#ok<AGROW>
+        if isfield(a,'pipe_wrap') && a.pipe_wrap
+            rows=[rows,node(out.simlog,[p 'HHEXOut'],pipe)]; %#ok<AGROW>
+        end
         for f={'inlet','outlet'}
             for q={'T_K','P_Pa'}
                 field=[f{1} '_' q{1}];z=out.get([a.name '_' field]);
