@@ -58,9 +58,9 @@ after_unconnected=Export_HeatDriveECC_TLConnectivity(model);
 thermal_after_unconnected=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
 scratch='segmented_preflight_port_scratch';new_system(scratch);
 scratch_cleanup=onCleanup(@()close_system(scratch,0)); %#ok<NASGU>
-reconnect_groups(model,liquid_groups,after_unconnected,scratch, ...
+reconnect_groups(model,liquid_groups,before,scratch, ...
     'foundation.thermal_liquid.thermal_liquid');
-reconnect_groups(model,thermal_groups,thermal_after_unconnected,scratch, ...
+reconnect_groups(model,thermal_groups,thermal_before,scratch, ...
     'foundation.thermal.thermal');
 after=Export_HeatDriveECC_TLConnectivity(model);
 thermal_after=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
@@ -159,15 +159,17 @@ for k=1:numel(groups)
 end
 end
 function h=handle_for_key(model,key,topology,scratch,domain)
-idx=find(cellfun(@(v)strcmp(v.key,key),topology.vertices));
-if isscalar(idx),h=topology.vertices{idx}.handle;return;end
-[block,port]=split_port(key);rows=Map_HeatDriveECC_PhysicalPortHandles(block,scratch,domain);
-idx=find(cellfun(@(r)strcmp(r.name,port),rows));
-if ~isscalar(idx)
-    available=strjoin(cellfun(@(r)r.name,rows,'UniformOutput',false),',');
-    error('Port map mismatch for %s: requested %s; available %s',block,port,available);
+[block,port]=split_port(key);
+if strcmp(get_param(block,'SourceFile'),'ecc_sma_routed_segmented.segmented_routed_inventory')
+    rows=Map_HeatDriveECC_PhysicalPortHandles(block,scratch,domain);
+    idx=find(cellfun(@(r)strcmp(r.name,port),rows));
+    if ~isscalar(idx)
+        available=strjoin(cellfun(@(r)r.name,rows,'UniformOutput',false),',');
+        error('Port map mismatch for %s: requested %s; available %s',block,port,available);
+    end
+    h=rows{idx}.handle;return;
 end
-h=rows{idx}.handle;
+idx=find(cellfun(@(v)strcmp(v.key,key),topology.vertices));assert(isscalar(idx));h=topology.vertices{idx}.handle;
 end
 function detach(handles)
 for k=1:numel(handles)
