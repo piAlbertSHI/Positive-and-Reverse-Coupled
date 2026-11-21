@@ -46,4 +46,7 @@ class ConnectorPlacement(unittest.TestCase):
         with self.assertRaises(ValueError):
             routed_initial_budget(old,design,routed,stocks,('private',))
         new=[*old,dict(path='private/T',unit='K',abs_error=.002)]
-        self.assertFalse(routed_initial_budget(new,design,routed,stocks,('private',))['pass_'])
+        added=(MODEL+'/private',)
+        self.assertFalse(routed_initial_budget(new,design,routed,stocks,added)['pass_'])
+        new[-1]['abs_error']=0.
+        self.assertTrue(routed_initial_budget(new,design,routed,stocks,added)['pass_'])

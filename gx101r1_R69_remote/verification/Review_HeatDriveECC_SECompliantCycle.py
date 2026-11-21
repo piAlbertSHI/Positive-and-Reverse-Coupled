@@ -447,9 +447,12 @@ def routed_initial_budget(initial, design, routed, stocks, additional_chambers=(
     T=[r for r in initial if r['unit']=='K']
     sites={r['block_path'] for r in routed['routes']}
     count=98+len(additional_chambers)
+    # Native public target paths are model-relative, unlike inventory block paths.
+    names={r['path'].rsplit('/',1)[0].removeprefix(MODEL+'/') for r in T}
+    added={p.removeprefix(MODEL+'/') for p in additional_chambers}
     if (routed['schema']!='ecc_sma_routed_inventory_cold_prefix_v1' or len(sites)!=2
             or len(T)!=count or len({r['path'] for r in T})!=count or set(stocks)!=sites
-            or not set(additional_chambers).issubset({r['path'].rsplit('/',1)[0] for r in T})
+            or not added.issubset(names)
             or budget['authorizes_long_chain_seed']):
         raise ValueError('Incorrect coverage of the routed cold inventory')
     mass=sum(float(x['M'][0]) for x in stocks.values())
