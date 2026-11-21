@@ -28,8 +28,7 @@ selected={'SMA_SHEX_RoutedInventory','SMA_HHEX_RoutedInventory'};
 blocks=cell(1,numel(selected));
 for k=1:numel(selected)
     p=[model '/' selected{k}];assert(strcmp(get_param(p,'SourceFile'),'ecc_sma_routed.routed_inventory'));
-    blocks{k}=struct('path',p,'source_file',get_param(p,'SourceFile'), ...
-        'reference_block',get_param(p,'ReferenceBlock'));
+    blocks{k}=struct('path',p,'source_file',get_param(p,'SourceFile'));
 end
 close_system(model,0);close_system('ecc_sma_routed_lib',0);
 result=struct('schema','ecc_sma_segmented_routed_library_preflight_v1', ...
