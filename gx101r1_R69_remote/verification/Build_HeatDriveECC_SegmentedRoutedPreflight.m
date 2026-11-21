@@ -155,7 +155,13 @@ for k=1:numel(groups)
     for j=1:numel(keys)
         handles(j)=handle_for_key(model,keys{j},topology,scratch,domain);
     end
-    for j=2:numel(handles),add_line(model,handles(1),handles(j),'autorouting','on');end
+    for j=2:numel(handles)
+        try
+            add_line(model,handles(1),handles(j),'autorouting','on');
+        catch err
+            error('Reconnect failed for %s and %s: %s',keys{1},keys{j},err.message);
+        end
+    end
 end
 end
 function h=handle_for_key(model,key,topology,scratch,domain)
