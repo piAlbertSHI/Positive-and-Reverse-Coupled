@@ -2,8 +2,8 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
 % Fresh cold solve. Selected runs keep the terminal state in memory until readback.
     assert(~isfolder(folder),'Require a new isolated output root.');
     assert(any(nargin==[4 6 7 8]));
-    downstream=nargin==8;
-    if downstream,assert(strcmp(variant,'HHEX_downstream_C1'));end
+    downstream=nargin==8;bundle=downstream && strcmp(variant,'HHEX_finite_bundle_C1');
+    if downstream,assert(bundle || strcmp(variant,'HHEX_downstream_C1'));end
     d=read_verified(design_file,digest);
     assert(strcmp(d.schema,'ecc_sma_routed_inventory_cold_prefix_v1') && ...
         isequal([d.start_s d.stop_s d.step_s],[0 .5 .001]) && ...
@@ -44,6 +44,11 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
         result_name='HHEX_downstream_C1_execution.json';
         run.schema='ecc_sma_hhex_downstream_cold_C1_execution_v1';
         validator=fullfile(v,'Review_HeatDriveECC_HHEXDownstreamColdC1.py');
+        if bundle
+            result_name='HHEX_finite_bundle_C1_execution.json';
+            run.schema='ecc_sma_hhex_finite_bundle_cold_C1_execution_v1';
+            validator=fullfile(v,'Review_HeatDriveECC_HHEXFiniteColdC1.py');
+        end
     end
     if held
         run=rmfield(run,'full_state_imported_or_saved');
@@ -61,8 +66,16 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
                 run.C1_execution_sha256=entry.C1_execution.sha256;
                 run.C1_readback_sha256=entry.C1_readback.sha256;
             elseif downstream
-                relocation=plan;
-                [plan,screen]=downstream_entry(repo,relocation,folder);
+                if bundle
+                    [relocation,base,change,source]=finite_bundle_entry(repo,plan,folder);
+                    run.finite_bundle_source_contract_sha256=plan.source_contract.sha256;
+                    run.baseline_C1_execution_sha256=source.baseline_execution.sha256;
+                    run.component_readback_sha256=source.component_readback.sha256;
+                    [plan,screen]=downstream_entry(repo,relocation,relocation.fresh_output_root);
+                else
+                    relocation=plan;
+                    [plan,screen]=downstream_entry(repo,relocation,folder);
+                end
                 run.relocation_screen_sha256=relocation.coupled_screen.sha256;
                 run.upstream_C1_execution_sha256=relocation.parent_C1_execution.sha256;
                 run.upstream_C1_readback_sha256=relocation.parent_C1_readback.sha256;
@@ -79,7 +92,8 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
             library(plan.component_library.path,plan.component_library.sha256);
             if downstream
                 run.source_model=struct('path',target,'sha256',run.model_sha256);
-                reuse=isfield(relocation,'reuse_staged_model');
+                if bundle,run.source_model=source.reference_model;end
+                reuse=~bundle && isfield(relocation,'reuse_staged_model');
                 if reuse
                     saved=relocation.reuse_staged_model;
                     prior=read_verified(saved.previous_execution.path,saved.previous_execution.sha256);
@@ -112,9 +126,14 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
             assert(isequaln(run.commands,prefix.commands) && strcmp(run.pump_power_spec,prefix.pump_power_spec));
             if two,assert(isequaln(run.commands,c1.commands));end
             actual=Export_HeatDriveECC_TLConnectivity(model);
-            if ~reuse,assert(isequal(root_nets(after),root_nets(actual)));end
+            if ~reuse && ~bundle,assert(isequal(root_nets(after),root_nets(actual)));end
             if downstream
-                if reuse
+                if bundle
+                    assert(isequaln(run.commands,base.commands) && isequaln(run.numerics.after,base.numerics.after));
+                    original=read_verified(base.topology.path,base.topology.sha256);
+                    expected=root_nets(original);after=actual;
+                    run.finite_bundle_mask=apply_finite_bundle_mask(change);
+                elseif reuse
                     expected=apply_screened_relocation(model,after,screen.root_edit_contract,false);
                     after=actual;
                 else
@@ -197,7 +216,9 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
             cmd=[readback_command(python,validator,cycle_file,cycle_digest) sprintf( ...
                 ' --preflight-model "%s" --preflight-model-sha256 "%s"',p,file_hash(p))];
             [code,message]=system(cmd);
-            assert(code==0 && contains(message,'PREFLIGHT_HHEX_DOWNSTREAM_MODEL_VERIFIED'),'%s',message);
+            marker='PREFLIGHT_HHEX_DOWNSTREAM_MODEL_VERIFIED';
+            if bundle,marker='PREFLIGHT_HHEX_FINITE_BUNDLE_MODEL_VERIFIED';end
+            assert(code==0 && contains(message,marker),'%s',message);
             run.independent_entry_preflight_pass=true;
         end
         HeatDriveECC_ObserverContext('register',model,fullfile(folder,'solver_time.json'));
@@ -246,7 +267,7 @@ function run=Run_HeatDriveECC_SMARoutedColdProbe(repo,design_file,digest,folder,
     end
     f=fullfile(folder,result_name);write_json(f,run);
     if held
-        terminal=decide_terminal(out,folder,model_name(ref),run,f,python,validator,cycle_file,cycle_digest,downstream);
+        terminal=decide_terminal(out,folder,model_name(ref),run,f,python,validator,cycle_file,cycle_digest,downstream,bundle);
         clear out cleanup_model
         fprintf('FINAL_JSON=%s\n',jsonencode(terminal));
         assert(terminal.written,'HeatDriveECC:SMARoutedTerminalNotAdmitted','%s',terminal.reason);
@@ -272,7 +293,7 @@ function [plan,e,s]=sealed_C1(repo,s,digest)
         strcmp(r.source.sha256,s.C1_execution.sha256) && strcmp(r.registration.sha256,s.C1_registration.sha256));
 end
 
-function r=decide_terminal(out,folder,model,run,execution,python,validator,registration,digest,downstream)
+function r=decide_terminal(out,folder,model,run,execution,python,validator,registration,digest,downstream,bundle)
     r=struct('schema','ecc_sma_routed_C2_terminal_state_decision_v1','written',false, ...
         'execution_path',execution,'execution_sha256',file_hash(execution),'scope_pass',false, ...
         'restart_eligible',false,'production_recovery_allowed',false,'reason','');
@@ -282,6 +303,11 @@ function r=decide_terminal(out,folder,model,run,execution,python,validator,regis
         r.schema='ecc_sma_hhex_downstream_C1_terminal_decision_v1';
         review=fullfile(folder,'independent_downstream_C1_readback.json');
         result_key='C1_scope_pass';basename='QUARANTINE_HHEX_downstream_C1_operating_point.mat';
+    end
+    if bundle
+        r.schema='ecc_sma_hhex_finite_bundle_cold_C1_terminal_decision_v1';
+        review=fullfile(folder,'independent_finite_bundle_C1_readback.json');
+        basename='QUARANTINE_HHEX_finite_bundle_C1_operating_point.mat';
     end
     stop=run.window_s(2);
     try
@@ -340,6 +366,48 @@ function r=decide_terminal(out,folder,model,run,execution,python,validator,regis
         r.reason=getReport(err,'extended','hyperlinks','off');
     end
     r.decision_file=fullfile(folder,'terminal_state_decision.json');write_json(r.decision_file,r);
+end
+
+function [relocation,base,edit,s]=finite_bundle_entry(repo,r,folder)
+    assert(strcmp(r.schema,'ecc_sma_hhex_finite_bundle_cold_C1_registration_v1') && ...
+        ~r.production_recovery_allowed && ~r.table4_eligible && ...
+        strcmpi(char(java.io.File(r.fresh_output_root).getCanonicalPath()),char(java.io.File(folder).getCanonicalPath())));
+    s=read_verified(fullfile(repo,r.source_contract.path),r.source_contract.sha256);
+    assert(strcmp(s.schema,'ecc_sma_hhex_finite_bundle_cold_C1_source_contract_v1') && ...
+        isequal(s.one_native_cold_window_s(:).',[0 10]) && s.step_s==.001 && ...
+        s.not_a_native_C1_launch_or_result && s.cold_state_only_from_original_public_recipe && ...
+        ~s.may_import_complete_operating_point && ~s.may_use_prescribed_component_drives_in_closed_loop && ...
+        s.hold_terminal_in_memory_until_independent_native_review && ~s.production_recovery_allowed && ~s.table4_eligible);
+    relocation=read_verified(fullfile(repo,s.baseline_registration.path),s.baseline_registration.sha256);
+    base=read_verified(s.baseline_execution.path,s.baseline_execution.sha256);
+    proof=read_verified(s.baseline_readback.path,s.baseline_readback.sha256);
+    component=read_verified(s.component_readback.path,s.component_readback.sha256);
+    assert(base.physics_completed && base.collection_complete && ~base.complete_state_imported && ...
+        strcmp(base.cycle_registration_sha256,s.baseline_registration.sha256) && ...
+        strcmp(base.model_sha256,s.reference_model.sha256) && strcmpi(base.model_path,s.reference_model.path) && ...
+        proof.C1_scope_pass && strcmp(proof.source.sha256,s.baseline_execution.sha256) && ...
+        component.component_physics_pass && component.candidate_for_independent_cold_C1_design_review && ...
+        ~component.closed_loop_mechanism_or_steady_evaluated);
+    edit=s.only_allowed_physical_edit;
+    assert(edit.preserve_units_of_both && endsWith(edit.block_path,'/SMAHotPipe') && ...
+        component.geometry.hydraulic_diameter_m==edit.parameters.Dh && ...
+        component.geometry.laminar_Nu==edit.parameters.Nu_lam && edit.parameters.Nu_lam==3.66);
+    verify(s.reference_model.path,s.reference_model.sha256);
+end
+
+function m=apply_finite_bundle_mask(edit)
+    p=edit.block_path;
+    assert(strcmp(get_param(p,'SourceFile'),'foundation.thermal_liquid.elements.pipe') && ...
+        strcmp(get_param(p,'Dh_unit'),'m') && strcmp(get_param(p,'Nu_lam_unit'),'1') && ...
+        strcmp(get_param(p,'Dh'),'D_e') && strcmp(get_param(p,'Nu_lam'),'nuh'));
+    names={'Dh','Nu_lam'};
+    m=struct('block_path',p,'old',struct(),'new',struct(),'units',struct());
+    for k=1:numel(names)
+        n=names{k};
+        m.old.(n)=get_param(p,n);m.units.(n)=get_param(p,[n '_unit']);
+        set_param(p,n,num(edit.parameters.(n)));
+        m.new.(n)=str2double(get_param(p,n));assert(m.new.(n)==edit.parameters.(n));
+    end
 end
 
 function [parent,screen]=downstream_entry(repo,r,folder)
