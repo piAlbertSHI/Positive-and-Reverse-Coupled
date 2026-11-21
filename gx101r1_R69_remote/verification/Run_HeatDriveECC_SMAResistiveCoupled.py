@@ -127,10 +127,12 @@ def registered_inputs(reg):
         src_result['stdout'],src['model'],src['topology'],src['thermal_topology'],src['boundary'],*src['packets'].values())}
     protected.update({str(REPO/f[k+'_relative_path']):f[k+'_sha256'] for k in ('result','checkpoint')})
     protected[str(REPO/(MODEL+'.slx'))] = s['protected_worktree_model_sha256']
+    staged = {}
     if 'preintegration_failure' in s:
         previous=s['preintegration_failure']
         outcome=record(previous); plan=record(outcome['registration']); stop=record(outcome['execution'])
-        if (plan!={k:v for k,v in s.items() if k!='preintegration_failure'}|{'fresh_output_root':plan['fresh_output_root']}
+        provenance={'fresh_output_root','preintegration_failure','staged_library'}
+        if ({k:v for k,v in plan.items() if k not in provenance}!={k:v for k,v in s.items() if k not in provenance}
                 or plan['fresh_output_root']==s['fresh_output_root'] or outcome['subprocess_exit']!=1
                 or Path(previous['path']).resolve()!=Path(plan['fresh_output_root']).resolve()/'result.json'
                 or outcome['scope_pass'] or outcome['new_simulation_calls']!=0
@@ -138,6 +140,16 @@ def registered_inputs(reg):
             raise ValueError('Only a sealed stop before integration can reuse the one-cycle registration')
         protected.update({q['path']:q['sha256'] for q in (previous,outcome['registration'],outcome['execution'],
                                                           outcome['stdout'],outcome['inputs'])})
+        if 'staged_library' in s:
+            prev_root=Path(previous['path']).resolve().parent
+            library=s['staged_library']
+            if (Path(library['path']).resolve()!=prev_root/'build/ecc_inventory_lib.slx'
+                    or not same_record(record(outcome['inputs'])['source_model'],src['model'])):
+                raise ValueError('The staged model and library must belong to the registered unintegrated build')
+            verify_model(record(outcome['inputs']),stop,prev_root)
+            stock_copy=info(prev_root/'build/+ecc_inventory/conservative_chamber.ssc',stock['sha256'])
+            staged=dict(staged_model=stop['model'],staged_library=library,staged_source=stock_copy)
+            protected.update({q['path']:q['sha256'] for q in staged.values()})
     verify_protected(protected)
     old_nets = placement.root_wire_nets(t)
     chambers = [dict(r) for r in src_inputs['chambers']]
@@ -160,7 +172,7 @@ def registered_inputs(reg):
              routed_library=e['sealed_component_library'],reference=src_inputs['reference'],
              program=src_inputs['program'], chambers=chambers,fittings=fits,probes=probes,
              taps=src_inputs['taps']+probes, previous_root_nets=before,target_root_nets=after,
-             return_observation=e['return_observation'], pressure_domain_Pa=tape_inputs['pressure_domain_Pa'])
+             return_observation=e['return_observation'], pressure_domain_Pa=tape_inputs['pressure_domain_Pa'],**staged)
     return root,b,context,parent,src,src_root,t,h,added,protected
 
 
@@ -195,6 +207,8 @@ def verify_model(b,e,root):
     path = Path(e['model']['path']).resolve()
     if path!=root/(MODEL+'.slx') or sha256(path)!=e['model']['sha256']:
         raise ValueError('Only the isolated new model may integrate')
+    if 'staged_model' in b and e['model']['sha256']!=b['staged_model']['sha256']:
+        raise ValueError('The fresh solve must use the exact previously verified unintegrated model')
     for n,k in ((RUNNER+'.m','producer_sha256'),('Capture_HeatDriveECC_SECyclePackets.m','collector_sha256')):
         check_producer(n,e['execution_commit'],e[k])
     prior = Path(b['source_model']['path'])

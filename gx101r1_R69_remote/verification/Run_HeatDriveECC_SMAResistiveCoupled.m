@@ -24,11 +24,21 @@ function r=Run_HeatDriveECC_SMAResistiveCoupled(repo,input,digest,python)
             'CodeGenFolder',fullfile(root,'codegen'),'createDir',true);
         [~,model]=fileparts(b.source_model.path);assert(~bdIsLoaded(model));
         target=fullfile(root,[model '.slx']);assert(~isfile(target));
-        copyfile(b.source_model.path,target);verify(target,b.source_model.sha256);
+        r.reused_unintegrated_model=isfield(b,'staged_model');
+        template=b.source_model;
+        if r.reused_unintegrated_model,template=b.staged_model;end
+        verify(template.path,template.sha256);copyfile(template.path,target);verify(target,template.sha256);
         library=b.routed_library;
         verify(library.path,library.sha256);addpath(fileparts(library.path));load_system(library.path);
         Load_HeatDriveECC_SMARoutedRuntime(v,s,ref,target,root);
-        component=build_stock(b.chamber_source,root);
+        if r.reused_unintegrated_model
+            assert(strcmp(b.staged_source.sha256,b.chamber_source.sha256));
+            verify(b.staged_source.path,b.staged_source.sha256);
+            lib=b.staged_library;verify(lib.path,lib.sha256);
+            addpath(fileparts(lib.path),'-begin');load_system(lib.path);
+        else
+            component=build_stock(b.chamber_source,root);
+        end
         load_system(target);clean_model=onCleanup(@() close_system(model,0)); %#ok<NASGU>
         assert(strcmpi(get_param(model,'FileName'),char(java.io.File(target).getCanonicalPath())));
         r.numerics=Configure_HeatDriveECC_NativeConsistencyProbe(model,'inherited');
@@ -41,14 +51,15 @@ function r=Run_HeatDriveECC_SMAResistiveCoupled(repo,input,digest,python)
         end
         r.pump_power_spec=get_param([model '/SMA Pressure Source (TL)'],'power_spec');
         assert(strcmp(r.pump_power_spec,src.pump_power_spec));
-        revise_connectors(model,b,component);
+        if ~r.reused_unintegrated_model,revise_connectors(model,b,component);end
         r.commands=Read_HeatDriveECC_SMARoutedCommands(model,ref.two_cycle_program.existing_input_horizons_s);
         assert(isequaln(record_form(r.commands),src.commands),'Original commands or bindings changed.');
         t=Export_HeatDriveECC_TLConnectivity(model);
         h=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
         r.topology=write_record(fullfile(root,'liquid_topology.json'),t);
         r.thermal_topology=write_record(fullfile(root,'thermal_topology.json'),h);
-        save_system(model,target);r.model=artifact(target);
+        if ~r.reused_unintegrated_model,save_system(model,target);end
+        r.model=artifact(target);
         r.control_volumes=stock_registry(src.control_volumes,b);
         r.retained_public_targets=src.retained_public_targets;r.rate_limited=src.rate_limited;
         point=simscape.op.OperatingPoint;
@@ -57,7 +68,9 @@ function r=Run_HeatDriveECC_SMAResistiveCoupled(repo,input,digest,python)
             point=set(point,q.path,simscape.op.Target(q.value,q.unit,q.priority));
         end
         assert(~hasPrivateData(point));assignin('base','cold_public_targets',point);
-        s.workspace_signals=[s.workspace_signals(:);{b.return_observation};{b.taps.signal}.'];
+        taps=b.taps;if isstruct(taps),taps=num2cell(taps);end
+        names=cellfun(@(q)q.signal,taps(:),'UniformOutput',false);
+        s.workspace_signals=[s.workspace_signals(:);{b.return_observation};names];
         m=write_record(fullfile(root,'preintegration_registry.json'),r);
         args={python,fullfile(v,[mfilename '.py']),input,digest,m.path,m.sha256};
         assert(~any(cellfun(@(x)any(contains(x,{'"','%','!',newline,char(13)})),args)));
