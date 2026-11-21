@@ -9,6 +9,8 @@ source=fullfile(repo,'verification','simscape_SMA_routed_segmented', ...
     '+ecc_sma_routed_segmented','segmented_routed_inventory.ssc');
 source_digest=file_hash(source);text=fileread(source);
 text=strrep(text,'component segmented_routed_inventory','component routed_inventory');
+text=strrep(text,'% Four-cell adiabatic route inventory for a spatial temperature profile.', ...
+    '% Inline route inventory with a reversible wall and retained auxiliary capacity.');
 pkg=fullfile(build,'+ecc_sma_routed');mkdir(pkg);
 transformed=fullfile(pkg,'routed_inventory.ssc');write_text(transformed,text);
 addpath(build,'-begin');cd(build);ssc_build('ecc_sma_routed');
