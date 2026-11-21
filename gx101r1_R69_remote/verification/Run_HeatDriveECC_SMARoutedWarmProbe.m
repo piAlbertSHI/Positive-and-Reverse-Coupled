@@ -46,8 +46,9 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
         assert(nargin==7);
         win=s.arms.(arm)(:).';
     end
+    finite_bundle_entry=down_entry && strcmp(s.schema,'ecc_sma_hhex_finite_bundle_C1_entry_registration_v1');
     if downstream
-        assert(strcmp(s.schema,'ecc_sma_hhex_downstream_C1_entry_registration_v1') && ...
+        assert((finite_bundle_entry || strcmp(s.schema,'ecc_sma_hhex_downstream_C1_entry_registration_v1')) && ...
             s.required_trace_identities==751 && s.unchanged_command_count==28 && ...
             s.clock_reference_s==0 && ~s.production_recovery_allowed && ~s.table4_eligible);
     else
@@ -88,9 +89,10 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
     end
     try
         if downstream
-            [e,q,d,origin]=downstream_origin(repo,s);
+            [e,q,d,origin]=downstream_origin(repo,s,finite_bundle_entry);
             run.C1_execution_sha256=origin.execution.sha256;
             run.return_observation=e.return_observation;
+            if finite_bundle_entry,run.finite_bundle_C1_origin=true;end
             if from_downstream_C2
                 [prior,q]=downstream_C2_origin(c,parent,e);
                 run.C2_execution_sha256=prior.cycle_matlab.execution.sha256;
@@ -334,13 +336,15 @@ function run=Run_HeatDriveECC_SMARoutedWarmProbe(repo,registration,digest,root,a
     assert(run.collection_complete,'HeatDriveECC:SMARoutedWarmArmIncomplete','%s',run.failure);
 end
 
-function [e,q,d,z]=downstream_origin(repo,s)
+function [e,q,d,z]=downstream_origin(repo,s,bundle)
     z=record(s.source_result);
     e=record(z.execution);proof=record(z.readback);q=record(z.terminal_decision);
+    schema='ecc_sma_hhex_downstream_cold_C1_execution_v1';
+    if bundle,schema='ecc_sma_hhex_finite_bundle_cold_C1_execution_v1';end
     assert(z.matlab_exit==0 && z.C1_scope_pass && z.candidate_written && ...
         ~z.production_recovery_allowed && strcmp(z.registration.sha256,s.source_registration.sha256) && ...
         e.collection_complete && e.physics_completed && ~e.complete_state_imported && ...
-        strcmp(e.schema,'ecc_sma_hhex_downstream_cold_C1_execution_v1') && ...
+        strcmp(e.schema,schema) && ...
         strcmp(e.cycle_registration_sha256,s.source_registration.sha256) && proof.C1_scope_pass && ...
         proof.C1_original_and_routed_mechanism_pass && proof.C1_capacity_pass && proof.named_channels==751 && ...
         q.written && ~q.restart_eligible && ~q.production_recovery_allowed && q.snapshot_s==10 && ...
@@ -348,6 +352,13 @@ function [e,q,d,z]=downstream_origin(repo,s)
         strcmp(q.readback_sha256,z.readback.sha256));
     p=s.source_registration;
     c=read_verified(fullfile(repo,p.repo_path),p.sha256);
+    if bundle
+        assert(strcmp(c.schema,'ecc_sma_hhex_finite_bundle_cold_C1_registration_v1') && ...
+            proof.separate_HHEX_and_return_diagnostics.shared_sink_pass && ...
+            q.public_state_group_count==73 && strcmp(q.schema,'ecc_sma_hhex_finite_bundle_cold_C1_terminal_decision_v1'));
+        k=c.source_contract;source=read_verified(fullfile(repo,k.path),k.sha256);
+        k=source.baseline_registration;c=read_verified(fullfile(repo,k.path),k.sha256);
+    end
     p=c.parent_C1_registration;
     first=read_verified(fullfile(repo,p.repo_path),p.sha256);
     d=record(first.design);
