@@ -1,0 +1,61 @@
+component passive_load
+% Frozen exterior of the hydraulic fixture. No fluid storage or heat source.
+nodes
+    A = foundation.thermal_liquid.thermal_liquid;
+    B = foundation.thermal_liquid.thermal_liquid;
+end
+parameters
+    clock = {[0; 1], 's'};
+    ratios = {[0 1 2], '1'};
+    reference_flow = {[0.05; 0.05], 'kg/s'};
+    loss_chart = {[0 250000 1000000; 0 250000 1000000], 'Pa'};
+    fitting_coefficient = {[0; 0], 'Pa*s^2/kg^2'};
+    area = {1e-5, 'm^2'};
+end
+variables (Access = private)
+    mdot_A = {0, 'kg/s'};
+    mdot_B = {0, 'kg/s'};
+    Phi_A = {0, 'W'};
+    Phi_B = {0, 'W'};
+    p_A = {6e5, 'Pa'};
+    p_B = {6e5, 'Pa'};
+end
+branches
+    mdot_A : A.mdot -> *;
+    mdot_B : B.mdot -> *;
+    Phi_A : A.Phi -> *;
+    Phi_B : B.Phi -> *;
+end
+intermediates (Access = private)
+    m_ref = tablelookup(clock, reference_flow, time, interpolation=linear, extrapolation=nearest);
+    flow_ratio = abs(mdot_A)/m_ref;
+    positive_head = tablelookup(clock, ratios, loss_chart, time, flow_ratio, ...
+        interpolation=linear, extrapolation=linear);
+    exterior_head = if mdot_A >= 0, positive_head else -positive_head end;
+    k_fit = tablelookup(clock, fitting_coefficient, time, interpolation=linear, extrapolation=nearest);
+    fitting_head = k_fit*mdot_A*abs(mdot_A);
+end
+equations
+    assert(area > 0)
+    p_A == A.p;
+    p_B == B.p;
+    p_A - p_B == exterior_head + fitting_head;
+    mdot_A + mdot_B == 0;
+    Phi_A + Phi_B == 0;
+end
+components (ExternalAccess = none)
+    up = foundation.thermal_liquid.port_convection(flow_area=area, length_scale=sqrt(4*area/pi));
+    down = foundation.thermal_liquid.port_convection(flow_area=area, length_scale=sqrt(4*area/pi));
+end
+connections
+    connect(A, up.port)
+    connect(B, down.port)
+end
+equations
+    up.mdot == mdot_A;
+    down.mdot == mdot_B;
+    up.Phi == Phi_A;
+    down.Phi == Phi_B;
+    up.u_I == down.u_I;
+end
+end
