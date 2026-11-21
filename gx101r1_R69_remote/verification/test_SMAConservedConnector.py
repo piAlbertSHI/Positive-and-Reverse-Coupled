@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
-from Audit_HeatDriveECC_SMAConnectorSwitchBoundary import trapped_envelope
+from Audit_HeatDriveECC_SMAConnectorSwitchBoundary import trapped_envelope, work_partition
 from Run_HeatDriveECC_SMAConservedConnector import eos_basis, invert
 
 
@@ -38,6 +38,14 @@ class StockEOS(unittest.TestCase):
             self.assertLess(edge['mass_root_error_kg'],1e-18)
         self.assertLess(cool['temperature_change_K'],0.)
         self.assertGreater(warm['temperature_change_K'],0.)
+
+    def test_whole_cycle_pump_work_keeps_hold_and_gate_separate(self):
+        t=np.arange(10001)*.001;one=np.ones_like(t)
+        a=work_partition(t,1e5*one,-1e-5*one,.05*one,one,3.*one)
+        self.assertAlmostEqual(a['signed_total_J'],10.)
+        self.assertAlmostEqual(a['by_window_kind_J']['route_hold'],3.)
+        self.assertAlmostEqual(a['by_window_kind_J']['flow_gate'],4.7)
+        self.assertEqual(sum(x['intervals'] for x in a['windows']),10000)
 
 
 if __name__=='__main__':
