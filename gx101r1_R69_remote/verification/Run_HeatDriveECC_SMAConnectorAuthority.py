@@ -8,9 +8,10 @@ import subprocess
 import h5py
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
-from scipy.io import savemat
+from scipy.io import loadmat, savemat
 
 from Analyze_HeatDriveECC_CoupledCVTrajectories import right_integral
+from Analyze_HeatDriveECC_HHEXFiniteBundle import fluid_transport
 from Audit_HeatDriveECC_ColdCoordinateSmoke import ledger
 from Audit_HeatDriveECC_SMAControllerHeadroom import (
     DT, PUMP, controller, geometry, original_control, read_blocks, resolve_scalar, wall_loss,
@@ -177,6 +178,23 @@ def check_wiring(topology,b):
             match('Exterior:B','FlowSensor:A','AnchorPressure:B')
 
 
+def right_tangent(table,T,p):
+    """Analytic right-end Jacobian of the logged, bilinear EOS table."""
+    tx,px=table.grid;g=table.values
+    i=np.clip(np.searchsorted(tx,T[1:],side='right')-1,0,len(tx)-2)
+    j=np.clip(np.searchsorted(px,p[1:],side='right')-1,0,len(px)-2)
+    dt=tx[i+1]-tx[i];dp=px[j+1]-px[j]
+    a=(T[1:]-tx[i])/dt;w=(p[1:]-px[j])/dp
+    gradT=((1-w)*(g[i+1,j]-g[i,j])+w*(g[i+1,j+1]-g[i,j+1]))/dt
+    gradp=((1-a)*(g[i,j+1]-g[i,j])+a*(g[i+1,j+1]-g[i+1,j]))/dp
+    return gradT*np.diff(T)+gradp*np.diff(p)
+
+
+def tangent_ledger(t,m0,u0,dM,dU,mdot,power):
+    r=ledger(t,m0+np.r_[0.,np.cumsum(dM)],u0+np.r_[0.,np.cumsum(dU)],mdot,power)
+    return dict(r,inventory_basis='right-end EOS tangent integrated along native p,T steps, not actual endpoint stock')
+
+
 def audit_arm(t,pkt,a,b,data,table):
     phase=a['phase'];name=a['name'];mask=t>=GATE_START-1e-12
     base=b['stages'][phase]
@@ -190,10 +208,13 @@ def audit_arm(t,pkt,a,b,data,table):
     h_source=near(h-(pa-pb))
     h_fixed=near(h-np.clip(a['bias_Pa']+b['controller']['kp']*z+I,
                 b['controller']['head_min_Pa'],b['controller']['head_max_Pa']))
+    # Reservoir A and anchor A share a node; the source A/B through rates have opposite signs.
     source_flow_err=max(near(m-flow('Pump','B')),near(flow('Pump','A')+flow('Pump','B')),
-                        near(flow('Reservoir','A')+flow('AnchorPressure','B')))
+                        near(flow('Reservoir','A')+flow('AnchorPressure','A')),
+                        near(flow('Reservoir','A')-flow('AnchorPressure','B')))
     energy_err=max(near(read(role,'power','W'))+near(phi(role,'A')+phi(role,'B'))
                    for role in ('Pump','AnchorPressure'))
+    anchor_energy_err=near(phi('Reservoir','A')+phi('AnchorPressure','A'))
     exterior_m=flow('Exterior','A')
     pressure_ext=[read('Exterior',f'p_{s}','Pa') for s in 'AB']
     head_ext=read('Exterior','exterior_head','Pa')
@@ -206,6 +227,7 @@ def audit_arm(t,pkt,a,b,data,table):
                 near(fit-float(a['split'])*i('fit')*exterior_m*abs(exterior_m)))
     anchor_err=near(pressure_ext[1]-i('pB_Pa'))
     total_mass=np.zeros_like(t);total_energy=np.zeros_like(t);wall=np.zeros_like(t)
+    ratesM=np.zeros(len(t)-1);ratesU=np.zeros_like(ratesM)
     stock_rows=[];wall_pressure_errors=[];pressure_bounds=[pa,pb,*pressure_ext];wall_heads=[]
     common=b['design']['common_fraction'];branch=(1-common)/2
     for side,pump_p,ext_p in (('A',pa,pressure_ext[0]),('B',pb,pressure_ext[1])):
@@ -225,7 +247,11 @@ def audit_arm(t,pkt,a,b,data,table):
             faces[part]=[p+wall_loss(x,rr,table['mu']((T,p)),g) for x in mdots]
             pressure_bounds.extend([p,*faces[part]])
             total_mass+=M;total_energy+=U;wall+=Q
+            dM=b['tube_area_m2']*ell*right_tangent(table['rho'],T,p)
+            dU=M[1:]*right_tangent(table['u'],T,p)+uu[1:]*dM
+            ratesM+=dM;ratesU+=dU
             stock_rows.append(dict(role=role,**ledger(t,M,U,sum(mdots),sum(qs)+Q),
+                native_tangent=tangent_ledger(t,M[0],U[0],dM,dU,sum(mdots),sum(qs)+Q),
                 stated_volume_m3=b['tube_area_m2']*ell,inventory_mass_error_kg=near(M-rr*b['tube_area_m2']*ell),
                 inventory_energy_error_J=near(U-M*uu),prescribed_T_error_K=near(T-i(f'T{side}_K')),
                 blind_end_mass_kg_s=near(mdots[1]) if part=='Blind' else 0.,
@@ -236,6 +262,7 @@ def audit_arm(t,pkt,a,b,data,table):
     bleed=-flow('Reservoir','A')
     energy=-phi('Reservoir','A')
     balance=ledger(t,total_mass,total_energy,bleed,energy+wall) if a['split'] else None
+    tangent=tangent_ledger(t,total_mass[0],total_energy[0],ratesM,ratesU,bleed,energy+wall) if a['split'] else None
     low,high=base['flow_band_kg_s']
     margin=np.minimum(m-low,high-m)
     bad=mask&(margin<0.)
@@ -249,9 +276,12 @@ def audit_arm(t,pkt,a,b,data,table):
         exterior_and_K_laws=ext_err<.1 and float(rat.max())<2. and near(head_ext+fit)<1e6,
         prescribed_exterior_pressure=anchor_err<1e-4,
         positive_usable_absolute_pressure_reserve=p_bound>0.,
-        source_energy_separate=energy_err<1e-7 and near(phi('Exterior','A')+phi('Exterior','B'))<1e-7,
+        source_energy_separate=max(energy_err,anchor_energy_err,near(phi('Exterior','A')+phi('Exterior','B')))<1e-7,
         connector_native_face_losses_match=max(wall_pressure_errors,default=0.)<.01,
-        closures=all(x['mass_closure_pass'] and x['energy_closure_pass'] for x in stock_rows+([balance] if balance else [])),
+        native_stock_differential_closure=all(x['mass_closure_pass'] and x['energy_closure_pass']
+              for x in [row['native_tangent'] for row in stock_rows]+([tangent] if tangent else [])),
+        endpoint_inventory_closure=all(x['mass_closure_pass'] and x['energy_closure_pass']
+              for x in stock_rows+([balance] if balance else [])),
         inventory_properties_and_blind_boundary=all(x['inventory_mass_error_kg']<1e-12 and
               x['inventory_energy_error_J']<1e-6 and x['prescribed_T_error_K']<1e-5 and
               x['blind_end_mass_kg_s']<1e-10 and x['blind_end_enthalpy_W']<1e-7 for x in stock_rows))
@@ -269,8 +299,11 @@ def audit_arm(t,pkt,a,b,data,table):
        settled_frozen_C5_discharge_hydraulic_J=right_integral(t[mask],(-i('original_A_volume_flow_m3_s')*i('head_Pa'))[mask]),
        full_segment_boundary_mass_kg=right_integral(t,bleed),full_segment_boundary_enthalpy_J=right_integral(t,energy),
        full_segment_bath_heat_J=right_integral(t,wall),pressure_command_error_Pa=h_source,max_anchor_error_Pa=anchor_err,
+       full_segment_absolute_boundary_mass_kg=right_integral(t,abs(bleed)),
+       max_settled_inventory_exchange_kg_s=near(bleed[mask]),source_flow_balance_error_kg_s=source_flow_err,
        pressure_chart_error_Pa=ext_err,wall_face_error_Pa=max(wall_pressure_errors,default=0.),
-       regenerative_or_electrical_power_inferred=False,local_ledgers=stock_rows,whole_fixture_ledger=balance)
+       regenerative_or_electrical_power_inferred=False,local_ledgers=stock_rows,whole_fixture_ledger=balance,
+       whole_fixture_tangent_ledger=tangent)
     return r,m
 
 
@@ -289,11 +322,17 @@ def decide(reports,flow_histories):
             comparisons.append(dict(name=name,step_halving_max_kg_s=refinement,reference_shift_max_kg_s=translation,
                 margin_after_numerical_and_reference_allowance_kg_s=margin-refinement-translation,
                 passed=bool(margin>refinement+translation and z['out_of_gate_samples']==first[name]['out_of_gate_samples']==0)))
-    evidence_ok=all(all(r['checks'].values()) for trial in reports for r in trial.values())
+    end_gate='endpoint_inventory_closure'
+    evidence_ok=all(passed for trial in reports for r in trial.values() for key,passed in r['checks'].items()
+                    if key != end_gate)
+    endpoint_ok=all(r['checks'].get(end_gate,True) for trial in reports for r in trial.values())
     reference_ok=all(r['out_of_gate_samples']==0 for trial in reports for r in trial.values() if not r['split'])
-    return dict(native_boundary_checks_pass=evidence_ok,unmodified_reference_flow_gate_pass=reference_ok,
-                comparisons=comparisons,conditional_flow_and_boundary_pass=bool(
-                    evidence_ok and reference_ok and all(row['passed'] for row in comparisons)))
+    hydraulic=bool(evidence_ok and reference_ok and comparisons and all(x['passed'] for x in comparisons))
+    return dict(native_hydraulic_and_differential_checks_pass=evidence_ok,
+                native_boundary_checks_pass=bool(evidence_ok and endpoint_ok),endpoint_inventory_closure_pass=endpoint_ok,
+                unmodified_reference_flow_gate_pass=reference_ok,comparisons=comparisons,
+                conditional_hydraulic_authority_pass=hydraulic,
+                conditional_flow_and_boundary_pass=bool(hydraulic and endpoint_ok))
 
 
 def audit(root,e,b,data,table):
@@ -319,6 +358,37 @@ def audit(root,e,b,data,table):
         flow_is_actual_native_sensor_not_imposed=True,uses_pressure_boundary_and_prescribed_temperature=True,
         represents_full_selector_switching_or_closed_coupled_thermal_cycle=False,
         hardware_pump_curve_or_bore_reach_verified=False,production_recovery_allowed=False,table4_eligible=False)
+
+
+def review_completed(source,out):
+    r=record(source);root=Path(source['path']).parent
+    if out.exists() or r['solver_exit']!=0 or not r.get('execution'):
+        raise ValueError('Require completed original native call and a new audit output')
+    for k,name in (('execution','execution.json'),('inputs','inputs.json'),('stdout','matlab_stdout.log')):
+        if Path(r[k]['path']).resolve()!=root/name or sha256(root/name)!=r[k]['sha256']:
+            raise ValueError('Execution evidence does not bind this output: '+k)
+    e,b=record(r['execution']),record(r['inputs'])
+    terminal,=(json.loads(line.split('=',1)[1]) for line in (root/'matlab_stdout.log').read_text(
+        encoding='utf-8',errors='replace').splitlines() if line.startswith('FINAL_JSON='))
+    s=record(r['registration'])
+    if (e['inputs_sha256']!=r['inputs']['sha256'] or not same_record(terminal,r['execution'])
+            or not same_record(b['registration'],r['registration']) or Path(s['fresh_output_root']).resolve()!=root
+            or not same_record(b['tape'],info(root/'boundary_tape.mat'))):
+        raise ValueError('Inconsistent fixture completion, registration or boundary tape')
+    if not same_record(b['protected_freeze'],info(REPO/'verification/c200_mainline_freeze_contract.json',FREEZE)):
+        raise ValueError('Different frozen C200 reference')
+    f=record(b['protected_freeze'])
+    verify_protected({str(REPO/f['result_relative_path']):f['result_sha256'],
+                      str(REPO/f['checkpoint_relative_path']):f['checkpoint_sha256']})
+    producer=commit();script=sha256(Path(__file__));check_producer(Path(__file__).name,producer,script)
+    findings=audit(root,e,b,loadmat(root/'boundary_tape.mat',simplify_cells=True),fluid_transport(b['fluid_params']))
+    write(out,dict(schema='ecc_sma_short_hydraulic_readback_v2',source_result=source,
+        original_execution=r['execution'],review_commit=producer,review_source_sha256=script,
+        verified_C200_freeze=b['protected_freeze'],additional_simulation_calls=0,restart_eligible=False,**findings))
+    print('FINAL_JSON='+json.dumps(info(out)|{'audited':True,
+        'conditional_hydraulic_authority_pass':findings['conditional_hydraulic_authority_pass'],
+        'endpoint_inventory_closure_pass':findings['endpoint_inventory_closure_pass']}),flush=True)
+    return 0
 
 
 def launch(a):
@@ -364,5 +434,8 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('registration',type=Path)
     parser.add_argument('sha256')
-    parser.add_argument('--matlab',type=Path,required=True)
-    raise SystemExit(launch(parser.parse_args()))
+    mode=parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--matlab',type=Path)
+    mode.add_argument('--audit-into',type=Path,help='Read a completed result into a new audit file, never run MATLAB')
+    args=parser.parse_args()
+    raise SystemExit(review_completed(info(args.registration,args.sha256),args.audit_into) if args.audit_into else launch(args))

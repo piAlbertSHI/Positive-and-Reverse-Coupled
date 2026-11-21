@@ -1,8 +1,10 @@
 import unittest
 
 import numpy as np
+from scipy.interpolate import RegularGridInterpolator
 
-from Run_HeatDriveECC_SMAConnectorAuthority import GATE_START, STEPS, STOP, decide, loss_charts
+from Audit_HeatDriveECC_NativeInventoryCatalog import convert
+from Run_HeatDriveECC_SMAConnectorAuthority import GATE_START, STEPS, STOP, decide, loss_charts, right_tangent
 
 
 class ConnectorAuthorityTest(unittest.TestCase):
@@ -18,6 +20,19 @@ class ConnectorAuthorityTest(unittest.TestCase):
     def test_reject_nonpassive_anchor(self):
         with self.assertRaisesRegex(ValueError, 'positive passive residual'):
             loss_charts(np.array([[0., 2., 8.]]), np.array([1.]), np.array([0., 1., 2.]))
+
+    def test_tangent_is_not_endpoint_inventory_difference(self):
+        x=np.array([0.,1.])
+        table=RegularGridInterpolator((x,x),2*x[:,None]+3*x[None,:]+5*x[:,None]*x[None,:])
+        T=np.array([.25,.75]);p=np.array([.1,.4]);dT,dp=np.diff(T),np.diff(p)
+        tangent=right_tangent(table,T,p)
+        np.testing.assert_allclose(tangent,(2+5*p[1:])*dT+(3+5*T[1:])*dp)
+        np.testing.assert_allclose(tangent-np.diff(table((T,p))),5*dT*dp)
+
+    def test_native_pressure_alias_is_exact_si(self):
+        np.testing.assert_array_equal(convert([351425.], 'kg/(m*s^2)', 'Pa'), [351425.])
+        with self.assertRaisesRegex(ValueError, 'Unsupported conversion'):
+            convert([351425.], 'kg/(m*s^2)', 'J')
 
     def test_requires_more_than_raw_single_sample_margin(self):
         tables, flows = [], []
@@ -37,8 +52,12 @@ class ConnectorAuthorityTest(unittest.TestCase):
         tables[0]['ColdWideQ']['worst_signed_gate_margin_kg_s'] = .0003
         tables[1]['ColdWideQ']['worst_signed_gate_margin_kg_s'] = .0003
         self.assertTrue(decide(tables,flows)['conditional_flow_and_boundary_pass'])
+        tables[1]['ColdWideQ']['checks']['endpoint_inventory_closure'] = False
+        finding = decide(tables,flows)
+        self.assertTrue(finding['conditional_hydraulic_authority_pass'])
+        self.assertFalse(finding['conditional_flow_and_boundary_pass'])
         tables[1]['ColdWideQ']['out_of_gate_samples'] = 1
-        self.assertFalse(decide(tables,flows)['conditional_flow_and_boundary_pass'])
+        self.assertFalse(decide(tables,flows)['conditional_hydraulic_authority_pass'])
 
 
 if __name__ == '__main__':
