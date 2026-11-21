@@ -191,12 +191,12 @@ def assert_mask(block, expected):
             raise ValueError('Wrong declared mask: '+block.get('Name')+'/'+name)
 
 
-def verify_model(b,e,root):
+def verify_model(b,e,root, *, window_s=(0,10)):
     src = record(b['source_execution'])
     before, parent_heat = (record(src[k]) for k in ('topology','thermal_topology'))
     liquid,thermal = (record(e[k]) for k in ('topology','thermal_topology'))
     if (any(e[k]!=src[k] for k in ('commands','numerics','pump_power_spec','retained_public_targets','rate_limited'))
-            or e['window_s']!=[0,10] or e['complete_state_imported_or_saved']
+            or e['window_s']!=list(window_s) or e['complete_state_imported_or_saved']
             or e['restart_eligible'] or e['table4_eligible']):
         raise ValueError('Cold targets, command and solver contracts must be copied exactly')
     old_cuts,new_cuts = ({frozenset(q['ports']) for q in b[k]} for k in ('previous_root_nets','target_root_nets'))
@@ -324,7 +324,8 @@ def hydraulic_cycle(d):
                 flow_windows=score_flow(t,-sig('mass_flow_sma_stage13_kgps'),[FROZEN_FLOW]*2))
 
 
-def focus(now, base, b, design, limits, *, pressure_storage, hydraulic_observations, action_tags, transparent):
+def focus(now, base, b, design, limits, *, hydraulic_observations, action_tags,
+          pressure_storage=None, transparent=None):
     t = now['time']; low,high = b['pressure_domain_Pa']
     sig = lambda k: signal(now,k)[:,0]
     v = lambda p,k,u: native_value(now,p,k,u)
@@ -339,8 +340,6 @@ def focus(now, base, b, design, limits, *, pressure_storage, hydraulic_observati
     for ch in b['chambers']:
         p=ch['path']
         m,U=(v(p,k,u) for k,u in (('stored_mass','kg'),('stored_energy','J')))
-        m0,U0=(native_value(base,ch['parent'],k,u)[0]*ch['fraction'] for k,u in (
-            ('stored_mass','kg'),('stored_energy','J')))
         T,P=v(p,'T_I','K'),v(p,'p_I','Pa')
         h=v(p,'Q_H','W')
         md,phi=(q(p,'A')+q(p,'B')).T
@@ -351,9 +350,12 @@ def focus(now, base, b, design, limits, *, pressure_storage, hydraulic_observati
         stock=dict(path=p,**ledger(t,m,U,md,phi+h), max_wall_heat_W=float(abs(h).max()),
                    mass_EOS_error_kg=float(abs(m-rho*ch['volume_m3']).max()),
                    energy_EOS_error_J=float(abs(U-m*u).max()), face_passivity_deficit_Pa_kg_s=passive,
-                   initial_mass_error_kg=float(abs(m[0]-m0)),initial_energy_error_J=float(abs(U[0]-U0)),
                    compiled_MU_retained=all(tags[p,k]['isDifferential'] and tags[p,k]['isRetained']
                                             for k in ('stored_mass','stored_energy')))
+        if limits is not None:
+            m0,U0=(native_value(base,ch['parent'],k,u)[0]*ch['fraction'] for k,u in (
+                ('stored_mass','kg'),('stored_energy','J')))
+            stock.update(initial_mass_error_kg=float(abs(m[0]-m0)),initial_energy_error_J=float(abs(U[0]-U0)))
         stocks.append(stock)
     def loss(p,f):
         return np.column_stack([read_trace(hydraulic_observations,p,k+'_'+f,u,t)
@@ -385,11 +387,14 @@ def focus(now, base, b, design, limits, *, pressure_storage, hydraulic_observati
         names=[r['path'] for r in b['chambers'] if r['parent']==p]
         staged=lambda y: dict(net_mg=float((y[-1]-y[0])*1e6),swing_mg=float(np.ptp(y)*1e6),
                              stage_changes_mg=(np.diff(y[[0,3500,5000,8500,10000]])*1e6).tolist())
-        comparisons.append(dict(path=p,resistive=staged(sum(v(n,'stored_mass','kg') for n in names)),
-            transparent=staged(sum(convert(pressure_storage[n,'stored_mass']['values'][:,0],
-                                pressure_storage[n,'stored_mass']['unit'],'kg') for n in names)),
-            common=staged(native_value(base,p,'stored_mass','kg'))))
-    pump = hydraulic_cycle(now); orig = hydraulic_cycle(base)
+        entry=dict(path=p,resistive=staged(sum(v(n,'stored_mass','kg') for n in names)))
+        if base is not None:
+            entry['common']=staged(native_value(base,p,'stored_mass','kg'))
+        if pressure_storage is not None:
+            entry['transparent']=staged(sum(convert(pressure_storage[n,'stored_mass']['values'][:,0],
+                                pressure_storage[n,'stored_mass']['unit'],'kg') for n in names))
+        comparisons.append(entry)
+    pump = hydraulic_cycle(now)
     nums = (min(x.min() for x in pressure.values()),max(x.max() for x in pressure.values()))
     switches = [dict(center_s=idx/1000,minimum_absolute_Pa=min(float(x[idx-5:idx+6].min()) for x in pressure.values()),
         maximum_absolute_Pa=max(float(x[idx-5:idx+6].max()) for x in pressure.values()),
@@ -401,19 +406,24 @@ def focus(now, base, b, design, limits, *, pressure_storage, hydraulic_observati
             and pump['partition_residual_J']<=1e-9 and pump['source_heat_max_abs_W']<1e-8),
         exact_native_flow_windows=flow_ok, proved_fitting_faces_and_passivity=all(f['passed'] for f in fitting_checks),
         common_join_split_and_pump_port_closures=bool(cut_error[0]<=1e-11 and cut_error[1]<=1e-8),
-        cold_charge_retained=all(sum(x[key] for x in stocks if x['path'] in
-            {c['path'] for c in b['chambers'] if c['parent']==p})<=limits[limit] for p in placement.FLOW_ORDER
-            for key,limit in (('initial_mass_error_kg','common_mass_budget_kg'),
-                              ('initial_energy_error_J','common_expanded_energy_budget_J'))),
         six_stock_conservation_and_EOS=all(x['mass_closure_pass'] and x['energy_closure_pass'] and
             x['mass_EOS_error_kg']<=MASS_ATOL_KG and x['energy_EOS_error_J']<=ENERGY_ATOL_J and
             x['max_wall_heat_W']<=1e-10 and x['face_passivity_deficit_Pa_kg_s']<1e-6 and
             x['compiled_MU_retained'] for x in stocks))
-    return dict(checks=checks,pressure_extrema_Pa=list(map(float,nums)),switches=switches,
+    if limits is not None:
+        checks['cold_charge_retained']=all(sum(x[key] for x in stocks if x['path'] in
+            {c['path'] for c in b['chambers'] if c['parent']==p})<=limits[limit] for p in placement.FLOW_ORDER
+            for key,limit in (('initial_mass_error_kg','common_mass_budget_kg'),
+                              ('initial_energy_error_J','common_expanded_energy_budget_J')))
+    report=dict(checks=checks,pressure_extrema_Pa=list(map(float,nums)),switches=switches,
                 fitting_readback=fitting_checks,stock_readback=stocks,cut_residuals_kg_s_and_W=cut_error.tolist(),
-                equal_volume_mass_comparison=comparisons,resistive_pump=pump,transparent_pump=transparent,
-                original_common_pump=orig,pump_work_delta_J=pump['signed_hydraulic_work_J']-
-                    transparent['signed_hydraulic_work_J'])
+                equal_volume_mass_comparison=comparisons,resistive_pump=pump)
+    if base is not None:
+        report['original_common_pump']=hydraulic_cycle(base)
+    if transparent is not None:
+        report.update(transparent_pump=transparent,pump_work_delta_J=pump['signed_hydraulic_work_J']-
+                      transparent['signed_hydraulic_work_J'])
+    return report
 
 
 def review_run(result,b,c,parent,src,src_root,root,added):
@@ -498,7 +508,7 @@ if __name__=='__main__':
         b=record(info(Path(i),h));e=record(info(Path(p),q))
         if e['simulation_calls'] or e['input_sha256']!=h:
             raise ValueError('Preflight requires the original never-integrated specimen')
-        verify_model(b,e,Path(i).resolve().parent)
+        verify_model(b,e,Path(i).resolve().parent,window_s=(0,20) if 'C2_registration' in b else (0,10))
         print('COUPLED_RESISTIVE_PREFLIGHT_PASSED')
     elif a.readback_only:
         p,h=a.readback_only

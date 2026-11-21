@@ -1,5 +1,6 @@
-function [packets,boundary,errors]=Capture_HeatDriveECC_SECyclePackets(out,model,spec,inventory,tl,thermal,folder)
+function [packets,boundary,errors]=Capture_HeatDriveECC_SECyclePackets(out,model,spec,inventory,tl,thermal,folder,writer)
 % Use the same named native channels for continuous and restored trajectories.
+    if nargin<8,writer=@save_packet;end
     packets=struct();boundary=struct();errors={};
     if ~ismember('simlog',out.who),return;end
     for name={'drive','workspace','sources','storage'}
@@ -15,14 +16,18 @@ function [packets,boundary,errors]=Capture_HeatDriveECC_SECyclePackets(out,model
                     boundary=struct('path',path,'sha256',file_hash(path));
                 case 'storage',traces=storage_traces(out.simlog,model,inventory.control_volumes,inventory.retained_public_targets);
             end
-            packet=Pack_HeatDriveECC_TraceColumns(traces); %#ok<NASGU>
-            path=fullfile(folder,[name{1} '_observations.mat']);assert(~isfile(path));save(path,'packet','-v7');
-            packets.(name{1})=struct('path',path,'sha256',file_hash(path),'columns',numel(traces));
-            clear traces packet
+            path=fullfile(folder,[name{1} '_observations.mat']);
+            packets.(name{1})=writer(path,traces,name{1});clear traces
         catch failure
             errors{end+1}=struct('group',name{1},'error',getReport(failure,'extended','hyperlinks','off')); %#ok<AGROW>
         end
     end
+end
+
+function receipt=save_packet(path,traces,~)
+    packet=Pack_HeatDriveECC_TraceColumns(traces); %#ok<NASGU>
+    assert(~isfile(path));save(path,'packet','-v7');
+    receipt=struct('path',path,'sha256',file_hash(path),'columns',numel(traces));
 end
 
 function traces=storage_traces(log,model,c,targets)

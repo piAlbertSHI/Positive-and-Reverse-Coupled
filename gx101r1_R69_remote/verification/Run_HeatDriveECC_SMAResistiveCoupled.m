@@ -1,5 +1,5 @@
 function r=Run_HeatDriveECC_SMAResistiveCoupled(repo,input,digest,python)
-% One independent cold coupled run; transfer no private state or wall heat tape.
+% Cold coupled run without importing private state or replaying wall heat.
     b=read_verified(input,digest);root=fileparts(input);v=fullfile(repo,'verification');
     assert(~isfile(fullfile(root,'execution.json')) && strcmp(version('-release'),'2025b'));
     addpath(repo,v);cd(root);
@@ -10,12 +10,30 @@ function r=Run_HeatDriveECC_SMAResistiveCoupled(repo,input,digest,python)
         'pid',feature('getpid'),'window_s',[0 10],'simulation_calls',0,'collection_complete',false, ...
         'physics_completed',false,'complete_state_imported_or_saved',false, ...
         'restart_eligible',false,'table4_eligible',false,'failure','');
+    two=isfield(b,'C2_registration');stop=10;out=[];
+    if two
+        stop=20;r.schema='ecc_sma_resistive_coupled_cold_C2_execution_v1';
+        r.window_s=[0 stop];r.terminal_memory_disposition='hold_until_independent_two_cycle_audit';
+    end
     try
         assert(strcmp(b.schema,'ecc_sma_resistive_coupled_cold_C1_inputs_v1'));
         for item=[b.source_model;b.installed(:)].',verify(item.path,item.sha256);end
         src=read_verified(b.source_execution.path,b.source_execution.sha256);
         assert(src.collection_complete && src.physics_completed && ~src.complete_state_imported_or_saved && ...
             src.simulation_calls==1 && strcmp(src.model.sha256,b.source_model.sha256));
+        if two
+            reg=read_verified(b.C2_registration.path,b.C2_registration.sha256);
+            prior=read_verified(b.admitted_C1_execution.path,b.admitted_C1_execution.sha256);
+            assert(strcmp(reg.schema,'ecc_sma_resistive_coupled_cold_C2_registration_v1') && ...
+                isequal(reg.absolute_ticks(:).',[0 20000]) && reg.step_s==.001 && ...
+                reg.single_native_simulation && reg.hold_end_state_in_memory && ...
+                strcmp(prior.model.sha256,b.staged_model.sha256) && ...
+                isequal(prior.window_s(:).',[0 10]) && prior.physics_completed && ...
+                isequaln(prior.commands,src.commands) && ~prior.complete_state_imported_or_saved);
+            r.C2_registration_sha256=b.C2_registration.sha256;
+            r.admitted_C1_execution_sha256=b.admitted_C1_execution.sha256;
+            verify(b.C2_reviewer.path,b.C2_reviewer.sha256);r.C2_reviewer_sha256=b.C2_reviewer.sha256;
+        end
         ref=read_verified(b.reference.path,b.reference.sha256);
         s=read_verified(b.program.path,b.program.sha256);
         gen=Simulink.fileGenControl('getConfig');
@@ -80,15 +98,26 @@ function r=Run_HeatDriveECC_SMAResistiveCoupled(repo,input,digest,python)
         HeatDriveECC_ObserverContext('register',model,fullfile(root,'solver_time.json'));
         obs=onCleanup(@() HeatDriveECC_ObserverContext('clear',model)); %#ok<NASGU>
         in=Simulink.SimulationInput(model).setVariable('cold_public_targets',point) ...
-            .setModelParameter('StopTime','10','CaptureErrors','on');
+            .setModelParameter('StopTime',scalar(stop),'CaptureErrors','on');
+        writer=@save_trace_packet;
+        if two
+            in=in.setModelParameter('SaveFinalState','on','SaveOperatingPoint','on', ...
+                'FinalStateName','pending_resistive_C2_terminal');
+            writer=@(p,traces,name) archive_C2_packet(p,traces,name,prior);
+        end
         r.simulation_calls=1;
-        fprintf('SCIENTIFIC_SEGMENT_START coupled_resistive_cold=0..10 s\n');
+        fprintf('SCIENTIFIC_SEGMENT_START coupled_resistive_cold=0..%d s\n',stop);
         timer=tic;out=sim(in);r.sim_wall_s=toc(timer);
+        if two
+            timing=out.SimulationMetadata.TimingInfo;
+            r.vendor_wall_s=struct('initialize',timing.InitializationElapsedWallTime, ...
+                'execute',timing.ExecutionElapsedWallTime,'terminate',timing.TerminationElapsedWallTime);
+        end
         r.solver_event=out.SimulationMetadata.ExecutionInfo.StopEvent;r.sim_error=out.ErrorMessage;
         r.physics_completed=strcmp(r.solver_event,'ReachedStopTime') && isempty(r.sim_error);
         if ismember('simlog',out.who)
-            [r.packets,r.boundary,r.capture_issues]=Capture_HeatDriveECC_SECyclePackets(out,model,s,r,t,h,root);
-            r.fitting_packet=capture_fitting_fluxes(out.simlog,b,root);
+            [r.packets,r.boundary,r.capture_issues]=Capture_HeatDriveECC_SECyclePackets(out,model,s,r,t,h,root,writer);
+            r.fitting_packet=capture_fitting_fluxes(out.simlog,b,root,writer);
             r.storage_tags=read_storage_tags(out.simlog,b.chambers);
         end
         r.collection_complete=r.physics_completed && isfield(r,'packets') && ...
@@ -99,8 +128,62 @@ function r=Run_HeatDriveECC_SMAResistiveCoupled(repo,input,digest,python)
         r.failure=getReport(problem,'extended','hyperlinks','off');
     end
     item=write_record(fullfile(root,'execution.json'),r);
+    if two,item.terminal=decide_C2(out,r,item,b,root,python,input,digest);end
     fprintf('FINAL_JSON=%s\n',jsonencode(item));
     assert(r.collection_complete && isempty(r.failure),'HeatDriveECC:ResistiveCoupledIncomplete','%s',r.failure);
+end
+
+function r=decide_C2(out,e,execution,b,root,python,input,digest)
+    r=struct('schema','ecc_sma_resistive_coupled_C2_terminal_v1','written',false,'scope_pass',false, ...
+        'registration_sha256',b.C2_registration.sha256,'execution_sha256',execution.sha256, ...
+        'restart_eligible',false,'production_recovery_allowed',false,'reason','');
+    try
+        if ~e.collection_complete,error('HeatDriveECC:C2NotComplete','No complete new two-cycle trajectory.');end
+        verify(b.C2_reviewer.path,b.C2_reviewer.sha256);
+        args={python,b.C2_reviewer.path,input,digest,execution.path,execution.sha256};
+        assert(~any(cellfun(@(x)any(contains(x,{'"','%','!',newline,char(13)})),args)));
+        [r.audit_exit,msg]=system(sprintf('"%s" "%s" --audit "%s" "%s" "%s" "%s"',args{:}));
+        r.audit_output=msg;
+        path=fullfile(root,'independent_C2_readback.json');
+        if isfile(path)
+            r.readback=artifact(path);p=read_verified(path,r.readback.sha256);
+            assert(strcmp(p.schema,'ecc_sma_resistive_coupled_C2_readback_v1') && ...
+                strcmp(p.source.sha256,execution.sha256) && strcmp(p.registration.sha256,r.registration_sha256));
+            r.scope_pass=p.scope_pass;
+        end
+        if r.audit_exit~=0 || ~r.scope_pass
+            error('HeatDriveECC:C2Rejected','Readback did not authorize a terminal state.');
+        end
+        assert(p.candidate_may_be_quarantined_for_same_model_handoff_test && ...
+            ~p.restart_eligible && ~p.production_recovery_allowed && p.C1_prefix.bitwise_pass && ...
+            p.C2_original_mechanism_pass && p.C2_original_capacity_pass && ...
+            p.C2_signed_HHEX_and_sink_pass && p.C2_resistive_checks_pass);
+        operating_point=out.get('pending_resistive_C2_terminal'); %#ok<NASGU>
+        assert(isa(operating_point,'Simulink.op.ModelOperatingPoint') && operating_point.snapshotTime==20 && ...
+            isa(operating_point.loggedStates,'Simulink.SimulationData.Dataset'));
+        states=Extract_HeatDriveECC_ObservedStates(operating_point.loggedStates,10,1);
+        [~,model]=fileparts(e.model.path);
+        names={'ECC_Constitutive21_StateDelay','ECC_Constitutive21_SE_TempDelay', ...
+               'ECC_Constitutive21_SMA_TempDelay','SMAPressurePI_Integrator'};
+        width=[210 21 21 1];
+        for k=1:numel(names)
+            q=states.states(cellfun(@(x)strcmp(x.block_path,[model '/' names{k}]),states.states));
+            assert(isscalar(q) && q{1}.channel_count==width(k),'Incomplete terminal memory: %s',names{k});
+            a=q{1}.values(end,:);assert(all(isfinite(a)));
+            r.named_public_memory.(names{k})=struct('width',numel(a),'min',min(a),'max',max(a));
+        end
+        r.public_state_group_count=states.logged_state_group_count;
+        file=fullfile(root,'QUARANTINE_SMA_resistive_C2_operating_point.mat');assert(~isfile(file));
+        metadata=struct('global_time_s',20,'model_sha256',e.model.sha256, ...
+            'cycle_registration_sha256',r.registration_sha256,'source_execution_sha256',execution.sha256, ...
+            'independent_readback_sha256',r.readback.sha256,'candidate_not_restore_authority',true, ...
+            'production_recovery_allowed',false); %#ok<NASGU>
+        save(file,'operating_point','metadata','-v7.3');
+        r.operating_point=artifact(file);r.snapshot_s=20;r.written=true;
+    catch err
+        r.reason=getReport(err,'extended','hyperlinks','off');
+    end
+    r=write_record(fullfile(root,'terminal_state_decision.json'),r);
 end
 
 function component=build_stock(source,root)
@@ -189,7 +272,7 @@ function c=stock_registry(c,b)
     c.storage_blocks=x;
 end
 
-function info=capture_fitting_fluxes(log,b,root)
+function info=capture_fitting_fluxes(log,b,root,writer)
     traces={};
     for row=b.fittings(:).'
         node=simscape.logging.findNode(log,row.path);assert(~isempty(node));
@@ -200,9 +283,52 @@ function info=capture_fitting_fluxes(log,b,root)
                 'time_s',t(:),'values',y(:),'channel_count',1);
         end
     end
+    info=writer(fullfile(root,'fittings_observations.mat'),traces,'fittings');
+end
+
+function info=save_trace_packet(p,traces,~)
     packet=Pack_HeatDriveECC_TraceColumns(traces); %#ok<NASGU>
-    p=fullfile(root,'fittings_observations.mat');assert(~isfile(p));save(p,'packet','-v7');
-    info=artifact(p);info.columns=numel(traces);
+    assert(~isfile(p));save(p,'packet','-v7');info=artifact(p);info.columns=numel(traces);
+end
+
+function receipt=archive_C2_packet(p,traces,name,prior)
+    % Archive the second cycle alone only with a bitwise, named prefix witness.
+    if strcmp(name,'fittings'),ref=prior.fitting_packet;else,ref=prior.packets.(name);end
+    verify(ref.path,ref.sha256);source=load(ref.path,'packet');old=source.packet;
+    assert(strcmp(old.schema,'heatdrive_ecc_shared_clock_trace_columns_v1'));
+    count=10001;total=20001;
+    key=@(x)[x.block_path char(9) x.state_name];
+    keys=cellfun(key,traces,'UniformOutput',false);
+    lookup=containers.Map(keys,num2cell(1:numel(keys)));
+    [~,~,endian]=computer;assert(endian=='L');
+    exact=numel(old.rows)==numel(traces);
+    d=java.security.MessageDigest.getInstance('SHA-256');
+    for r=old.rows(:).'
+        a=r{1};namekey=key(a);
+        if ~exact || ~isKey(lookup,namekey),exact=false;break;end
+        b=traces{lookup(namekey)};clock=old.time_grids{a.grid_index}.time_s;
+        if ~(strcmp(a.unit,b.unit) && a.channel_count==b.channel_count && ...
+                numel(clock)==count && numel(b.time_s)==total && ...
+                isequal(typecast(clock(:),'uint64'),typecast(b.time_s(1:count),'uint64')) && ...
+                isequal(typecast(a.values(:),'uint64'),typecast(reshape(b.values(1:count,:),[],1),'uint64')))
+            exact=false;break
+        end
+        d.update(typecast(b.time_s(1:count),'uint8'));
+        d.update(typecast(reshape(b.values(1:count,:),[],1),'uint8'));
+    end
+    if exact
+        prefix=upper(reshape(dec2hex(typecast(d.digest(),'uint8'),2).',1,[]));
+        for k=1:numel(traces)
+            traces{k}.time_s=traces{k}.time_s(count:end);
+            traces{k}.values=traces{k}.values(count:end,:);
+        end
+        receipt=save_trace_packet(p,traces,name);
+        receipt.prefix=struct('reference',ref,'layout','C1_packet_order_little_endian_time_then_column_major_values', ...
+            'native_prefix_sha256',prefix,'samples_compared',count);
+    else
+        receipt=save_trace_packet(p,traces,name);
+    end
+    receipt.prefix_compacted=exact;
 end
 
 function rows=read_storage_tags(log,chambers)
