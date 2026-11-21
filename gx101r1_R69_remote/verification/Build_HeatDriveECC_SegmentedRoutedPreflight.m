@@ -140,7 +140,7 @@ for k=1:numel(topology.edges)
 end
 end
 function [block,port]=split_port(key)
-idx=find(key==':',1,'last');assert(~isempty(idx));block=key(1:idx-1);port=key(idx+1:end);
+key=char(key);idx=find(key==':',1,'last');assert(~isempty(idx));block=key(1:idx-1);port=key(idx+1:end);
 end
 function yes=same_keys(a,b)
 yes=isequal(sort(cellfun(@(x)x.key,a,'UniformOutput',false)), ...
