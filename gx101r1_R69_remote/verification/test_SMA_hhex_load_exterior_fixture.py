@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
+from Analyze_HeatDriveECC_HHEXLoadPath import compare_inlet
 from Run_HeatDriveECC_HHEXLoadExteriorFixture import cold_budget, comparison, program
 
 
@@ -49,6 +50,18 @@ class HHEXLoadExteriorFixtureTest(unittest.TestCase):
         self.assertFalse(r['contrasts']['both']['reaches_native_C3_gap_scale'])
         self.assertTrue(r['returns_at_or_below_C2_signed_specific_benchmark_without_net_energy_credit']['C2Direct'])
         self.assertFalse(r['returns_at_or_below_C2_signed_specific_benchmark_without_net_energy_credit']['C2Wall'])
+
+    def test_warmer_inlet_can_have_less_heat_pickup_between_hhex_faces(self):
+        c2 = dict(HHEX_inlet_J=150., HHEX_return_J=100., SMA_bed_wall_to_fluid_J=35.,
+                  manifolds_wall_to_fluid_J=0., SHEX_net_liquid_in_J=5., actual_pump_energy_into_liquid_J=0.,
+                  interior_fluid_inventory_increase_J=-10.)
+        c3 = dict(c2, HHEX_inlet_J=164., HHEX_return_J=120., SMA_bed_wall_to_fluid_J=31.,
+                  interior_fluid_inventory_increase_J=-8.)
+        r = compare_inlet(c2,c3)
+        self.assertEqual(r['net_heat_picked_up_between_HHEX_outlet_and_inlet_J'],-6.)
+        self.assertEqual(r['change_reconstruction_residual_J'],0.)
+        with self.assertRaisesRegex(ValueError,'independent cut'):
+            compare_inlet(c2,dict(c3,HHEX_inlet_J=168.))
 
 
 if __name__ == '__main__':

@@ -80,7 +80,7 @@ def program(t, q2, f2, q3, f3, bath, table, p, projection_limit):
               'native C3 hydraulics and feedback are not imposed. The 0.5 ms step interpolates the same 1 ms commands.')
 
 
-def load_sources(s):
+def load_sources(s, *, include_native=False):
     plan = dict(s['C3_registration'], path=str(REPO / s['C3_registration']['path']))
     a = SimpleNamespace(registration=Path(plan['path']), registration_sha256=plan['sha256'])
     c, x, c1, old, src = registered_inputs(a)
@@ -136,7 +136,8 @@ def load_sources(s):
         raise ValueError('Wrong native cold-half comparison basis')
     data = dict(b, V6_template=s['V6_binding'], forcing_scope=scope, C3_evidence=s['C3_result'],
                 C3_execution=ex, C2_execution=src['execution'])
-    return data, raw, keep, table, vex, x['design']['pressure_design']['original_pressure_box_Pa'], native, target
+    return (data, raw, keep, table, vex, x['design']['pressure_design']['original_pressure_box_Pa'],
+            native, target, (d2, d3) if include_native else None)
 
 
 def geometry(witness, meta, table):
@@ -275,7 +276,7 @@ def main(a):
     if ((s['schema'], s['period_s'], s['periods'], s['steps_s'], s['arms'], s['max_projection_mass_fraction']) !=
             (LOAD_WALL, 10, PERIODS, STEPS, ARMS, .001) or s['production_recovery_allowed'] or s['table4_eligible']):
         raise ValueError('Require the exact preregistered fixture scope')
-    b, raw, keep, table, old, box, native, target = load_sources(s)
+    b, raw, keep, table, old, box, native, target, _ = load_sources(s)
     verify_protected(keep)
     if a.preflight:
         print(json.dumps(dict(forcing_scope=b['forcing_scope'], benchmark=target)))
