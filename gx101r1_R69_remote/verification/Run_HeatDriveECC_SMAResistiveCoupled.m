@@ -32,7 +32,8 @@ function r=Run_HeatDriveECC_SMAResistiveCoupled(repo,input,digest,python)
         load_system(target);clean_model=onCleanup(@() close_system(model,0)); %#ok<NASGU>
         assert(strcmpi(get_param(model,'FileName'),char(java.io.File(target).getCanonicalPath())));
         r.numerics=Configure_HeatDriveECC_NativeConsistencyProbe(model,'inherited');
-        assert(isequaln(r.numerics,src.numerics) && isempty(r.numerics.changed_parameters));
+        % The recorded empty cell and empty vector both round-trip to JSON [].
+        assert(isequaln(record_form(r.numerics),src.numerics) && isempty(r.numerics.changed_parameters));
         assert(strcmp(get_param(model,'StartTime'),'0') && ...
             strcmp(get_param(model,'SimscapeOperatingPoint'),'cold_public_targets'));
         for key={'LoadInitialState','SaveState','SaveFinalState','SaveOperatingPoint'}
@@ -42,7 +43,7 @@ function r=Run_HeatDriveECC_SMAResistiveCoupled(repo,input,digest,python)
         assert(strcmp(r.pump_power_spec,src.pump_power_spec));
         revise_connectors(model,b,component);
         r.commands=Read_HeatDriveECC_SMARoutedCommands(model,ref.two_cycle_program.existing_input_horizons_s);
-        assert(isequaln(r.commands,src.commands),'Original commands or bindings changed.');
+        assert(isequaln(record_form(r.commands),src.commands),'Original commands or bindings changed.');
         t=Export_HeatDriveECC_TLConnectivity(model);
         h=Export_HeatDriveECC_TLConnectivity(model,'foundation.thermal.thermal');
         r.topology=write_record(fullfile(root,'liquid_topology.json'),t);
@@ -203,6 +204,7 @@ function rows=read_storage_tags(log,chambers)
 end
 
 function s=scalar(v),s=num2str(v,'%.17g');end
+function s=record_form(value),s=jsondecode(jsonencode(value));end
 function r=read_verified(path,digest),verify(path,digest);r=jsondecode(fileread(path));end
 function verify(path,digest),assert(strcmp(file_hash(path),digest),'Changed input: %s',path);end
 function r=artifact(p),r=struct('path',p,'sha256',file_hash(p));end

@@ -127,6 +127,17 @@ def registered_inputs(reg):
         src_result['stdout'],src['model'],src['topology'],src['thermal_topology'],src['boundary'],*src['packets'].values())}
     protected.update({str(REPO/f[k+'_relative_path']):f[k+'_sha256'] for k in ('result','checkpoint')})
     protected[str(REPO/(MODEL+'.slx'))] = s['protected_worktree_model_sha256']
+    if 'preintegration_failure' in s:
+        previous=s['preintegration_failure']
+        outcome=record(previous); plan=record(outcome['registration']); stop=record(outcome['execution'])
+        if (plan!={k:v for k,v in s.items() if k!='preintegration_failure'}|{'fresh_output_root':plan['fresh_output_root']}
+                or plan['fresh_output_root']==s['fresh_output_root'] or outcome['subprocess_exit']!=1
+                or Path(previous['path']).resolve()!=Path(plan['fresh_output_root']).resolve()/'result.json'
+                or outcome['scope_pass'] or outcome['new_simulation_calls']!=0
+                or stop['simulation_calls']!=0 or stop['physics_completed'] or stop['collection_complete']):
+            raise ValueError('Only a sealed stop before integration can reuse the one-cycle registration')
+        protected.update({q['path']:q['sha256'] for q in (previous,outcome['registration'],outcome['execution'],
+                                                          outcome['stdout'],outcome['inputs'])})
     verify_protected(protected)
     old_nets = placement.root_wire_nets(t)
     chambers = [dict(r) for r in src_inputs['chambers']]
