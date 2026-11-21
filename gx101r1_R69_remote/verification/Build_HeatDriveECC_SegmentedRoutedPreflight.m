@@ -160,7 +160,9 @@ end
 end
 function h=handle_for_key(model,key,topology,scratch,domain)
 [block,port]=split_port(key);
-if strcmp(get_param(block,'SourceFile'),'ecc_sma_routed_segmented.segmented_routed_inventory')
+is_new=false;try,is_new=strcmp(get_param(block,'SourceFile'), ...
+    'ecc_sma_routed_segmented.segmented_routed_inventory');catch,end
+if is_new
     rows=Map_HeatDriveECC_PhysicalPortHandles(block,scratch,domain);
     idx=find(cellfun(@(r)strcmp(r.name,port),rows));
     if ~isscalar(idx)
