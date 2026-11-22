@@ -38,6 +38,38 @@ parameters (Access = private)
     hydraulic_diameter = sqrt(4*port_area/pi);
 end
 
+variables
+    T_1 = {value=cold_temperature, priority=priority.high};
+    T_2 = {value=cold_temperature, priority=priority.high};
+    T_3 = {value=cold_temperature, priority=priority.high};
+    T_4 = {value=cold_temperature, priority=priority.high};
+    rho_1 = {1000, 'kg/m^3'};
+    rho_2 = {1000, 'kg/m^3'};
+    rho_3 = {1000, 'kg/m^3'};
+    rho_4 = {1000, 'kg/m^3'};
+    u_1 = {504, 'kJ/kg'};
+    u_2 = {504, 'kJ/kg'};
+    u_3 = {504, 'kJ/kg'};
+    u_4 = {504, 'kJ/kg'};
+    mass_1 = {0.022575, 'kg'};
+    mass_2 = {0.022575, 'kg'};
+    mass_3 = {0.022575, 'kg'};
+    mass_4 = {0.022575, 'kg'};
+    energy_1 = {11375, 'J'};
+    energy_2 = {11375, 'J'};
+    energy_3 = {11375, 'J'};
+    energy_4 = {11375, 'J'};
+    stored_mass = {0.0903, 'kg'};
+    fluid_energy = {45500, 'J'};
+    mass_offset = {0, 'kg'};
+    energy_offset = {0, 'J'};
+    stored_energy = {45500, 'J'};
+end
+
+annotations
+    [T_1,T_2,T_3,T_4,mass_offset,energy_offset,stored_mass,stored_energy] : ExternalAccess=observe;
+end
+
 equations
     assert(nominal_volume > 0 && port_area > 0 && p_reference > 0)
     assert(cold_mass > 0 && cold_energy > 0)
@@ -83,6 +115,34 @@ connections
     connect(H, cell_2.H)
     connect(H, cell_3.H)
     connect(H, cell_4.H)
+end
+
+equations
+    T_1 == (cell_1.A.T + cell_1.B.T)/2;
+    T_2 == (cell_2.A.T + cell_2.B.T)/2;
+    T_3 == (cell_3.A.T + cell_3.B.T)/2;
+    T_4 == (cell_4.A.T + cell_4.B.T)/2;
+    rho_1 == tablelookup(A.T_TLU,A.p_TLU,A.rho_TLU,T_1,p_reference,interpolation=linear,extrapolation=linear);
+    rho_2 == tablelookup(A.T_TLU,A.p_TLU,A.rho_TLU,T_2,p_reference,interpolation=linear,extrapolation=linear);
+    rho_3 == tablelookup(A.T_TLU,A.p_TLU,A.rho_TLU,T_3,p_reference,interpolation=linear,extrapolation=linear);
+    rho_4 == tablelookup(A.T_TLU,A.p_TLU,A.rho_TLU,T_4,p_reference,interpolation=linear,extrapolation=linear);
+    u_1 == tablelookup(A.T_TLU,A.p_TLU,A.u_TLU,T_1,p_reference,interpolation=linear,extrapolation=linear);
+    u_2 == tablelookup(A.T_TLU,A.p_TLU,A.u_TLU,T_2,p_reference,interpolation=linear,extrapolation=linear);
+    u_3 == tablelookup(A.T_TLU,A.p_TLU,A.u_TLU,T_3,p_reference,interpolation=linear,extrapolation=linear);
+    u_4 == tablelookup(A.T_TLU,A.p_TLU,A.u_TLU,T_4,p_reference,interpolation=linear,extrapolation=linear);
+    mass_1 == rho_1*cell_volume;
+    mass_2 == rho_2*cell_volume;
+    mass_3 == rho_3*cell_volume;
+    mass_4 == rho_4*cell_volume;
+    energy_1 == mass_1*u_1;
+    energy_2 == mass_2*u_2;
+    energy_3 == mass_3*u_3;
+    energy_4 == mass_4*u_4;
+    stored_mass == mass_1+mass_2+mass_3+mass_4;
+    fluid_energy == energy_1+energy_2+energy_3+energy_4;
+    stored_energy == fluid_energy;
+    mass_offset == stored_mass-cold_mass;
+    energy_offset == stored_energy-cold_energy;
 end
 
 end

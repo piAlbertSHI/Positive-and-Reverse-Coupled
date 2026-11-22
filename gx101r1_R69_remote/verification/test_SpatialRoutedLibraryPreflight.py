@@ -17,10 +17,10 @@ class SpatialRoutedLibraryPreflightTests(unittest.TestCase):
         self.assertIn('[A,H] : Side = left;', text)
         self.assertIn('B : Side = right;', text)
         self.assertIn('cold_temperature = {300,', text)
-        self.assertNotIn('T_1', text)
-        self.assertNotIn('T_2', text)
-        self.assertNotIn('T_3', text)
-        self.assertNotIn('T_4', text)
+        self.assertIn('T_1 = {value=cold_temperature', text)
+        self.assertIn('T_2 = {value=cold_temperature', text)
+        self.assertIn('T_3 = {value=cold_temperature', text)
+        self.assertIn('T_4 = {value=cold_temperature', text)
 
     def test_preflight_cannot_authorize_a_run(self):
         text = RUNNER.read_text(encoding='utf-8')
