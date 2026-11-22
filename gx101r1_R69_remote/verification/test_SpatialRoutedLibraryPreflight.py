@@ -17,6 +17,9 @@ class SpatialRoutedLibraryPreflightTests(unittest.TestCase):
         for index in range(1, 5):
             self.assertIn(f'cell_p0_{index}', text)
             self.assertIn(f'cell_T0_{index}', text)
+            self.assertIn(f'h_link_{index} = foundation.thermal.elements.conduction', text)
+        self.assertNotIn('connect(H, cell_1.H)', text)
+        self.assertIn("interface_th_cond = {1000,", text)
         self.assertIn('[A,H] : Side = left;', text)
         self.assertIn('B : Side = right;', text)
         self.assertIn('cold_temperature = {300,', text)

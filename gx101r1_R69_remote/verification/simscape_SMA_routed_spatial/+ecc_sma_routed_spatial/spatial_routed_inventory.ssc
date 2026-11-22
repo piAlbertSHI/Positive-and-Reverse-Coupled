@@ -42,6 +42,8 @@ parameters
     Re_tur = {4000, '1'};
     shape_factor = {64, '1'};
     Nu_lam = {3.66, '1'};
+    interface_area = {1e-3, 'm^2'};
+    interface_th_cond = {1000, 'W/(m*K)'};
 end
 
 parameters (Access = private)
@@ -90,6 +92,7 @@ equations
     assert(nominal_volume > 0 && port_area > 0 && p_reference > 0)
     assert(all([cell_p0_1 cell_p0_2 cell_p0_3 cell_p0_4] > 0))
     assert(all([cell_T0_1 cell_T0_2 cell_T0_3 cell_T0_4] > 0))
+    assert(interface_area > 0 && interface_th_cond > 0)
     assert(cold_mass > 0 && cold_energy > 0)
     assert(roughness > 0 && Re_lam > 1 && Re_tur > Re_lam)
 end
@@ -121,6 +124,10 @@ components (ExternalAccess = observe)
         Re_tur = Re_tur, shape_factor = shape_factor, Nu_lam = Nu_lam, ...
         dynamic_compressibility = true, inertia = false, ...
         p0 = cell_p0_4, T0 = cell_T0_4);
+    h_link_1 = foundation.thermal.elements.conduction(area=interface_area, th_cond=interface_th_cond);
+    h_link_2 = foundation.thermal.elements.conduction(area=interface_area, th_cond=interface_th_cond);
+    h_link_3 = foundation.thermal.elements.conduction(area=interface_area, th_cond=interface_th_cond);
+    h_link_4 = foundation.thermal.elements.conduction(area=interface_area, th_cond=interface_th_cond);
 end
 
 connections
@@ -129,10 +136,14 @@ connections
     connect(cell_2.B, cell_3.A)
     connect(cell_3.B, cell_4.A)
     connect(cell_4.B, B)
-    connect(H, cell_1.H)
-    connect(H, cell_2.H)
-    connect(H, cell_3.H)
-    connect(H, cell_4.H)
+    connect(H, h_link_1.A)
+    connect(H, h_link_2.A)
+    connect(H, h_link_3.A)
+    connect(H, h_link_4.A)
+    connect(h_link_1.B, cell_1.H)
+    connect(h_link_2.B, cell_2.H)
+    connect(h_link_3.B, cell_3.H)
+    connect(h_link_4.B, cell_4.H)
 end
 
 equations
