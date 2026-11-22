@@ -69,11 +69,13 @@ variables
     energy_offset = {0, 'J'};
     auxiliary_energy = {0, 'J'};
     wall_load_energy = {0, 'J'};
+    p_A = {850911, 'Pa'};
+    p_B = {850911, 'Pa'};
     stored_energy = {45500, 'J'};
 end
 
 annotations
-    [T_1,T_2,T_3,T_4,mass_offset,energy_offset,stored_mass,stored_energy] : ExternalAccess=observe;
+    [T_1,T_2,T_3,T_4,mass_offset,energy_offset,stored_mass,stored_energy,p_A,p_B] : ExternalAccess=observe;
 end
 
 equations
@@ -84,7 +86,7 @@ end
 
     % The production model must rebind cold_temperature under its own
     % SMA_ThermalLiquidSettings table before any physical run.
-components (ExternalAccess = none)
+components (ExternalAccess = observe)
     cell_1 = foundation.thermal_liquid.elements.pipe( ...
         length = cell_length, area = port_area, Dh = hydraulic_diameter, ...
         length_add = 0, roughness = roughness, Re_lam = Re_lam, ...
@@ -124,6 +126,8 @@ connections
 end
 
 equations
+    p_A == A.p;
+    p_B == B.p;
     T_1 == (cell_1.A.T + cell_1.B.T)/2;
     T_2 == (cell_2.A.T + cell_2.B.T)/2;
     T_3 == (cell_3.A.T + cell_3.B.T)/2;
