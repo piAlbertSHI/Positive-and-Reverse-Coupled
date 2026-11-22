@@ -40,6 +40,11 @@ try
     load_library(b.staged_library);
     addpath(fileparts(candidate_library), '-begin');
     load_system(candidate_library);
+    [~, candidate_lib] = fileparts(candidate_library);
+    candidate_source = 'ecc_sma_routed_spatial.spatial_routed_inventory';
+    if strcmp(candidate_lib, 'ecc_sma_routed_cell_lib')
+        candidate_source = 'ecc_sma_routed_cell.spatial_routed_inventory';
+    end
     load_system(template.path); [~, template_model] = fileparts(template.path);
     old_block = [template_model '/SMA_SHEX_RoutedInventory'];
     settings_source = [template_model '/SMA_ThermalLiquidSettings'];
@@ -56,9 +61,9 @@ try
 
     new_system(model);
     cleanup_model = onCleanup(@() close_system(model, 0)); %#ok<NASGU>
-    candidate = find_system('ecc_sma_routed_spatial_lib', 'SearchDepth', 1, ...
+    candidate = find_system(candidate_lib, 'SearchDepth', 1, ...
         'BlockType', 'SimscapeBlock', ...
-        'SourceFile', 'ecc_sma_routed_spatial.spatial_routed_inventory');
+        'SourceFile', candidate_source);
     assert(isscalar(candidate), 'Candidate library block was not found.');
     add_block(candidate{1}, [model '/Routed']);
     add_block(settings_source, [model '/SMA_ThermalLiquidSettings']);
@@ -110,6 +115,7 @@ try
         end
     end
     assert(ismember('cold_temperature', copied) && ismember('p_reference', copied));
+    set_cell_coordinate_values([model '/Routed'], p_reference, cold_temperature);
 
     simscape.addConnection([model '/Inlet'], 'A', [model '/SMA_ThermalLiquidSettings'], named_port([model '/SMA_ThermalLiquidSettings']));
     simscape.addConnection([model '/Inlet'], 'A', [model '/Solver'], named_port([model '/Solver']));
@@ -259,7 +265,7 @@ for k = 1:4
     [t_rho, v_rho] = read_numeric(node, 'rho_I');
     [t_u, v_u] = read_numeric(node, 'u_I');
     [~, v_t] = read_numeric(node, 'T_I');
-    [~, v_q] = read_numeric(node, 'Q_H');
+    [~, v_q, q_unit] = read_numeric(node, 'Q_H');
     if isempty(time), time = t_rho(:); end
     assert(numel(t_rho) == numel(time) && max(abs(t_rho(:)-time)) < 1e-12);
     assert(numel(t_u) == numel(time));
@@ -272,7 +278,7 @@ mass = sum(rho, 2) * cell_volume;
 fluid_energy_J = sum(rho .* (u * 1000), 2) * cell_volume;
 auxiliary_energy_J = auxiliary_capacity * (mean(temp, 2) - auxiliary_reference_temperature);
 stored_energy = fluid_energy_J + auxiliary_energy_J + frozen_preload_datum;
-heat_flow_W = sum(q_h, 2) * 1000;
+    heat_flow_W = sum(q_h, 2) * power_scale(q_unit);
 mass_delta = aggregate.stored_mass.values(:) - mass;
 energy_delta = aggregate.stored_energy.values(:) - stored_energy;
 result = struct('available', true, 'cell_volume_m3', cell_volume, ...
@@ -287,11 +293,29 @@ result = struct('available', true, 'cell_volume_m3', cell_volume, ...
     'H_boundary_energy_integral_J', trapz(time, heat_flow_W), ...
     'time_start_s', time(1), 'time_end_s', time(end), 'sample_count', numel(time));
 end
-function [t, v] = read_numeric(node, key)
-[t, v, ~] = Read_HeatDriveECC_NativeSeries(node.child(key));
+function [t, v, u] = read_numeric(node, key)
+[t, v, u] = Read_HeatDriveECC_NativeSeries(node.child(key));
+end
+function scale = power_scale(unit)
+if strcmpi(strtrim(unit), 'kW')
+    scale = 1000;
+else
+    scale = 1;
+end
 end
 function value = value_or(map, name, fallback)
 if isKey(map, name), value = map(name); else, value = fallback; end
+end
+function set_cell_coordinate_values(block, p_reference, cold_temperature)
+names = get_param(block, 'MaskNames');
+for k = 1:4
+    p_name = sprintf('cell_p0_%d', k);
+    t_name = sprintf('cell_T0_%d', k);
+    if ismember(p_name, names), set_param(block, p_name, num2str(p_reference, 17)); end
+    if ismember([p_name '_unit'], names), set_param(block, [p_name '_unit'], 'Pa'); end
+    if ismember(t_name, names), set_param(block, t_name, num2str(cold_temperature, 17)); end
+    if ismember([t_name '_unit'], names), set_param(block, [t_name '_unit'], 'K'); end
+end
 end
 function name = named_port(block)
 p = simscape.connectionPortProperties(block); assert(isscalar(p)); name = p.Name;

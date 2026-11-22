@@ -1,0 +1,87 @@
+component spatial_routed_inventory
+% Four independent M/U cells with finite thermal interfaces to the external H port.
+% Structural candidate only; production admission requires full coupled gates.
+
+nodes
+    A = foundation.thermal_liquid.thermal_liquid;
+    B = foundation.thermal_liquid.thermal_liquid;
+    H = foundation.thermal.thermal;
+end
+
+annotations
+    [A,H] : Side=left;
+    B : Side=right;
+end
+
+parameters
+    nominal_volume = {9.57e-5,'m^3'};
+    port_area = {8.04247719318987e-6,'m^2'};
+    p_reference = {850911,'Pa'};
+    cold_temperature = {300,'K'};
+    cold_mass = {0.0903,'kg'};
+    cold_energy = {45500,'J'};
+    auxiliary_reference_temperature = {300,'K'};
+    auxiliary_capacity = {0,'J/K'};
+    frozen_preload_datum = {0,'J'};
+    roughness = {15e-6,'m'};
+    interface_area = {1e-3,'m^2'};
+    interface_th_cond = {1000,'W/(m*K)'};
+    cell_p0_1 = {850911,'Pa'};
+    cell_p0_2 = {850911,'Pa'};
+    cell_p0_3 = {850911,'Pa'};
+    cell_p0_4 = {850911,'Pa'};
+    cell_T0_1 = {300,'K'};
+    cell_T0_2 = {300,'K'};
+    cell_T0_3 = {300,'K'};
+    cell_T0_4 = {300,'K'};
+end
+
+parameters (Access=private)
+    cell_volume = nominal_volume/4;
+    cell_length = cell_volume/port_area;
+    hydraulic_diameter = sqrt(4*port_area/pi);
+end
+
+variables
+    T_1={value=cold_temperature,priority=priority.high};
+    T_2={value=cold_temperature,priority=priority.high};
+    T_3={value=cold_temperature,priority=priority.high};
+    T_4={value=cold_temperature,priority=priority.high};
+    p_A={value=p_reference,priority=priority.low};
+    p_B={value=p_reference,priority=priority.low};
+    stored_mass={value=cold_mass,priority=priority.high};
+    stored_energy={value=cold_energy,priority=priority.high};
+    mass_offset={0,'kg'};
+    energy_offset={0,'J'};
+end
+
+annotations
+    [T_1,T_2,T_3,T_4,p_A,p_B,stored_mass,stored_energy,mass_offset,energy_offset] : ExternalAccess=observe;
+end
+
+components (ExternalAccess=observe)
+    cell_1=ecc_sma_routed_cell.spatial_chamber_cell(volume=cell_volume,area=port_area,length=cell_length,Dh=hydraulic_diameter,roughness=roughness,convection_length=cell_length,p_initial=cell_p0_1,T_initial=cell_T0_1);
+    cell_2=ecc_sma_routed_cell.spatial_chamber_cell(volume=cell_volume,area=port_area,length=cell_length,Dh=hydraulic_diameter,roughness=roughness,convection_length=cell_length,p_initial=cell_p0_2,T_initial=cell_T0_2);
+    cell_3=ecc_sma_routed_cell.spatial_chamber_cell(volume=cell_volume,area=port_area,length=cell_length,Dh=hydraulic_diameter,roughness=roughness,convection_length=cell_length,p_initial=cell_p0_3,T_initial=cell_T0_3);
+    cell_4=ecc_sma_routed_cell.spatial_chamber_cell(volume=cell_volume,area=port_area,length=cell_length,Dh=hydraulic_diameter,roughness=roughness,convection_length=cell_length,p_initial=cell_p0_4,T_initial=cell_T0_4);
+    h_link_1=foundation.thermal.elements.conduction(area=interface_area,th_cond=interface_th_cond);
+    h_link_2=foundation.thermal.elements.conduction(area=interface_area,th_cond=interface_th_cond);
+    h_link_3=foundation.thermal.elements.conduction(area=interface_area,th_cond=interface_th_cond);
+    h_link_4=foundation.thermal.elements.conduction(area=interface_area,th_cond=interface_th_cond);
+end
+
+connections
+    connect(A,cell_1.A); connect(cell_1.B,cell_2.A); connect(cell_2.B,cell_3.A); connect(cell_3.B,cell_4.A); connect(cell_4.B,B);
+    connect(H,h_link_1.A); connect(H,h_link_2.A); connect(H,h_link_3.A); connect(H,h_link_4.A);
+    connect(h_link_1.B,cell_1.H); connect(h_link_2.B,cell_2.H); connect(h_link_3.B,cell_3.H); connect(h_link_4.B,cell_4.H);
+end
+
+equations
+    p_A==A.p; p_B==B.p;
+    T_1==cell_1.T_I; T_2==cell_2.T_I; T_3==cell_3.T_I; T_4==cell_4.T_I;
+    stored_mass==cell_1.stored_mass+cell_2.stored_mass+cell_3.stored_mass+cell_4.stored_mass;
+    stored_energy==cell_1.stored_energy+cell_2.stored_energy+cell_3.stored_energy+cell_4.stored_energy+auxiliary_capacity*((T_1+T_2+T_3+T_4)/4-auxiliary_reference_temperature)+frozen_preload_datum;
+    mass_offset==stored_mass-cold_mass;
+    energy_offset==stored_energy-cold_energy;
+end
+end

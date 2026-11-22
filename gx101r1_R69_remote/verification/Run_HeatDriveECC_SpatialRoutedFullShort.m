@@ -1,8 +1,9 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
+if nargin < 8, interface_th_cond_override = []; end
 repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
 candidate_library = char(candidate_library);
 assert(~isfolder(output_root), 'Output root must be fresh.');
@@ -30,6 +31,7 @@ result = struct('schema', 'ecc_sma_spatial_routed_full_short_v1', ...
     'original_controller_unchanged', false, ...
     'production_recovery_allowed', false, 'restart_eligible', false, ...
     'table4_eligible', false, 'failure', '');
+result.interface_th_cond_override_W_per_mK = interface_th_cond_override;
 
 old = pwd; oldpath = path;
 cleanup_path = onCleanup(@() restore(old, oldpath)); %#ok<NASGU>
@@ -50,9 +52,13 @@ try
     addpath(fileparts(candidate_library), '-begin');
     load_system(candidate_library);
     [~, candidate_lib] = fileparts(candidate_library);
+    candidate_source = 'ecc_sma_routed_spatial.spatial_routed_inventory';
+    if strcmp(candidate_lib, 'ecc_sma_routed_cell_lib')
+        candidate_source = 'ecc_sma_routed_cell.spatial_routed_inventory';
+    end
     candidate = find_system(candidate_lib, 'SearchDepth', 1, ...
         'BlockType', 'SimscapeBlock', ...
-        'SourceFile', 'ecc_sma_routed_spatial.spatial_routed_inventory');
+        'SourceFile', candidate_source);
     assert(isscalar(candidate), 'Candidate spatial routed block was not found.');
 
     copyfile(template.path, target);
@@ -81,9 +87,11 @@ try
         new_block = [model '/' selected{k}];
         [copied, missing] = copy_common_mask_values(old_names, old_values, new_block);
         cell_initial_parameters = apply_cell_initial_parameters(new_block, old_maps{k});
+        interface_parameters = apply_interface_override(new_block, interface_th_cond_override);
         records{k} = struct('path', new_block, ...
             'copied_mask_names', {copied}, 'missing_old_mask_names', {missing}, ...
             'cell_initial_parameters', cell_initial_parameters, ...
+            'interface_parameters', interface_parameters, ...
             'new_source_file', get_param(new_block, 'SourceFile'));
     end
     result.replaced_blocks = records;
@@ -233,6 +241,20 @@ for k = 1:4
         ismember(t_name, get_param(new_block, 'MaskNames')));
     set_param(new_block, p_name, num2str(p_reference, 17));
     set_param(new_block, t_name, num2str(cold_temperature, 17));
+end
+end
+
+function record = apply_interface_override(new_block, override)
+record = struct('applied', false, 'value_W_per_mK', []);
+if isempty(override), return; end
+names = get_param(new_block, 'MaskNames');
+if ~ismember('interface_th_cond', names), return; end
+assert(isfinite(override) && override > 0);
+set_param(new_block, 'interface_th_cond', num2str(override, 17));
+record.applied = true;
+record.value_W_per_mK = override;
+if ismember('interface_th_cond_unit', names)
+    set_param(new_block, 'interface_th_cond_unit', 'W/(m*K)');
 end
 end
 
