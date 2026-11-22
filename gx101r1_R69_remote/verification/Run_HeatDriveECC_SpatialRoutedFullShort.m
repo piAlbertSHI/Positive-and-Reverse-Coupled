@@ -1,5 +1,5 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
@@ -9,9 +9,12 @@ if nargin < 10, selected_override = {}; end
 if nargin < 11, coordinate_targets = true; end
 if nargin < 12, hydraulic_loss_scale_override = []; end
 if nargin < 13, adapter_targets_json = ''; end
+if nargin < 14, include_private_endpoint_targets = false; end
 repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
 candidate_library = char(candidate_library);
 assert(~isfolder(output_root), 'Output root must be fresh.');
+assert(islogical(include_private_endpoint_targets) && isscalar(include_private_endpoint_targets), ...
+    'Private endpoint target inclusion must be an explicit logical scalar.');
 verify(c2_inputs, c2_inputs_sha256);
 verify(candidate_library, candidate_library_sha256);
 b = read_json(c2_inputs);
@@ -42,6 +45,7 @@ result.selected_override = selected_override;
 result.coordinate_targets = coordinate_targets;
 result.hydraulic_loss_scale_override = hydraulic_loss_scale_override;
 result.adapter_targets_json = adapter_targets_json;
+result.include_private_endpoint_targets = include_private_endpoint_targets;
 
 old = pwd; oldpath = path;
 cleanup_path = onCleanup(@() restore(old, oldpath)); %#ok<NASGU>
@@ -165,8 +169,15 @@ try
         end
     end
     assignin('base', 'cold_public_targets', point);
+    private_endpoint_targets = build_private_endpoint_targets(b, model, template.sha256, include_private_endpoint_targets);
+    for q = private_endpoint_targets(:).'
+        point = set(point, q.path, simscape.op.Target(q.value, q.unit, q.priority));
+    end
+    assignin('base', 'cold_public_targets', point);
     result.public_target_count = numel(target_contract) - numel(skipped_targets);
     result.skipped_replaced_block_targets = skipped_targets;
+    result.private_endpoint_target_count = numel(private_endpoint_targets);
+    result.private_endpoint_targets = private_endpoint_targets;
 
     set_param(model, 'LoadInitialState', 'off', 'SaveTime', 'off', ...
         'SaveState', 'off', 'SaveFinalState', 'off', 'SaveOperatingPoint', 'off', ...
@@ -354,6 +365,43 @@ end
 
 function value = value_or(map, name, fallback)
 if isKey(map, name), value = map(name); else, value = fallback; end
+end
+
+function records = build_private_endpoint_targets(bundle, model, source_model_sha256, enabled)
+records = struct('path', {}, 'block_path', {}, 'state_name', {}, ...
+    'unit', {}, 'value', {}, 'priority', {}, 'source', {});
+if ~enabled, return; end
+assert(isfield(bundle, 'source_model') && isfield(bundle.source_model, 'sha256'), ...
+    'Private endpoint targets require a source-model identity.');
+assert(strcmpi(char(bundle.source_model.sha256), char(source_model_sha256)), ...
+    'Private endpoint targets must match the selected source-model identity.');
+assert(isfield(bundle, 'chambers') && ~isempty(bundle.chambers), ...
+    'Private endpoint targets require the audited chamber inventory.');
+for k = 1:numel(bundle.chambers)
+    chamber = bundle.chambers(k);
+    full_path = char(chamber.path);
+    if startsWith(full_path, [model '/'])
+        relative = extractAfter(full_path, [model '/']);
+    elseif startsWith(full_path, 'heatdrive_ecc_coupled_se21/')
+        relative = extractAfter(full_path, 'heatdrive_ecc_coupled_se21/');
+    else
+        continue;
+    end
+    if ~contains(relative, 'PrivateConnector'), continue; end
+    assert(strcmp(char(chamber.parent), full_path) || contains(char(chamber.parent), 'Pump'), ...
+        'Unexpected private connector parent contract.');
+    for state = {'p_I', 'T_I'}
+        idx = find(strcmp({chamber.cold_PT.state_name}, state{1}), 1);
+        assert(~isempty(idx), 'Missing private connector cold boundary: %s.%s', ...
+            relative, state{1});
+        row = chamber.cold_PT(idx);
+        records(end + 1) = struct('path', [relative '/' state{1}], ... %#ok<AGROW>
+            'block_path', [model '/' relative], 'state_name', state{1}, ...
+            'unit', char(row.unit), 'value', row.value, ...
+            'priority', char(row.priority), 'source', 'c2_inputs.chambers');
+    end
+end
+assert(numel(records) == 8, 'Expected four private connectors with p_I/T_I targets.');
 end
 
 function r = read_json(path), r = jsondecode(fileread(path)); end
