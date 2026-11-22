@@ -1,5 +1,5 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
@@ -8,6 +8,7 @@ if nargin < 9, align_thermal_targets = false; end
 if nargin < 10, selected_override = {}; end
 if nargin < 11, coordinate_targets = true; end
 if nargin < 12, hydraulic_loss_scale_override = []; end
+if nargin < 13, adapter_targets_json = ''; end
 repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
 candidate_library = char(candidate_library);
 assert(~isfolder(output_root), 'Output root must be fresh.');
@@ -40,6 +41,7 @@ result.align_thermal_targets = align_thermal_targets;
 result.selected_override = selected_override;
 result.coordinate_targets = coordinate_targets;
 result.hydraulic_loss_scale_override = hydraulic_loss_scale_override;
+result.adapter_targets_json = adapter_targets_json;
 
 old = pwd; oldpath = path;
 cleanup_path = onCleanup(@() restore(old, oldpath)); %#ok<NASGU>
@@ -108,6 +110,16 @@ try
     result.replaced_blocks = records;
     result.candidate_binding_complete = true;
 
+    target_contract = ref.retained_public_targets;
+    if ~isempty(adapter_targets_json)
+        adapter = read_json(adapter_targets_json);
+        assert(adapter.source_model_identity_match && ~adapter.model_operating_point_imported && ...
+            ~adapter.production_recovery_allowed && adapter.simulation_calls == 0, ...
+            'Adapter target package is not an admissible public diagnostic contract.');
+        target_contract = adapter.targets;
+        result.adapter_target_package = struct('path', adapter_targets_json, ...
+            'sha256', file_hash(adapter_targets_json), 'target_count', numel(target_contract));
+    end
     point = simscape.op.OperatingPoint;
     skipped_targets = {};
     selected_paths = cellfun(@(name) [model '/' name], selected, 'UniformOutput', false);
@@ -115,7 +127,7 @@ try
     result.thermal_target_alignment = struct('enabled', align_thermal_targets, 'count', 0, 'paths', {{}});
     shex_cold_temperature = numeric_mask([model '/SMA_SHEX_RoutedInventory'], 'cold_temperature', 393.15);
     hhex_cold_temperature = numeric_mask([model '/SMA_HHEX_RoutedInventory'], 'cold_temperature', 303.15);
-    for q = ref.retained_public_targets(:).'
+    for q = target_contract(:).'
         block_path = char(q.block_path);
         if any(strcmp(block_path, selected_paths))
             skipped_targets{end+1} = char(q.path); %#ok<AGROW>
@@ -152,7 +164,7 @@ try
         end
     end
     assignin('base', 'cold_public_targets', point);
-    result.public_target_count = numel(ref.retained_public_targets) - numel(skipped_targets);
+    result.public_target_count = numel(target_contract) - numel(skipped_targets);
     result.skipped_replaced_block_targets = skipped_targets;
 
     set_param(model, 'LoadInitialState', 'off', 'SaveTime', 'off', ...
