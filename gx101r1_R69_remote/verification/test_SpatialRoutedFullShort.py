@@ -23,6 +23,7 @@ class SpatialRoutedFullShortTests(unittest.TestCase):
         self.assertIn("if result.physics_completed", text)
         self.assertIn("original_flow_gate_evaluated", text)
         self.assertIn("include_private_endpoint_targets", text)
+        self.assertIn("route_cold_temperature", text)
         self.assertIn("Private endpoint targets must match the selected source-model identity", text)
         self.assertNotIn("setInitialState", text)
 

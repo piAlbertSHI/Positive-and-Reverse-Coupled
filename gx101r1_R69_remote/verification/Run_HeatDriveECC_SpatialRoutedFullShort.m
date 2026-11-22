@@ -1,5 +1,5 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
@@ -10,11 +10,15 @@ if nargin < 11, coordinate_targets = true; end
 if nargin < 12, hydraulic_loss_scale_override = []; end
 if nargin < 13, adapter_targets_json = ''; end
 if nargin < 14, include_private_endpoint_targets = false; end
+if nargin < 15, private_endpoint_temperature_mode = 'c2_inputs'; end
 repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
 candidate_library = char(candidate_library);
 assert(~isfolder(output_root), 'Output root must be fresh.');
 assert(islogical(include_private_endpoint_targets) && isscalar(include_private_endpoint_targets), ...
     'Private endpoint target inclusion must be an explicit logical scalar.');
+private_endpoint_temperature_mode = char(string(private_endpoint_temperature_mode));
+assert(ismember(private_endpoint_temperature_mode, {'c2_inputs', 'route_cold_temperature'}), ...
+    'Unsupported private endpoint temperature mode.');
 verify(c2_inputs, c2_inputs_sha256);
 verify(candidate_library, candidate_library_sha256);
 b = read_json(c2_inputs);
@@ -46,6 +50,7 @@ result.coordinate_targets = coordinate_targets;
 result.hydraulic_loss_scale_override = hydraulic_loss_scale_override;
 result.adapter_targets_json = adapter_targets_json;
 result.include_private_endpoint_targets = include_private_endpoint_targets;
+result.private_endpoint_temperature_mode = private_endpoint_temperature_mode;
 
 old = pwd; oldpath = path;
 cleanup_path = onCleanup(@() restore(old, oldpath)); %#ok<NASGU>
@@ -169,7 +174,8 @@ try
         end
     end
     assignin('base', 'cold_public_targets', point);
-    private_endpoint_targets = build_private_endpoint_targets(b, model, template.sha256, include_private_endpoint_targets);
+    private_endpoint_targets = build_private_endpoint_targets(b, model, template.sha256, ...
+        include_private_endpoint_targets, private_endpoint_temperature_mode);
     for q = private_endpoint_targets(:).'
         point = set(point, q.path, simscape.op.Target(q.value, q.unit, q.priority));
     end
@@ -367,7 +373,7 @@ function value = value_or(map, name, fallback)
 if isKey(map, name), value = map(name); else, value = fallback; end
 end
 
-function records = build_private_endpoint_targets(bundle, model, source_model_sha256, enabled)
+function records = build_private_endpoint_targets(bundle, model, source_model_sha256, enabled, temperature_mode)
 records = struct('path', {}, 'block_path', {}, 'state_name', {}, ...
     'unit', {}, 'value', {}, 'priority', {}, 'source', {});
 if ~enabled, return; end
@@ -395,10 +401,22 @@ for k = 1:numel(bundle.chambers)
         assert(~isempty(idx), 'Missing private connector cold boundary: %s.%s', ...
             relative, state{1});
         row = chamber.cold_PT(idx);
+        value = row.value;
+        source = 'c2_inputs.chambers';
+        if strcmp(state{1}, 'T_I') && strcmp(temperature_mode, 'route_cold_temperature')
+            if contains(relative, 'SHEX')
+                value = numeric_mask([model '/SMA_SHEX_RoutedInventory'], 'cold_temperature', 393.15);
+            elseif contains(relative, 'HHEX')
+                value = numeric_mask([model '/SMA_HHEX_RoutedInventory'], 'cold_temperature', 303.15);
+            else
+                error('Cannot infer route cold temperature for %s.', relative);
+            end
+            source = 'selected_route_cold_temperature_mask';
+        end
         records(end + 1) = struct('path', [relative '/' state{1}], ... %#ok<AGROW>
             'block_path', [model '/' relative], 'state_name', state{1}, ...
-            'unit', char(row.unit), 'value', row.value, ...
-            'priority', char(row.priority), 'source', 'c2_inputs.chambers');
+            'unit', char(row.unit), 'value', value, ...
+            'priority', char(row.priority), 'source', source);
     end
 end
 assert(numel(records) == 8, 'Expected four private connectors with p_I/T_I targets.');
