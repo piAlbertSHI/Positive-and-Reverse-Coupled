@@ -116,6 +116,7 @@ try
     end
     assert(ismember('cold_temperature', copied) && ismember('p_reference', copied));
     set_cell_coordinate_values([model '/Routed'], p_reference, cold_temperature);
+    set_route_hydraulic_loss([model '/Routed'], 1);
 
     simscape.addConnection([model '/Inlet'], 'A', [model '/SMA_ThermalLiquidSettings'], named_port([model '/SMA_ThermalLiquidSettings']));
     simscape.addConnection([model '/Inlet'], 'A', [model '/Solver'], named_port([model '/Solver']));
@@ -255,7 +256,8 @@ end
 function result = internal_inventory_metrics(log, model, nominal_volume, auxiliary_capacity, ...
     auxiliary_reference_temperature, frozen_preload_datum, aggregate)
 cell_volume = nominal_volume / 4;
-rho = []; u = []; temp = []; time = [];
+rho = []; u = []; temp = []; mass_cell = []; energy_cell = []; time = [];
+exact_inventory = true;
 for k = 1:4
     node = simscape.logging.findNode(log, sprintf('%s/Routed/cell_%d', model, k));
     if isempty(node)
@@ -266,6 +268,15 @@ for k = 1:4
     [t_u, v_u] = read_numeric(node, 'u_I');
     [~, v_t] = read_numeric(node, 'T_I');
     [~, v_q, q_unit] = read_numeric(node, 'Q_H');
+    ids = node.childIds;
+    has_exact = any(strcmp(ids, 'stored_mass')) && any(strcmp(ids, 'stored_energy'));
+    exact_inventory = exact_inventory && has_exact;
+    if has_exact
+        [~, v_m, m_unit] = read_numeric(node, 'stored_mass');
+        [~, v_e, e_unit] = read_numeric(node, 'stored_energy');
+        mass_cell(:, k) = v_m(:) * mass_scale(m_unit); %#ok<AGROW>
+        energy_cell(:, k) = v_e(:) * energy_scale(e_unit); %#ok<AGROW>
+    end
     if isempty(time), time = t_rho(:); end
     assert(numel(t_rho) == numel(time) && max(abs(t_rho(:)-time)) < 1e-12);
     assert(numel(t_u) == numel(time));
@@ -278,10 +289,15 @@ mass = sum(rho, 2) * cell_volume;
 fluid_energy_J = sum(rho .* (u * 1000), 2) * cell_volume;
 auxiliary_energy_J = auxiliary_capacity * (mean(temp, 2) - auxiliary_reference_temperature);
 stored_energy = fluid_energy_J + auxiliary_energy_J + frozen_preload_datum;
+if exact_inventory
+    mass = sum(mass_cell, 2);
+    stored_energy = sum(energy_cell, 2) + auxiliary_energy_J + frozen_preload_datum;
+end
     heat_flow_W = sum(q_h, 2) * power_scale(q_unit);
 mass_delta = aggregate.stored_mass.values(:) - mass;
 energy_delta = aggregate.stored_energy.values(:) - stored_energy;
 result = struct('available', true, 'cell_volume_m3', cell_volume, ...
+    'exact_cell_inventory_used', exact_inventory, ...
     'mass_initial_kg', mass(1), 'mass_final_kg', mass(end), ...
     'energy_initial_J', stored_energy(1), 'energy_final_J', stored_energy(end), ...
     'aggregate_minus_internal_mass_initial_kg', mass_delta(1), ...
@@ -303,6 +319,20 @@ else
     scale = 1;
 end
 end
+function scale = mass_scale(unit)
+if strcmpi(strtrim(unit), 'g')
+    scale = 1e-3;
+else
+    scale = 1;
+end
+end
+function scale = energy_scale(unit)
+if strcmpi(strtrim(unit), 'kJ')
+    scale = 1000;
+else
+    scale = 1;
+end
+end
 function value = value_or(map, name, fallback)
 if isKey(map, name), value = map(name); else, value = fallback; end
 end
@@ -316,6 +346,10 @@ for k = 1:4
     if ismember(t_name, names), set_param(block, t_name, num2str(cold_temperature, 17)); end
     if ismember([t_name '_unit'], names), set_param(block, [t_name '_unit'], 'K'); end
 end
+end
+function set_route_hydraulic_loss(block, scale)
+names = get_param(block, 'MaskNames');
+if ismember('hydraulic_loss_scale', names), set_param(block, 'hydraulic_loss_scale', num2str(scale, 17)); end
 end
 function name = named_port(block)
 p = simscape.connectionPortProperties(block); assert(isscalar(p)); name = p.Name;

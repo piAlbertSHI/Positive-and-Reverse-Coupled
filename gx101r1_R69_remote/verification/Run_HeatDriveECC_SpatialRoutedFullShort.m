@@ -1,5 +1,5 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
@@ -7,6 +7,7 @@ if nargin < 8, interface_th_cond_override = []; end
 if nargin < 9, align_thermal_targets = false; end
 if nargin < 10, selected_override = {}; end
 if nargin < 11, coordinate_targets = true; end
+if nargin < 12, hydraulic_loss_scale_override = []; end
 repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
 candidate_library = char(candidate_library);
 assert(~isfolder(output_root), 'Output root must be fresh.');
@@ -38,6 +39,7 @@ result.interface_th_cond_override_W_per_mK = interface_th_cond_override;
 result.align_thermal_targets = align_thermal_targets;
 result.selected_override = selected_override;
 result.coordinate_targets = coordinate_targets;
+result.hydraulic_loss_scale_override = hydraulic_loss_scale_override;
 
 old = pwd; oldpath = path;
 cleanup_path = onCleanup(@() restore(old, oldpath)); %#ok<NASGU>
@@ -95,10 +97,12 @@ try
         [copied, missing] = copy_common_mask_values(old_names, old_values, new_block);
         cell_initial_parameters = apply_cell_initial_parameters(new_block, old_maps{k});
         interface_parameters = apply_interface_override(new_block, interface_th_cond_override);
+        hydraulic_parameters = apply_hydraulic_loss_override(new_block, hydraulic_loss_scale_override);
         records{k} = struct('path', new_block, ...
             'copied_mask_names', {copied}, 'missing_old_mask_names', {missing}, ...
             'cell_initial_parameters', cell_initial_parameters, ...
             'interface_parameters', interface_parameters, ...
+            'hydraulic_parameters', hydraulic_parameters, ...
             'new_source_file', get_param(new_block, 'SourceFile'));
     end
     result.replaced_blocks = records;
@@ -279,6 +283,17 @@ record.value_W_per_mK = override;
 if ismember('interface_th_cond_unit', names)
     set_param(new_block, 'interface_th_cond_unit', 'W/(m*K)');
 end
+end
+
+function record = apply_hydraulic_loss_override(new_block, override)
+record = struct('applied', false, 'value', []);
+if isempty(override), return; end
+names = get_param(new_block, 'MaskNames');
+if ~ismember('hydraulic_loss_scale', names), return; end
+assert(isfinite(override) && override >= 0);
+set_param(new_block, 'hydraulic_loss_scale', num2str(override, 17));
+record.applied = true;
+record.value = override;
 end
 
 function result = inspect_pressure_leaves(log, model, selected)

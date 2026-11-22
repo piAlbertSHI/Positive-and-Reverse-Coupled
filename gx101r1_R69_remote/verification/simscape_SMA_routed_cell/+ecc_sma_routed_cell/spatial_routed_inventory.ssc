@@ -16,6 +16,8 @@ end
 parameters
     nominal_volume = {9.57e-5,'m^3'};
     port_area = {8.04247719318987e-6,'m^2'};
+    compliance = {1.4e-11,'m^3/Pa'};
+    hydraulic_loss_scale = {1,'1'};
     p_reference = {850911,'Pa'};
     cold_temperature = {300,'K'};
     cold_mass = {0.0903,'kg'};
@@ -40,6 +42,7 @@ parameters (Access=private)
     cell_volume = nominal_volume/4;
     cell_length = cell_volume/port_area;
     hydraulic_diameter = sqrt(4*port_area/pi);
+    cell_compliance = compliance;
     cell_mass_initial = cold_mass/4;
     cell_energy_initial = (cold_energy-frozen_preload_datum-auxiliary_capacity*(cold_temperature-auxiliary_reference_temperature))/4;
 end
@@ -62,10 +65,10 @@ annotations
 end
 
 components (ExternalAccess=observe)
-    cell_1=ecc_sma_routed_cell.spatial_chamber_cell(volume=cell_volume,area=port_area,length=cell_length,Dh=hydraulic_diameter,roughness=roughness,convection_length=cell_length,p_initial=cell_p0_1,T_initial=cell_T0_1,mass_initial=cell_mass_initial,energy_initial=cell_energy_initial);
-    cell_2=ecc_sma_routed_cell.spatial_chamber_cell(volume=cell_volume,area=port_area,length=cell_length,Dh=hydraulic_diameter,roughness=roughness,convection_length=cell_length,p_initial=cell_p0_2,T_initial=cell_T0_2,mass_initial=cell_mass_initial,energy_initial=cell_energy_initial);
-    cell_3=ecc_sma_routed_cell.spatial_chamber_cell(volume=cell_volume,area=port_area,length=cell_length,Dh=hydraulic_diameter,roughness=roughness,convection_length=cell_length,p_initial=cell_p0_3,T_initial=cell_T0_3,mass_initial=cell_mass_initial,energy_initial=cell_energy_initial);
-    cell_4=ecc_sma_routed_cell.spatial_chamber_cell(volume=cell_volume,area=port_area,length=cell_length,Dh=hydraulic_diameter,roughness=roughness,convection_length=cell_length,p_initial=cell_p0_4,T_initial=cell_T0_4,mass_initial=cell_mass_initial,energy_initial=cell_energy_initial);
+    cell_1=ecc_sma_routed_cell.spatial_chamber_cell(volume=cell_volume,area=port_area,length=cell_length,Dh=hydraulic_diameter,roughness=roughness,convection_length=cell_length,p_initial=cell_p0_1,T_initial=cell_T0_1,mass_initial=cell_mass_initial,energy_initial=cell_energy_initial,compliance=cell_compliance,wall_scale=1,hydraulic_loss_scale=hydraulic_loss_scale);
+    cell_2=ecc_sma_routed_cell.spatial_chamber_cell(volume=cell_volume,area=port_area,length=cell_length,Dh=hydraulic_diameter,roughness=roughness,convection_length=cell_length,p_initial=cell_p0_2,T_initial=cell_T0_2,mass_initial=cell_mass_initial,energy_initial=cell_energy_initial,compliance=cell_compliance,wall_scale=0,hydraulic_loss_scale=hydraulic_loss_scale);
+    cell_3=ecc_sma_routed_cell.spatial_chamber_cell(volume=cell_volume,area=port_area,length=cell_length,Dh=hydraulic_diameter,roughness=roughness,convection_length=cell_length,p_initial=cell_p0_3,T_initial=cell_T0_3,mass_initial=cell_mass_initial,energy_initial=cell_energy_initial,compliance=cell_compliance,wall_scale=0,hydraulic_loss_scale=hydraulic_loss_scale);
+    cell_4=ecc_sma_routed_cell.spatial_chamber_cell(volume=cell_volume,area=port_area,length=cell_length,Dh=hydraulic_diameter,roughness=roughness,convection_length=cell_length,p_initial=cell_p0_4,T_initial=cell_T0_4,mass_initial=cell_mass_initial,energy_initial=cell_energy_initial,compliance=cell_compliance,wall_scale=0,hydraulic_loss_scale=hydraulic_loss_scale);
     h_link_1=foundation.thermal.elements.conduction(area=interface_area,th_cond=interface_th_cond);
     h_link_2=foundation.thermal.elements.conduction(area=interface_area,th_cond=interface_th_cond);
     h_link_3=foundation.thermal.elements.conduction(area=interface_area,th_cond=interface_th_cond);
