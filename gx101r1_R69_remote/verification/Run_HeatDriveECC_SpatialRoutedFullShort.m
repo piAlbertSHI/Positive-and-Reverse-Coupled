@@ -1,0 +1,256 @@
+function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root)
+% Run one fresh full-model structural short segment with spatial routed blocks.
+% This is a diagnostic probe: it never imports private state or writes an OP.
+assert(strcmp(version('-release'), '2025b'));
+repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
+candidate_library = char(candidate_library);
+assert(~isfolder(output_root), 'Output root must be fresh.');
+verify(c2_inputs, c2_inputs_sha256);
+verify(candidate_library, candidate_library_sha256);
+b = read_json(c2_inputs);
+template = b.staged_model;
+verify(template.path, template.sha256);
+mkdir(output_root);
+
+result = struct('schema', 'ecc_sma_spatial_routed_full_short_v1', ...
+    'c2_inputs', struct('path', c2_inputs, 'sha256', file_hash(c2_inputs)), ...
+    'template_model', struct('path', template.path, 'sha256', template.sha256), ...
+    'candidate_library', struct('path', candidate_library, 'sha256', file_hash(candidate_library)), ...
+    'window_s', [0 0.2], 'simulation_calls', 0, ...
+    'physical_time_advanced', false, 'state_imported', false, ...
+    'operating_point_written', false, 'compile_completed', false, ...
+    'physics_completed', false, 'candidate_binding_complete', false, ...
+    'original_controller_unchanged', false, ...
+    'production_recovery_allowed', false, 'restart_eligible', false, ...
+    'table4_eligible', false, 'failure', '');
+
+old = pwd; oldpath = path;
+cleanup_path = onCleanup(@() restore(old, oldpath)); %#ok<NASGU>
+addpath(repo, fullfile(repo, 'verification'));
+gen = Simulink.fileGenControl('getConfig');
+cleanup_gen = onCleanup(@() Simulink.fileGenControl('setConfig', 'config', gen)); %#ok<NASGU>
+Simulink.fileGenControl('set', 'CacheFolder', fullfile(output_root, 'cache'), ...
+    'CodeGenFolder', fullfile(output_root, 'codegen'), 'createDir', true);
+
+model = 'heatdrive_ecc_coupled_se21';
+target = fullfile(output_root, [model '.slx']);
+out = [];
+try
+    s = read_json(b.program.path);
+    ref = read_json(b.reference.path);
+    load_library(b.routed_library);
+    load_library(b.staged_library);
+    addpath(fileparts(candidate_library), '-begin');
+    load_system(candidate_library);
+    [~, candidate_lib] = fileparts(candidate_library);
+    candidate = find_system(candidate_lib, 'SearchDepth', 1, ...
+        'BlockType', 'SimscapeBlock', ...
+        'SourceFile', 'ecc_sma_routed_spatial.spatial_routed_inventory');
+    assert(isscalar(candidate), 'Candidate spatial routed block was not found.');
+
+    copyfile(template.path, target);
+    verify(target, template.sha256);
+    Load_HeatDriveECC_SMARoutedRuntime(fullfile(repo, 'verification'), s, ref, target, output_root);
+    load_system(target);
+    cleanup_model = onCleanup(@() close_system(model, 0)); %#ok<NASGU>
+    assert(strcmpi(get_param(model, 'FileName'), ...
+        char(java.io.File(target).getCanonicalPath())));
+    result.model_path = target;
+    result.model_sha256_before_binding = file_hash(target);
+    pump_path = [model '/SMA Pressure Source (TL)'];
+    controller_power_spec_before = get_param(pump_path, 'power_spec');
+    controller_commands_before = Read_HeatDriveECC_SMARoutedCommands(model, ...
+        ref.two_cycle_program.existing_input_horizons_s);
+
+    selected = {'SMA_SHEX_RoutedInventory', 'SMA_HHEX_RoutedInventory'};
+    records = cell(1, numel(selected));
+    old_maps = cell(1, numel(selected));
+    for k = 1:numel(selected)
+        old_block = [model '/' selected{k}];
+        old_names = get_param(old_block, 'MaskNames');
+        old_values = get_param(old_block, 'MaskValues');
+        old_maps{k} = containers.Map(old_names, old_values);
+        replace_block(model, 'Name', selected{k}, candidate{1}, 'noprompt');
+        new_block = [model '/' selected{k}];
+        [copied, missing] = copy_common_mask_values(old_names, old_values, new_block);
+        records{k} = struct('path', new_block, ...
+            'copied_mask_names', {copied}, 'missing_old_mask_names', {missing}, ...
+            'new_source_file', get_param(new_block, 'SourceFile'));
+    end
+    result.replaced_blocks = records;
+    result.candidate_binding_complete = true;
+
+    point = simscape.op.OperatingPoint;
+    skipped_targets = {};
+    selected_paths = cellfun(@(name) [model '/' name], selected, 'UniformOutput', false);
+    for q = ref.retained_public_targets(:).'
+        block_path = char(q.block_path);
+        if any(strcmp(block_path, selected_paths))
+            skipped_targets{end+1} = char(q.path); %#ok<AGROW>
+            continue
+        end
+        point = set(point, q.path, simscape.op.Target(q.value, q.unit, q.priority));
+    end
+    assignin('base', 'cold_public_targets', point);
+    result.public_target_count = numel(ref.retained_public_targets) - numel(skipped_targets);
+    result.skipped_replaced_block_targets = skipped_targets;
+
+    set_param(model, 'LoadInitialState', 'off', 'SaveTime', 'off', ...
+        'SaveState', 'off', 'SaveFinalState', 'off', 'SaveOperatingPoint', 'off', ...
+        'StartTime', '0', 'StopTime', '0.2', 'ReturnWorkspaceOutputs', 'on', ...
+        'SimscapeUseOperatingPoints', 'on', 'SimscapeOperatingPoint', 'cold_public_targets', ...
+        'SimscapeLogType', 'all', 'SimscapeLogName', 'simlog', ...
+        'SimscapeLogLimitData', 'off', 'SimscapeLogToSDI', 'off');
+    controller_commands_after = Read_HeatDriveECC_SMARoutedCommands(model, ...
+        ref.two_cycle_program.existing_input_horizons_s);
+    result.original_controller_unchanged = ...
+        strcmp(get_param(pump_path, 'power_spec'), controller_power_spec_before) && ...
+        isequaln(controller_commands_after, controller_commands_before);
+    result.controller_command_snapshot = controller_commands_after;
+
+    set_param(model, 'SimulationCommand', 'update');
+    result.compile_completed = true;
+    save_system(model, target);
+    result.target_model = struct('path', target, 'sha256', file_hash(target));
+
+    HeatDriveECC_ObserverContext('register', model, fullfile(output_root, 'solver_time.json'));
+    observer_cleanup = onCleanup(@() HeatDriveECC_ObserverContext('clear', model)); %#ok<NASGU>
+    input = Simulink.SimulationInput(model).setVariable('cold_public_targets', point) ...
+        .setModelParameter('CaptureErrors', 'on', 'StopTime', '0.2');
+    result.simulation_calls = 1;
+    fprintf('SCIENTIFIC_SEGMENT_START full_spatial_routed_short=0..0.2\n');
+    timer = tic;
+    out = sim(input);
+    result.sim_wall_s = toc(timer);
+    result.solver_event = out.SimulationMetadata.ExecutionInfo.StopEvent;
+    result.sim_error = out.ErrorMessage;
+    result.physics_completed = strcmp(result.solver_event, 'ReachedStopTime') && isempty(result.sim_error);
+
+    result.routed_ledgers = struct();
+    result.internal_flow_probes = struct();
+    result.aggregate_diagnostic = struct();
+    result.pressure_probes = struct();
+    if result.physics_completed
+        assert(isprop(out, 'simlog'), 'Physics completed but Simscape log is missing.');
+        for k = 1:numel(selected)
+            path_name = [model '/' selected{k}];
+            node = simscape.logging.findNode(out.simlog, path_name);
+            assert(~isempty(node), 'Missing candidate log node: %s', path_name);
+            aggregate = struct('stored_mass', read_series(node, 'stored_mass'), ...
+                'stored_energy', read_series(node, 'stored_energy'));
+            aux_capacity = numeric_mask(path_name, 'auxiliary_capacity', 0);
+            aux_reference = numeric_mask(path_name, 'auxiliary_reference_temperature', ...
+                numeric_mask(path_name, 'cold_temperature', 300));
+            preload = numeric_mask(path_name, 'frozen_preload_datum', 0);
+            volume = numeric_mask(path_name, 'nominal_volume', 0);
+            assert(volume > 0, 'Missing candidate nominal volume: %s', path_name);
+            ledger = Extract_HeatDriveECC_SpatialRoutedInternalLedger(out.simlog, path_name, ...
+                volume, aux_capacity, aux_reference, preload, aggregate);
+            flow = inspect_flow_leaves(out.simlog, path_name);
+            key = matlab.lang.makeValidName(selected{k});
+            result.routed_ledgers.(key) = ledger;
+            result.internal_flow_probes.(key) = flow;
+            result.aggregate_diagnostic.(key) = aggregate;
+        end
+        result.pressure_probes = inspect_pressure_leaves(out.simlog, model, selected);
+        result.physical_time_advanced = any(structfun( ...
+            @(x) x.sample_count > 1 && x.time_s(end) > 0, result.routed_ledgers));
+    else
+        result.rejected_diagnostic = true;
+        result.rejection_reason = 'Full-model short segment did not reach the requested stop time.';
+        result.original_flow_gate_evaluated = false;
+        result.original_flow_gate_reason = ...
+            'The structural probe failed before a steady flow window; no flow claim is released.';
+    end
+    result.original_flow_gate_evaluated = false;
+    result.original_flow_gate_reason = ...
+        'The 0.2 s structural probe is not a steady flow-window test; no flow claim is released.';
+catch err
+    result.failure = getReport(err, 'extended', 'hyperlinks', 'off');
+    try, bdclose('all'); catch, end
+end
+
+write_json(fullfile(output_root, 'execution.json'), result);
+fprintf('FINAL_JSON=%s\n', jsonencode(struct('path', fullfile(output_root, 'execution.json'), ...
+    'sha256', file_hash(fullfile(output_root, 'execution.json')), ...
+    'completed', result.physics_completed, 'failure', result.failure)));
+end
+
+function [copied, missing] = copy_common_mask_values(old_names, old_values, new_block)
+old = containers.Map(old_names, old_values);
+new_names = get_param(new_block, 'MaskNames');
+copied = {}; missing = {};
+for k = 1:numel(old_names)
+    name = old_names{k};
+    if ismember(name, {'ComponentPath','ComponentVariants','ComponentVariantNames','ClassName','SchemaVersion'}), continue; end
+    if ~ismember(name, new_names)
+        missing{end+1} = name; %#ok<AGROW>
+        continue
+    end
+    try
+        set_param(new_block, name, old(name));
+        copied{end+1} = name; %#ok<AGROW>
+    catch
+        missing{end+1} = name; %#ok<AGROW>
+    end
+end
+end
+
+function result = inspect_pressure_leaves(log, model, selected)
+result = struct();
+for k = 1:numel(selected)
+    path_name = [model '/' selected{k}];
+    node = simscape.logging.findNode(log, path_name);
+    key = matlab.lang.makeValidName(selected{k});
+    result.(key) = struct('p_A', read_series(node, 'p_A'), 'p_B', read_series(node, 'p_B'));
+end
+end
+
+function result = inspect_flow_leaves(log, path_name)
+result = struct('cells', struct(), 'min_abs_mdot_A_kg_s', inf, ...
+    'max_abs_mdot_A_kg_s', 0, 'min_abs_mdot_B_kg_s', inf, ...
+    'max_abs_mdot_B_kg_s', 0, 'nonzero_flow_observed', false);
+for k = 1:4
+    node = simscape.logging.findNode(log, sprintf('%s/cell_%d', path_name, k));
+    assert(~isempty(node), 'Missing candidate cell log node: %s/cell_%d', path_name, k);
+    a = read_series(node, 'mdot_A'); b = read_series(node, 'mdot_B');
+    result.cells.(sprintf('cell_%d', k)) = struct('mdot_A', a, 'mdot_B', b);
+    result.min_abs_mdot_A_kg_s = min(result.min_abs_mdot_A_kg_s, min(abs(a.values)));
+    result.max_abs_mdot_A_kg_s = max(result.max_abs_mdot_A_kg_s, max(abs(a.values)));
+    result.min_abs_mdot_B_kg_s = min(result.min_abs_mdot_B_kg_s, min(abs(b.values)));
+    result.max_abs_mdot_B_kg_s = max(result.max_abs_mdot_B_kg_s, max(abs(b.values)));
+    result.nonzero_flow_observed = result.nonzero_flow_observed || any(abs(a.values) > 0) || any(abs(b.values) > 0);
+end
+end
+
+function result = read_series(node, key)
+[t, v, u] = Read_HeatDriveECC_NativeSeries(node.child(key));
+assert(~isempty(t) && ~isempty(v), 'Empty log leaf: %s', key);
+result = struct('unit', u, 'time_s', t(:), 'values', v(:), ...
+    'initial', v(1), 'final', v(end), 'min', min(v), 'max', max(v), ...
+    'sample_count', numel(v));
+end
+
+function value = numeric_mask(block, name, fallback)
+names = get_param(block, 'MaskNames');
+if ~ismember(name, names), value = fallback; return; end
+raw = get_param(block, name);
+value = str2double(raw);
+assert(isfinite(value), 'Non-numeric mask value for %s.%s', block, name);
+end
+
+function r = read_json(path), r = jsondecode(fileread(path)); end
+function load_library(ref), verify(ref.path, ref.sha256); addpath(fileparts(ref.path), '-begin'); load_system(ref.path); end
+function verify(path, digest), assert(strcmp(file_hash(path), upper(char(digest))), 'Changed input: %s', path); end
+function h = file_hash(path)
+f = fopen(path, 'rb'); assert(f >= 0, 'Cannot open %s', path); cleanup = onCleanup(@() fclose(f));
+d = java.security.MessageDigest.getInstance('SHA-256');
+while ~feof(f), d.update(fread(f, 1048576, '*uint8')); end
+h = upper(reshape(dec2hex(typecast(d.digest(), 'uint8'), 2).', 1, [])); clear cleanup
+end
+function write_json(path, value)
+f = fopen(path, 'w', 'n', 'UTF-8'); assert(f >= 0); cleanup = onCleanup(@() fclose(f));
+fprintf(f, '%s\n', jsonencode(value, 'PrettyPrint', true)); clear cleanup
+end
+function restore(old, oldpath), cd(old); path(oldpath); end
