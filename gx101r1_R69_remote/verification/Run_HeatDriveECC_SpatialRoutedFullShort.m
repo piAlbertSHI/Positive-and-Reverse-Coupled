@@ -1,5 +1,5 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode, private_endpoint_inventory_json)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
@@ -11,6 +11,7 @@ if nargin < 12, hydraulic_loss_scale_override = []; end
 if nargin < 13, adapter_targets_json = ''; end
 if nargin < 14, include_private_endpoint_targets = false; end
 if nargin < 15, private_endpoint_temperature_mode = 'c2_inputs'; end
+if nargin < 16, private_endpoint_inventory_json = ''; end
 repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
 candidate_library = char(candidate_library);
 assert(~isfolder(output_root), 'Output root must be fresh.');
@@ -19,6 +20,9 @@ assert(islogical(include_private_endpoint_targets) && isscalar(include_private_e
 private_endpoint_temperature_mode = char(string(private_endpoint_temperature_mode));
 assert(ismember(private_endpoint_temperature_mode, {'c2_inputs', 'route_cold_temperature'}), ...
     'Unsupported private endpoint temperature mode.');
+private_endpoint_inventory_json = char(string(private_endpoint_inventory_json));
+assert(isempty(private_endpoint_inventory_json) || include_private_endpoint_targets, ...
+    'Private endpoint inventory requires private endpoint targets.');
 verify(c2_inputs, c2_inputs_sha256);
 verify(candidate_library, candidate_library_sha256);
 b = read_json(c2_inputs);
@@ -51,6 +55,7 @@ result.hydraulic_loss_scale_override = hydraulic_loss_scale_override;
 result.adapter_targets_json = adapter_targets_json;
 result.include_private_endpoint_targets = include_private_endpoint_targets;
 result.private_endpoint_temperature_mode = private_endpoint_temperature_mode;
+result.private_endpoint_inventory_json = private_endpoint_inventory_json;
 
 old = pwd; oldpath = path;
 cleanup_path = onCleanup(@() restore(old, oldpath)); %#ok<NASGU>
@@ -179,11 +184,18 @@ try
     for q = private_endpoint_targets(:).'
         point = set(point, q.path, simscape.op.Target(q.value, q.unit, q.priority));
     end
+    private_endpoint_inventory_targets = build_private_endpoint_inventory_targets( ...
+        private_endpoint_inventory_json, model, template.sha256);
+    for q = private_endpoint_inventory_targets(:).'
+        point = set(point, q.path, simscape.op.Target(q.value, q.unit, q.priority));
+    end
     assignin('base', 'cold_public_targets', point);
     result.public_target_count = numel(target_contract) - numel(skipped_targets);
     result.skipped_replaced_block_targets = skipped_targets;
     result.private_endpoint_target_count = numel(private_endpoint_targets);
     result.private_endpoint_targets = private_endpoint_targets;
+    result.private_endpoint_inventory_target_count = numel(private_endpoint_inventory_targets);
+    result.private_endpoint_inventory_targets = private_endpoint_inventory_targets;
 
     set_param(model, 'LoadInitialState', 'off', 'SaveTime', 'off', ...
         'SaveState', 'off', 'SaveFinalState', 'off', 'SaveOperatingPoint', 'off', ...
@@ -420,6 +432,31 @@ for k = 1:numel(bundle.chambers)
     end
 end
 assert(numel(records) == 8, 'Expected four private connectors with p_I/T_I targets.');
+end
+
+function records = build_private_endpoint_inventory_targets(path, model, source_model_sha256)
+records = struct('path', {}, 'block_path', {}, 'state_name', {}, ...
+    'unit', {}, 'value', {}, 'priority', {}, 'source', {});
+if isempty(path), return; end
+contract = read_json(path);
+assert(strcmp(char(contract.schema), 'ecc_sma_private_connector_MU_cold_targets_v1') && ...
+    strcmpi(char(contract.source_model_sha256), char(source_model_sha256)) && ...
+    ~contract.state_values_modified && ~contract.model_operating_point_imported && ...
+    contract.simulation_calls == 0 && ~contract.production_recovery_allowed, ...
+    'Private endpoint inventory package is not an admissible fresh diagnostic contract.');
+for k = 1:numel(contract.targets)
+    q = contract.targets(k);
+    relative = char(q.path);
+    assert(startsWith(relative, 'SMA_Pump') && contains(relative, 'PrivateConnector/'), ...
+        'Unexpected private endpoint inventory target path.');
+    assert(ismember(char(q.state_name), {'stored_mass', 'stored_energy'}) && ...
+        isfinite(q.value) && q.value > 0, 'Invalid private endpoint inventory target.');
+    records(end + 1) = struct('path', relative, ... %#ok<AGROW>
+        'block_path', [model '/' strrep(char(q.block_path), 'heatdrive_ecc_coupled_se21/', '')], ...
+        'state_name', char(q.state_name), 'unit', char(q.unit), 'value', q.value, ...
+        'priority', char(q.priority), 'source', char(q.source));
+end
+assert(numel(records) == 8, 'Expected eight private connector M/U targets.');
 end
 
 function r = read_json(path), r = jsondecode(fileread(path)); end
