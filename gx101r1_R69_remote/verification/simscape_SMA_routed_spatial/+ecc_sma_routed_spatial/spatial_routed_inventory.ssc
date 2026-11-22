@@ -25,6 +25,10 @@ parameters
     cold_temperature = {300, 'K'};
     cold_mass = {0.0903, 'kg'};
     cold_energy = {45500, 'J'};
+    compliance = {1.4e-11, 'm^3/Pa'};
+    auxiliary_reference_temperature = {300, 'K'};
+    auxiliary_capacity = {0, 'J/K'};
+    frozen_preload_datum = {0, 'J'};
     roughness = {15e-6, 'm'};
     Re_lam = {2000, '1'};
     Re_tur = {4000, '1'};
@@ -63,6 +67,8 @@ variables
     fluid_energy = {45500, 'J'};
     mass_offset = {0, 'kg'};
     energy_offset = {0, 'J'};
+    auxiliary_energy = {0, 'J'};
+    wall_load_energy = {0, 'J'};
     stored_energy = {45500, 'J'};
 end
 
@@ -140,7 +146,9 @@ equations
     energy_4 == mass_4*u_4;
     stored_mass == mass_1+mass_2+mass_3+mass_4;
     fluid_energy == energy_1+energy_2+energy_3+energy_4;
-    stored_energy == fluid_energy;
+    auxiliary_energy == auxiliary_capacity*((T_1+T_2+T_3+T_4)/4-auxiliary_reference_temperature);
+    wall_load_energy == 0;
+    stored_energy == fluid_energy+auxiliary_energy+wall_load_energy+frozen_preload_datum;
     mass_offset == stored_mass-cold_mass;
     energy_offset == stored_energy-cold_energy;
 end
