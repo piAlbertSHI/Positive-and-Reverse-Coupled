@@ -87,6 +87,7 @@ try
 
     selected = {'SMA_SHEX_RoutedInventory', 'SMA_HHEX_RoutedInventory'};
     if ~isempty(selected_override), selected = selected_override; end
+    if isscalar(selected) && strcmp(selected{1}, '__none__'), selected = {}; end
     records = cell(1, numel(selected));
     old_maps = cell(1, numel(selected));
     for k = 1:numel(selected)
