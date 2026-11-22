@@ -17,6 +17,11 @@ class SpatialRoutedCellLibraryPreflightTests(unittest.TestCase):
         self.assertEqual(route.count('foundation.thermal.elements.conduction('), 4)
         self.assertIn('connect(h_link_1.B,cell_1.H)', route)
         self.assertIn('der(stored_energy)', cell)
+        self.assertIn('mass_initial', cell)
+        self.assertIn('energy_initial', cell)
+        self.assertIn('Q_H == heat_transfer_coeff*(H.T-T_I)', cell)
+        self.assertIn('cell_mass_initial', route)
+        self.assertIn('cell_energy_initial', route)
         self.assertIn("'simulation_calls',0", runner.replace(' ', ''))
         self.assertIn("'production_recovery_allowed',false", runner.replace(' ', ''))
 

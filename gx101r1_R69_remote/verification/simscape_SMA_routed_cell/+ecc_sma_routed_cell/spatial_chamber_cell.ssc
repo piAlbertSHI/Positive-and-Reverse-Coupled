@@ -18,15 +18,18 @@ parameters
     convection_length = {0.05, 'm'};
     p_initial = {850911, 'Pa'};
     T_initial = {300, 'K'};
+    mass_initial = {0.0225, 'kg'};
+    energy_initial = {11000, 'J'};
+    heat_transfer_coeff = {1000, 'W/K'};
 end
 
 variables
     p_I = {value=p_initial, priority=priority.low};
-    T_I = {value=T_initial, priority=priority.high};
+    T_I = {value=T_initial, priority=priority.low};
     rho_I = {1000, 'kg/m^3'};
     u_I = {100, 'kJ/kg'};
-    stored_mass = {0.0225, 'kg'};
-    stored_energy = {11000, 'J'};
+    stored_mass = {value=mass_initial, priority=priority.high};
+    stored_energy = {value=energy_initial, priority=priority.high};
 end
 
 variables (Access=protected)
@@ -60,9 +63,10 @@ end
 equations
     assert(volume>0 && area>0 && length>0 && Dh>0 && roughness>0);
     assert(friction_scale>=0 && convection_length>0);
+    assert(heat_transfer_coeff>0);
     A.p-p_I == pressure_loss_A;
     B.p-p_I == pressure_loss_B;
-    H.T == T_I;
+    Q_H == heat_transfer_coeff*(H.T-T_I);
     rho_I == tablelookup(A.T_TLU,A.p_TLU,A.rho_TLU,T_I,p_I,interpolation=linear,extrapolation=linear);
     u_I == tablelookup(A.T_TLU,A.p_TLU,A.u_TLU,T_I,p_I,interpolation=linear,extrapolation=linear);
     stored_mass == volume*rho_I;

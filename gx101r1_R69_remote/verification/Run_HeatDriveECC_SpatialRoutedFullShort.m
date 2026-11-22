@@ -1,9 +1,12 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
 if nargin < 8, interface_th_cond_override = []; end
+if nargin < 9, align_thermal_targets = false; end
+if nargin < 10, selected_override = {}; end
+if nargin < 11, coordinate_targets = true; end
 repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
 candidate_library = char(candidate_library);
 assert(~isfolder(output_root), 'Output root must be fresh.');
@@ -32,6 +35,9 @@ result = struct('schema', 'ecc_sma_spatial_routed_full_short_v1', ...
     'production_recovery_allowed', false, 'restart_eligible', false, ...
     'table4_eligible', false, 'failure', '');
 result.interface_th_cond_override_W_per_mK = interface_th_cond_override;
+result.align_thermal_targets = align_thermal_targets;
+result.selected_override = selected_override;
+result.coordinate_targets = coordinate_targets;
 
 old = pwd; oldpath = path;
 cleanup_path = onCleanup(@() restore(old, oldpath)); %#ok<NASGU>
@@ -76,6 +82,7 @@ try
         ref.two_cycle_program.existing_input_horizons_s);
 
     selected = {'SMA_SHEX_RoutedInventory', 'SMA_HHEX_RoutedInventory'};
+    if ~isempty(selected_override), selected = selected_override; end
     records = cell(1, numel(selected));
     old_maps = cell(1, numel(selected));
     for k = 1:numel(selected)
@@ -101,13 +108,27 @@ try
     skipped_targets = {};
     selected_paths = cellfun(@(name) [model '/' name], selected, 'UniformOutput', false);
     result.spatial_cell_initial_targets = struct();
+    result.thermal_target_alignment = struct('enabled', align_thermal_targets, 'count', 0, 'paths', {{}});
+    shex_cold_temperature = numeric_mask([model '/SMA_SHEX_RoutedInventory'], 'cold_temperature', 393.15);
+    hhex_cold_temperature = numeric_mask([model '/SMA_HHEX_RoutedInventory'], 'cold_temperature', 303.15);
     for q = ref.retained_public_targets(:).'
         block_path = char(q.block_path);
         if any(strcmp(block_path, selected_paths))
             skipped_targets{end+1} = char(q.path); %#ok<AGROW>
             continue
         end
-        point = set(point, q.path, simscape.op.Target(q.value, q.unit, q.priority));
+        target_value = q.value;
+        if align_thermal_targets && strcmp(char(q.state_name), 'T') && ...
+                contains(char(q.path), 'HotSinkMass/T') && strcmp(char(q.unit), 'K')
+            if q.value > 350
+                target_value = shex_cold_temperature;
+            else
+                target_value = hhex_cold_temperature;
+            end
+            result.thermal_target_alignment.count = result.thermal_target_alignment.count + 1;
+            result.thermal_target_alignment.paths{end+1} = char(q.path); %#ok<AGROW>
+        end
+        point = set(point, q.path, simscape.op.Target(target_value, q.unit, q.priority));
     end
     for k = 1:numel(selected)
         block = selected_paths{k};
@@ -116,12 +137,14 @@ try
         key = matlab.lang.makeValidName(selected{k});
         result.spatial_cell_initial_targets.(key) = struct( ...
             'p_reference_Pa', p_reference, 'cold_temperature_K', cold_temperature, ...
-            'cells', 4, 'public_contract', true);
-        for cell_index = 1:4
-            point = set(point, sprintf('%s/cell_%d/p_I', selected{k}, cell_index), ...
-                simscape.op.Target(p_reference, 'Pa', 'Low'));
-            point = set(point, sprintf('%s/cell_%d/T_I', selected{k}, cell_index), ...
-                simscape.op.Target(cold_temperature, 'K', 'High'));
+            'cells', 4, 'public_contract', true, 'explicit_coordinate_targets', coordinate_targets);
+        if coordinate_targets
+            for cell_index = 1:4
+                point = set(point, sprintf('%s/cell_%d/p_I', selected{k}, cell_index), ...
+                    simscape.op.Target(p_reference, 'Pa', 'Low'));
+                point = set(point, sprintf('%s/cell_%d/T_I', selected{k}, cell_index), ...
+                    simscape.op.Target(cold_temperature, 'K', 'High'));
+            end
         end
     end
     assignin('base', 'cold_public_targets', point);
