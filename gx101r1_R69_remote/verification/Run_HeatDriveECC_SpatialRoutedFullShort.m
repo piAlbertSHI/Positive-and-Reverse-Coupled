@@ -1,5 +1,5 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
@@ -10,6 +10,11 @@ verify(c2_inputs, c2_inputs_sha256);
 verify(candidate_library, candidate_library_sha256);
 b = read_json(c2_inputs);
 template = b.staged_model;
+selected_template = 'staged_model';
+if nargin >= 7 && strcmpi(char(template_selector), 'source_model')
+    template = b.source_model;
+    selected_template = 'source_model';
+end
 verify(template.path, template.sha256);
 mkdir(output_root);
 
@@ -17,6 +22,7 @@ result = struct('schema', 'ecc_sma_spatial_routed_full_short_v1', ...
     'c2_inputs', struct('path', c2_inputs, 'sha256', file_hash(c2_inputs)), ...
     'template_model', struct('path', template.path, 'sha256', template.sha256), ...
     'candidate_library', struct('path', candidate_library, 'sha256', file_hash(candidate_library)), ...
+    'template_selector', selected_template, ...
     'window_s', [0 0.2], 'simulation_calls', 0, ...
     'physical_time_advanced', false, 'state_imported', false, ...
     'operating_point_written', false, 'compile_completed', false, ...
@@ -74,8 +80,10 @@ try
         replace_block(model, 'Name', selected{k}, candidate{1}, 'noprompt');
         new_block = [model '/' selected{k}];
         [copied, missing] = copy_common_mask_values(old_names, old_values, new_block);
+        cell_initial_parameters = apply_cell_initial_parameters(new_block, old_maps{k});
         records{k} = struct('path', new_block, ...
             'copied_mask_names', {copied}, 'missing_old_mask_names', {missing}, ...
+            'cell_initial_parameters', cell_initial_parameters, ...
             'new_source_file', get_param(new_block, 'SourceFile'));
     end
     result.replaced_blocks = records;
@@ -84,6 +92,7 @@ try
     point = simscape.op.OperatingPoint;
     skipped_targets = {};
     selected_paths = cellfun(@(name) [model '/' name], selected, 'UniformOutput', false);
+    result.spatial_cell_initial_targets = struct();
     for q = ref.retained_public_targets(:).'
         block_path = char(q.block_path);
         if any(strcmp(block_path, selected_paths))
@@ -91,6 +100,21 @@ try
             continue
         end
         point = set(point, q.path, simscape.op.Target(q.value, q.unit, q.priority));
+    end
+    for k = 1:numel(selected)
+        block = selected_paths{k};
+        p_reference = numeric_mask(block, 'p_reference', 850911);
+        cold_temperature = numeric_mask(block, 'cold_temperature', 300);
+        key = matlab.lang.makeValidName(selected{k});
+        result.spatial_cell_initial_targets.(key) = struct( ...
+            'p_reference_Pa', p_reference, 'cold_temperature_K', cold_temperature, ...
+            'cells', 4, 'public_contract', true);
+        for cell_index = 1:4
+            point = set(point, sprintf('%s/cell_%d/p_I', selected{k}, cell_index), ...
+                simscape.op.Target(p_reference, 'Pa', 'Low'));
+            point = set(point, sprintf('%s/cell_%d/T_I', selected{k}, cell_index), ...
+                simscape.op.Target(cold_temperature, 'K', 'High'));
+        end
     end
     assignin('base', 'cold_public_targets', point);
     result.public_target_count = numel(ref.retained_public_targets) - numel(skipped_targets);
@@ -197,6 +221,21 @@ for k = 1:numel(old_names)
 end
 end
 
+function record = apply_cell_initial_parameters(new_block, old_map)
+p_reference = str2double(value_or(old_map, 'p_reference', '850911'));
+cold_temperature = str2double(value_or(old_map, 'cold_temperature', '300'));
+assert(isfinite(p_reference) && isfinite(cold_temperature));
+record = struct('p_reference_Pa', p_reference, 'cold_temperature_K', cold_temperature, 'cell_count', 4);
+for k = 1:4
+    p_name = sprintf('cell_p0_%d', k);
+    t_name = sprintf('cell_T0_%d', k);
+    assert(ismember(p_name, get_param(new_block, 'MaskNames')) && ...
+        ismember(t_name, get_param(new_block, 'MaskNames')));
+    set_param(new_block, p_name, num2str(p_reference, 17));
+    set_param(new_block, t_name, num2str(cold_temperature, 17));
+end
+end
+
 function result = inspect_pressure_leaves(log, model, selected)
 result = struct();
 for k = 1:numel(selected)
@@ -238,6 +277,10 @@ if ~ismember(name, names), value = fallback; return; end
 raw = get_param(block, name);
 value = str2double(raw);
 assert(isfinite(value), 'Non-numeric mask value for %s.%s', block, name);
+end
+
+function value = value_or(map, name, fallback)
+if isKey(map, name), value = map(name); else, value = fallback; end
 end
 
 function r = read_json(path), r = jsondecode(fileread(path)); end

@@ -13,7 +13,10 @@ class SpatialRoutedLibraryPreflightTests(unittest.TestCase):
         self.assertEqual(text.count('foundation.thermal_liquid.elements.pipe('), 4)
         self.assertIn('connect(cell_1.B, cell_2.A)', text)
         self.assertIn('connect(cell_4.B, B)', text)
-        self.assertIn('T0 = cold_temperature', text)
+        self.assertIn('T0 = cell_T0_1', text)
+        for index in range(1, 5):
+            self.assertIn(f'cell_p0_{index}', text)
+            self.assertIn(f'cell_T0_{index}', text)
         self.assertIn('[A,H] : Side = left;', text)
         self.assertIn('B : Side = right;', text)
         self.assertIn('cold_temperature = {300,', text)
