@@ -1,0 +1,81 @@
+component spatial_routed_inventory
+% Spatial routed inventory candidate built from standard thermal-liquid pipes.
+% The four cells retain separate pressure/temperature states through the
+% standard Pipe (TL) dynamics; this file is a compile-only structural
+% candidate and is not a production-model replacement.
+
+nodes
+    A = foundation.thermal_liquid.thermal_liquid;
+    B = foundation.thermal_liquid.thermal_liquid;
+    H = foundation.thermal.thermal;
+end
+
+parameters
+    nominal_volume = {9.57e-5, 'm^3'};
+    port_area = {8.04247719318987e-6, 'm^2'};
+    p_reference = {850911, 'Pa'};
+    cold_temperature = {393.15, 'K'};
+    cold_mass = {0.0903, 'kg'};
+    cold_energy = {45500, 'J'};
+    roughness = {15e-6, 'm'};
+    Re_lam = {2000, '1'};
+    Re_tur = {4000, '1'};
+    shape_factor = {64, '1'};
+    Nu_lam = {3.66, '1'};
+end
+
+parameters (Access = private)
+    cell_volume = nominal_volume/4;
+    cell_length = cell_volume/port_area;
+    hydraulic_diameter = sqrt(4*port_area/pi);
+end
+
+equations
+    assert(nominal_volume > 0 && port_area > 0 && p_reference > 0)
+    assert(cold_mass > 0 && cold_energy > 0)
+    assert(roughness > 0 && Re_lam > 1 && Re_tur > Re_lam)
+end
+
+% The standalone library uses a legal default-table temperature. The
+% production model must rebind the initial state under its own
+% SMA_ThermalLiquidSettings table before any physical run.
+components (ExternalAccess = none)
+    cell_1 = foundation.thermal_liquid.elements.pipe( ...
+        length = cell_length, area = port_area, Dh = hydraulic_diameter, ...
+        length_add = 0, roughness = roughness, Re_lam = Re_lam, ...
+        Re_tur = Re_tur, shape_factor = shape_factor, Nu_lam = Nu_lam, ...
+        dynamic_compressibility = true, inertia = false, ...
+        p0 = p_reference, T0 = {300, 'K'});
+    cell_2 = foundation.thermal_liquid.elements.pipe( ...
+        length = cell_length, area = port_area, Dh = hydraulic_diameter, ...
+        length_add = 0, roughness = roughness, Re_lam = Re_lam, ...
+        Re_tur = Re_tur, shape_factor = shape_factor, Nu_lam = Nu_lam, ...
+        dynamic_compressibility = true, inertia = false, ...
+        p0 = p_reference, T0 = {300, 'K'});
+    cell_3 = foundation.thermal_liquid.elements.pipe( ...
+        length = cell_length, area = port_area, Dh = hydraulic_diameter, ...
+        length_add = 0, roughness = roughness, Re_lam = Re_lam, ...
+        Re_tur = Re_tur, shape_factor = shape_factor, Nu_lam = Nu_lam, ...
+        dynamic_compressibility = true, inertia = false, ...
+        p0 = p_reference, T0 = {300, 'K'});
+    cell_4 = foundation.thermal_liquid.elements.pipe( ...
+        length = cell_length, area = port_area, Dh = hydraulic_diameter, ...
+        length_add = 0, roughness = roughness, Re_lam = Re_lam, ...
+        Re_tur = Re_tur, shape_factor = shape_factor, Nu_lam = Nu_lam, ...
+        dynamic_compressibility = true, inertia = false, ...
+        p0 = p_reference, T0 = {300, 'K'});
+end
+
+connections
+    connect(A, cell_1.A)
+    connect(cell_1.B, cell_2.A)
+    connect(cell_2.B, cell_3.A)
+    connect(cell_3.B, cell_4.A)
+    connect(cell_4.B, B)
+    connect(H, cell_1.H)
+    connect(H, cell_2.H)
+    connect(H, cell_3.H)
+    connect(H, cell_4.H)
+end
+
+end

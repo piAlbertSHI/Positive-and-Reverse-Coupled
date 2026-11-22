@@ -1,0 +1,30 @@
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).parent
+SOURCE = ROOT / 'simscape_SMA_routed_spatial' / '+ecc_sma_routed_spatial' / 'spatial_routed_inventory.ssc'
+RUNNER = ROOT / 'Build_HeatDriveECC_SpatialRoutedLibraryPreflight.m'
+
+
+class SpatialRoutedLibraryPreflightTests(unittest.TestCase):
+    def test_uses_four_standard_pipe_cells(self):
+        text = SOURCE.read_text(encoding='utf-8')
+        self.assertEqual(text.count('foundation.thermal_liquid.elements.pipe('), 4)
+        self.assertIn('connect(cell_1.B, cell_2.A)', text)
+        self.assertIn('connect(cell_4.B, B)', text)
+        self.assertNotIn('T_1', text)
+        self.assertNotIn('T_2', text)
+        self.assertNotIn('T_3', text)
+        self.assertNotIn('T_4', text)
+
+    def test_preflight_cannot_authorize_a_run(self):
+        text = RUNNER.read_text(encoding='utf-8')
+        self.assertIn("'simulation_calls', 0", text)
+        self.assertIn("'production_recovery_allowed', false", text)
+        self.assertIn("'long_run_allowed', false", text)
+        self.assertIn("'table4_eligible', false", text)
+
+
+if __name__ == '__main__':
+    unittest.main()
