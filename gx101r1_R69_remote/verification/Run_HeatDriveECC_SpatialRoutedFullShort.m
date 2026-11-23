@@ -1,5 +1,5 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode, private_endpoint_inventory_json)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode, private_endpoint_inventory_json, stop_time_s)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
@@ -12,6 +12,7 @@ if nargin < 13, adapter_targets_json = ''; end
 if nargin < 14, include_private_endpoint_targets = false; end
 if nargin < 15, private_endpoint_temperature_mode = 'c2_inputs'; end
 if nargin < 16, private_endpoint_inventory_json = ''; end
+if nargin < 17, stop_time_s = 0.2; end
 repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
 candidate_library = char(candidate_library);
 assert(~isfolder(output_root), 'Output root must be fresh.');
@@ -23,6 +24,8 @@ assert(ismember(private_endpoint_temperature_mode, {'c2_inputs', 'route_cold_tem
 private_endpoint_inventory_json = char(string(private_endpoint_inventory_json));
 assert(isempty(private_endpoint_inventory_json) || include_private_endpoint_targets, ...
     'Private endpoint inventory requires private endpoint targets.');
+assert(isnumeric(stop_time_s) && isscalar(stop_time_s) && ismember(stop_time_s, [0.2 10]), ...
+    'Only 0.2 s structural and 10 s seed-gate windows are supported.');
 verify(c2_inputs, c2_inputs_sha256);
 verify(candidate_library, candidate_library_sha256);
 b = read_json(c2_inputs);
@@ -40,7 +43,7 @@ result = struct('schema', 'ecc_sma_spatial_routed_full_short_v1', ...
     'template_model', struct('path', template.path, 'sha256', template.sha256), ...
     'candidate_library', struct('path', candidate_library, 'sha256', file_hash(candidate_library)), ...
     'template_selector', selected_template, ...
-    'window_s', [0 0.2], 'simulation_calls', 0, ...
+    'window_s', [0 stop_time_s], 'stop_time_s', stop_time_s, 'simulation_calls', 0, ...
     'physical_time_advanced', false, 'state_imported', false, ...
     'operating_point_written', false, 'compile_completed', false, ...
     'physics_completed', false, 'candidate_binding_complete', false, ...
@@ -199,7 +202,7 @@ try
 
     set_param(model, 'LoadInitialState', 'off', 'SaveTime', 'off', ...
         'SaveState', 'off', 'SaveFinalState', 'off', 'SaveOperatingPoint', 'off', ...
-        'StartTime', '0', 'StopTime', '0.2', 'ReturnWorkspaceOutputs', 'on', ...
+        'StartTime', '0', 'StopTime', num2str(stop_time_s, '%.17g'), 'ReturnWorkspaceOutputs', 'on', ...
         'SimscapeUseOperatingPoints', 'on', 'SimscapeOperatingPoint', 'cold_public_targets', ...
         'SimscapeLogType', 'all', 'SimscapeLogName', 'simlog', ...
         'SimscapeLogLimitData', 'off', 'SimscapeLogToSDI', 'off');
@@ -218,9 +221,9 @@ try
     HeatDriveECC_ObserverContext('register', model, fullfile(output_root, 'solver_time.json'));
     observer_cleanup = onCleanup(@() HeatDriveECC_ObserverContext('clear', model)); %#ok<NASGU>
     input = Simulink.SimulationInput(model).setVariable('cold_public_targets', point) ...
-        .setModelParameter('CaptureErrors', 'on', 'StopTime', '0.2');
+        .setModelParameter('CaptureErrors', 'on', 'StopTime', num2str(stop_time_s, '%.17g'));
     result.simulation_calls = 1;
-    fprintf('SCIENTIFIC_SEGMENT_START full_spatial_routed_short=0..0.2\n');
+    fprintf('SCIENTIFIC_SEGMENT_START full_spatial_routed_short=0..%g\n', stop_time_s);
     timer = tic;
     out = sim(input);
     result.sim_wall_s = toc(timer);
@@ -249,6 +252,13 @@ try
             ledger = Extract_HeatDriveECC_SpatialRoutedInternalLedger(out.simlog, path_name, ...
                 volume, aux_capacity, aux_reference, preload, aggregate);
             flow = inspect_flow_leaves(out.simlog, path_name);
+            ledger.exact_cell_mass_balance_residual_kg = ...
+                (ledger.mass_final_kg - ledger.mass_initial_kg) - flow.total_mdot_integral_kg;
+            ledger.exact_cell_energy_balance_with_H_residual_J = ...
+                (ledger.energy_final_J - ledger.energy_initial_J) - ...
+                flow.total_energy_integral_with_H_J;
+            ledger.exact_cell_mass_integral_kg = flow.total_mdot_integral_kg;
+            ledger.exact_cell_energy_integral_with_H_J = flow.total_energy_integral_with_H_J;
             key = matlab.lang.makeValidName(selected{k});
             result.routed_ledgers.(key) = ledger;
             result.internal_flow_probes.(key) = flow;
@@ -257,6 +267,10 @@ try
         result.pressure_probes = inspect_pressure_leaves(out.simlog, model, selected);
         result.physical_time_advanced = any(structfun( ...
             @(x) x.sample_count > 1 && x.time_s(end) > 0, result.routed_ledgers));
+        if stop_time_s == 10
+            result.seed_gate = capture_seed_gate_signals(out, output_root, ...
+                result.routed_ledgers, model);
+        end
     else
         result.rejected_diagnostic = true;
         result.rejection_reason = 'Full-model short segment did not reach the requested stop time.';
@@ -351,17 +365,37 @@ end
 function result = inspect_flow_leaves(log, path_name)
 result = struct('cells', struct(), 'min_abs_mdot_A_kg_s', inf, ...
     'max_abs_mdot_A_kg_s', 0, 'min_abs_mdot_B_kg_s', inf, ...
-    'max_abs_mdot_B_kg_s', 0, 'nonzero_flow_observed', false);
+    'max_abs_mdot_B_kg_s', 0, 'nonzero_flow_observed', false, ...
+    'total_mdot_integral_kg', 0, 'total_energy_integral_with_H_J', 0);
 for k = 1:4
     node = simscape.logging.findNode(log, sprintf('%s/cell_%d', path_name, k));
     assert(~isempty(node), 'Missing candidate cell log node: %s/cell_%d', path_name, k);
     a = read_series(node, 'mdot_A'); b = read_series(node, 'mdot_B');
+    phi_a = read_series(node, 'Phi_A'); phi_b = read_series(node, 'Phi_B'); q_h = read_series(node, 'Q_H');
+    assert(isequal(a.time_s, b.time_s) && isequal(a.time_s, phi_a.time_s) && ...
+        isequal(a.time_s, phi_b.time_s) && isequal(a.time_s, q_h.time_s));
     result.cells.(sprintf('cell_%d', k)) = struct('mdot_A', a, 'mdot_B', b);
+    result.total_mdot_integral_kg = result.total_mdot_integral_kg + ...
+        trapz(a.time_s, a.values + b.values);
+    result.total_energy_integral_with_H_J = result.total_energy_integral_with_H_J + ...
+        trapz(phi_a.time_s, phi_a.values * power_scale(phi_a.unit) + ...
+        phi_b.values * power_scale(phi_b.unit) + q_h.values * power_scale(q_h.unit));
     result.min_abs_mdot_A_kg_s = min(result.min_abs_mdot_A_kg_s, min(abs(a.values)));
     result.max_abs_mdot_A_kg_s = max(result.max_abs_mdot_A_kg_s, max(abs(a.values)));
     result.min_abs_mdot_B_kg_s = min(result.min_abs_mdot_B_kg_s, min(abs(b.values)));
     result.max_abs_mdot_B_kg_s = max(result.max_abs_mdot_B_kg_s, max(abs(b.values)));
     result.nonzero_flow_observed = result.nonzero_flow_observed || any(abs(a.values) > 0) || any(abs(b.values) > 0);
+end
+end
+
+function scale = power_scale(unit)
+unit = char(unit);
+if strcmp(unit, 'W') || strcmp(unit, 'J/s')
+    scale = 1;
+elseif strcmp(unit, 'mW')
+    scale = 1e-3;
+else
+    error('Unsupported power unit in exact cell ledger: %s', unit);
 end
 end
 
@@ -371,6 +405,232 @@ assert(~isempty(t) && ~isempty(v), 'Empty log leaf: %s', key);
 result = struct('unit', u, 'time_s', t(:), 'values', v(:), ...
     'initial', v(1), 'final', v(end), 'min', min(v), 'max', max(v), ...
     'sample_count', numel(v));
+end
+
+function result = capture_seed_gate_signals(out, output_root, routed_ledgers, model)
+if nargin < 3 || isempty(routed_ledgers), routed_ledgers = struct(); end
+if nargin < 4 || isempty(model), model = 'heatdrive_ecc_coupled_se21'; end
+scalar_names = {'mass_flow_sma_stage13_kgps', 'mass_flow_sma_stage1_route_kgps', ...
+    'mass_flow_sma_stage3_route_kgps', 'pump_pressure_sma_port_a_MPa', ...
+    'pump_pressure_sma_port_b_MPa'};
+matrix_names = {'SMA_Tx21_internal', 'SE_Tx21_internal', ...
+    'ECC_constitutive21_output'};
+signals = struct();
+result = struct('schema', 'ecc_sma_spatial_seed_gate_signals_v1', ...
+    'available', false, 'missing', {{}}, 'mat_path', '', ...
+    'flow_gate', struct(), 'pressure_gate', struct(), ...
+    'hydraulic_power_diagnostic', struct(), 'phase_gate', struct(), ...
+    'exact_ledger_gate', struct(), 'source_port_gate', struct(), ...
+    'mechanism_gates_complete', false, 'phase_gate_evaluated', false, ...
+    'source_port_gate_evaluated', false);
+for k = 1:numel(scalar_names)
+    name = scalar_names{k};
+    try
+        signals.(name) = workspace_series(out.get(name), name);
+    catch
+        result.missing{end + 1} = name; %#ok<AGROW>
+    end
+end
+if ~isempty(result.missing), return; end
+flow = -signals.mass_flow_sma_stage13_kgps.values;
+t = signals.mass_flow_sma_stage13_kgps.time_s;
+band = [0.04826 0.05334]; windows = [1 3.35; 6 8.35];
+rows = cell(1, 2); pass = true;
+for k = 1:2
+    mask = t >= windows(k, 1) - 1e-12 & t <= windows(k, 2) + 1e-12;
+    if ~any(mask)
+        pass = false;
+        rows{k} = struct('window_s', windows(k, :), 'samples', 0, 'pass', false);
+        continue;
+    end
+    v = flow(mask); margin = min([v - band(1); band(2) - v]);
+    rows{k} = struct('window_s', windows(k, :), 'samples', nnz(mask), ...
+        'flow_range_kg_s', [min(v) max(v)], 'raw_margin_kg_s', margin, ...
+        'out_of_band_count', nnz(v < band(1) | v > band(2)), 'pass', margin >= 0);
+    pass = pass && rows{k}.pass;
+end
+result.flow_gate = struct('target_kg_s', 0.0508, 'band_kg_s', band, ...
+    'windows', {rows}, 'pass', pass, 'evaluated', true);
+pa = signals.pump_pressure_sma_port_a_MPa.values * 1e6;
+pb = signals.pump_pressure_sma_port_b_MPa.values * 1e6;
+head = pa - pb;
+pressure_pass = min([pa(:); pb(:)]) >= 450000 && max([pa(:); pb(:)]) <= 1500000 && ...
+    min(head) >= -20000 && max(head) <= 350000;
+result.pressure_gate = struct('domain_Pa', [450000 1500000], ...
+    'head_limit_Pa', [-20000 350000], 'port_a_range_Pa', [min(pa) max(pa)], ...
+    'port_b_range_Pa', [min(pb) max(pb)], 'head_range_Pa', [min(head) max(head)], ...
+    'pass', pressure_pass, 'evaluated', true);
+
+% This is a hydraulic work estimate only.  The source is configured with
+% power_spec=none, so this must not be reported as electrical pump power.
+rho_reference = 997.0;
+hydraulic_power_W = max(head .* abs(flow) ./ rho_reference, 0);
+result.hydraulic_power_diagnostic = struct( ...
+    'evaluated', all(isfinite(hydraulic_power_W)), ...
+    'formula', 'max((p_A-p_B)*abs(mdot_SMA)/rho_reference,0)', ...
+    'rho_reference_kg_m3', rho_reference, ...
+    'time_s', t, 'power_W', hydraulic_power_W, ...
+    'range_W', [min(hydraulic_power_W) max(hydraulic_power_W)], ...
+    'mean_W', trapz(t, hydraulic_power_W) / (t(end) - t(1)), ...
+    'not_electrical_pump_power', true, ...
+    'hardware_curve_evaluated', false);
+
+result.source_port_gate = inspect_sma_source_port(out.simlog, model);
+result.source_port_gate_evaluated = result.source_port_gate.evaluated;
+
+% The routed-cell state is public and exact, but it is not enough to infer a
+% complete mechanism gate.  Record the energy result explicitly so a later
+% seed audit cannot silently treat a hydraulic pass as a full seed pass.
+ledger_names = fieldnames(routed_ledgers);
+ledger_rows = cell(1, numel(ledger_names));
+ledger_pass = ~isempty(ledger_names);
+for k = 1:numel(ledger_names)
+    ledger = routed_ledgers.(ledger_names{k});
+    mass_tol = 1.0e-8;
+    energy_scale = max([1, abs(ledger.energy_initial_J), abs(ledger.energy_final_J)]);
+    energy_tol = max(1.0e-3, 1.0e-6 * energy_scale);
+    row = struct('name', ledger_names{k}, ...
+        'mass_residual_kg', ledger.exact_cell_mass_balance_residual_kg, ...
+        'mass_tolerance_kg', mass_tol, ...
+        'mass_pass', abs(ledger.exact_cell_mass_balance_residual_kg) <= mass_tol, ...
+        'energy_residual_with_H_J', ledger.exact_cell_energy_balance_with_H_residual_J, ...
+        'energy_tolerance_J', energy_tol, ...
+        'energy_pass', abs(ledger.exact_cell_energy_balance_with_H_residual_J) <= energy_tol);
+    ledger_rows{k} = row;
+    ledger_pass = ledger_pass && row.mass_pass && row.energy_pass;
+end
+result.exact_ledger_gate = struct('evaluated', ~isempty(ledger_names), ...
+    'rows', {ledger_rows}, 'pass', ledger_pass, ...
+    'energy_tolerance_definition', 'max(1e-3 J, 1e-6*max(1 J,abs(U_initial),abs(U_final)))');
+
+for k = 1:numel(matrix_names)
+    name = matrix_names{k};
+    try
+        signals.(name) = workspace_matrix(out.get(name), name);
+    catch
+        result.missing{end + 1} = name; %#ok<AGROW>
+    end
+end
+if isempty(setdiff(matrix_names, result.missing))
+    phase_values = signals.ECC_constitutive21_output.values;
+    sma_temperature = signals.SMA_Tx21_internal.values;
+    se_temperature = signals.SE_Tx21_internal.values;
+    assert(size(phase_values, 2) >= 84, ...
+        'Constitutive output does not expose the 84-state phase contract.');
+    xM_sma = phase_values(:, 43:63);
+    xM_se = phase_values(:, 64:84);
+    bounds_pass = all(isfinite([xM_sma(:); xM_se(:)])) && ...
+        min([xM_sma(:); xM_se(:)]) >= -1.0e-9 && ...
+        max([xM_sma(:); xM_se(:)]) <= 1.0 + 1.0e-9;
+    temperature_pass = all(isfinite([sma_temperature(:); se_temperature(:)]));
+    result.phase_gate = struct('evaluated', true, ...
+        'sma_phase_range', [min(xM_sma(:)) max(xM_sma(:))], ...
+        'se_phase_range', [min(xM_se(:)) max(xM_se(:))], ...
+        'phase_bounds_pass', bounds_pass, ...
+        'temperature_finite_pass', temperature_pass, ...
+        'solid_energy_gate_evaluated', false, ...
+        'complete', false, 'pass', bounds_pass && temperature_pass, ...
+        'reason', '10 s seed records bounds/finite state only; full solid-energy mechanism gate remains separate');
+    result.phase_gate_evaluated = true;
+else
+    result.phase_gate = struct('evaluated', false, ...
+        'missing_signals', {setdiff(matrix_names, result.missing)}, ...
+        'pass', false, 'complete', false);
+end
+result.mechanism_gates_complete = result.phase_gate_evaluated && ...
+    isfield(result.phase_gate, 'complete') && result.phase_gate.complete && ...
+    result.exact_ledger_gate.evaluated && result.exact_ledger_gate.pass && ...
+    result.source_port_gate_evaluated;
+save_path = fullfile(output_root, 'seed_gate_signals.mat');
+save(save_path, 'signals', '-v7.3');
+result.available = true; result.mat_path = save_path; result.mat_sha256 = file_hash(save_path);
+end
+
+function result = inspect_sma_source_port(log, model)
+% Check the actual two-port source identity; pressure probes alone are not
+% sufficient to claim a source-port mass/energy gate.
+path_name = [model '/SMA Pressure Source (TL)'];
+node = simscape.logging.findNode(log, path_name);
+required = {'mdot_A', 'mdot_B', 'Phi_A', 'Phi_B', 'power'};
+records = struct(); missing = {};
+if isempty(node)
+    result = struct('evaluated', false, 'pass', false, 'path', path_name, ...
+        'missing', {required}, 'reason', 'source Simscape log node is missing');
+    return;
+end
+for k = 1:numel(required)
+    name = required{k};
+    try
+        records.(name) = read_series(node, name);
+    catch
+        missing{end + 1} = name; %#ok<AGROW>
+    end
+end
+if ~isempty(missing)
+    result = struct('evaluated', false, 'pass', false, 'path', path_name, ...
+        'missing', {missing}, 'reason', 'source port leaves are incomplete');
+    return;
+end
+clock = records.mdot_A.time_s;
+same_clock = isequal(clock, records.mdot_B.time_s) && ...
+    isequal(clock, records.Phi_A.time_s) && isequal(clock, records.Phi_B.time_s) && ...
+    isequal(clock, records.power.time_s);
+mass_residual = records.mdot_A.values + records.mdot_B.values;
+energy_residual = records.Phi_A.values * power_scale(records.Phi_A.unit) + ...
+    records.Phi_B.values * power_scale(records.Phi_B.unit) + ...
+    records.power.values * power_scale(records.power.unit);
+mass_tol = 1.0e-8;
+energy_tol = 1.0e-8;
+finite = all(isfinite([records.mdot_A.values; records.mdot_B.values; ...
+    records.Phi_A.values * power_scale(records.Phi_A.unit); ...
+    records.Phi_B.values * power_scale(records.Phi_B.unit); ...
+    records.power.values * power_scale(records.power.unit)]));
+result = struct('evaluated', same_clock && finite, ...
+    'pass', same_clock && finite && max(abs(mass_residual)) <= mass_tol && ...
+    max(abs(energy_residual)) <= energy_tol, 'path', path_name, ...
+    'missing', {{}}, 'clock_match', same_clock, 'finite', finite, ...
+    'mass_residual_max_abs_kg_s', max(abs(mass_residual)), ...
+    'mass_tolerance_kg_s', mass_tol, ...
+    'energy_residual_max_abs_W', max(abs(energy_residual)), ...
+    'energy_tolerance_W', energy_tol, ...
+    'native_power_range_W', [min(records.power.values * power_scale(records.power.unit)) ...
+        max(records.power.values * power_scale(records.power.unit))], ...
+    'engineering_pump_work_not_in_native_power', true);
+end
+
+function record = workspace_series(value, name)
+if isa(value, 'timeseries')
+    t = double(value.Time(:)); v = double(value.Data(:));
+elseif isstruct(value) && isfield(value, 'time') && isfield(value, 'signals')
+    t = double(value.time(:)); v = double(value.signals.values(:));
+else
+    error('Unsupported workspace signal representation: %s', name);
+end
+assert(numel(t) == numel(v) && numel(t) > 1 && all(isfinite(t)) && ...
+    all(isfinite(v)) && all(diff(t) > 0));
+record = struct('time_s', t, 'values', v, 'initial', v(1), 'final', v(end), ...
+    'min', min(v), 'max', max(v), 'sample_count', numel(v));
+end
+
+function record = workspace_matrix(value, name)
+if isa(value, 'timeseries')
+    t = double(value.Time(:)); v = double(value.Data);
+elseif isstruct(value) && isfield(value, 'time') && isfield(value, 'signals')
+    t = double(value.time(:)); v = double(value.signals.values);
+else
+    error('Unsupported matrix workspace signal representation: %s', name);
+end
+v = squeeze(v);
+if isvector(v)
+    v = v(:);
+elseif size(v, 1) ~= numel(t) && size(v, 2) == numel(t)
+    v = v.';
+end
+assert(size(v, 1) == numel(t) && numel(t) > 1 && all(isfinite(t)) && ...
+    all(diff(t) > 0) && all(isfinite(v(:))), ...
+    'Invalid matrix workspace signal: %s', name);
+record = struct('time_s', t, 'values', v, 'sample_count', numel(t), ...
+    'column_count', size(v, 2));
 end
 
 function value = numeric_mask(block, name, fallback)

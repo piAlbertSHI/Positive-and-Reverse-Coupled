@@ -28,6 +28,10 @@ class SpatialRoutedCellLibraryPreflightTests(unittest.TestCase):
         self.assertIn('cell_compliance', route)
         self.assertIn('cell_mass_initial', route)
         self.assertIn('cell_energy_initial', route)
+        self.assertIn('hydraulic_area', route)
+        self.assertIn('hydraulic_length', route)
+        self.assertIn('cell_length = hydraulic_length/4', route)
+        self.assertIn('area=hydraulic_area', route)
         self.assertIn("'simulation_calls',0", runner.replace(' ', ''))
         self.assertIn("'production_recovery_allowed',false", runner.replace(' ', ''))
 
