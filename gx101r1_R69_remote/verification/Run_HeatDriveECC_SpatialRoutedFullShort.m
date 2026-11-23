@@ -597,7 +597,8 @@ for k = 1:numel(matrix_names)
         result.missing{end + 1} = name; %#ok<AGROW>
     end
 end
-if isempty(setdiff(matrix_names, result.missing))
+matrix_available = isfield(signals, matrix_names);
+if all(matrix_available)
     phase_values = signals.ECC_constitutive21_output.values;
     sma_temperature = signals.SMA_Tx21_internal.values;
     se_temperature = signals.SE_Tx21_internal.values;
@@ -620,7 +621,7 @@ if isempty(setdiff(matrix_names, result.missing))
     result.phase_gate_evaluated = true;
 else
     result.phase_gate = struct('evaluated', false, ...
-        'missing_signals', {setdiff(matrix_names, result.missing)}, ...
+        'missing_signals', {matrix_names(~matrix_available)}, ...
         'pass', false, 'complete', false);
 end
 result.mechanism_gates_complete = result.phase_gate_evaluated && ...

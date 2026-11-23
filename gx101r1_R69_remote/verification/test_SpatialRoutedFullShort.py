@@ -38,6 +38,7 @@ class SpatialRoutedFullShortTests(unittest.TestCase):
         self.assertIn("mass_quadrature_half_range_kg", text)
         self.assertIn("energy_gate_basis", text)
         self.assertIn("strcmp(unit, 'kW')", text)
+        self.assertIn("matrix_available = isfield(signals, matrix_names)", text)
         self.assertIn("hydraulic_power_diagnostic", text)
         self.assertIn("exact_ledger_gate", text)
         self.assertIn("workspace_matrix", text)
