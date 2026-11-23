@@ -21,6 +21,7 @@ class SpatialRoutedInternalLedgerTests(unittest.TestCase):
         self.assertIn("aggregate_minus_internal_mass_max_abs_kg", text)
         self.assertIn("aggregate_minus_internal_energy_max_abs_J", text)
         self.assertIn("exact_observed_leaf_contract", text)
+        self.assertIn("auxiliary_energy_change_J", text)
 
 
 if __name__ == '__main__':
