@@ -27,6 +27,8 @@ class SpatialRoutedFullShortTests(unittest.TestCase):
         self.assertIn("private_endpoint_inventory_json", text)
         self.assertIn("ecc_sma_private_connector_MU_cold_targets_v1", text)
         self.assertIn("Only 0.2 s structural and 10 s seed-gate windows are supported", text)
+        self.assertIn("local_solver_sample_time_override", text)
+        self.assertIn("bounded 0.5 ms local diagnostic step", text)
         self.assertIn("mass_flow_sma_stage13_kgps", text)
         self.assertIn("exact_cell_mass_balance_residual_kg", text)
         self.assertIn("exact_cell_energy_balance_with_H_residual_J", text)

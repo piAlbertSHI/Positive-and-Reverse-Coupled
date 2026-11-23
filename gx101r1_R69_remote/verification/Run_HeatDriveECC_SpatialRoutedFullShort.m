@@ -1,5 +1,5 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode, private_endpoint_inventory_json, stop_time_s)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode, private_endpoint_inventory_json, stop_time_s, local_solver_sample_time_override)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
@@ -13,6 +13,7 @@ if nargin < 14, include_private_endpoint_targets = false; end
 if nargin < 15, private_endpoint_temperature_mode = 'c2_inputs'; end
 if nargin < 16, private_endpoint_inventory_json = ''; end
 if nargin < 17, stop_time_s = 0.2; end
+if nargin < 18, local_solver_sample_time_override = []; end
 repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
 candidate_library = char(candidate_library);
 assert(~isfolder(output_root), 'Output root must be fresh.');
@@ -26,6 +27,10 @@ assert(isempty(private_endpoint_inventory_json) || include_private_endpoint_targ
     'Private endpoint inventory requires private endpoint targets.');
 assert(isnumeric(stop_time_s) && isscalar(stop_time_s) && ismember(stop_time_s, [0.2 10]), ...
     'Only 0.2 s structural and 10 s seed-gate windows are supported.');
+assert(isempty(local_solver_sample_time_override) || ...
+    (isnumeric(local_solver_sample_time_override) && isscalar(local_solver_sample_time_override) && ...
+    ismember(local_solver_sample_time_override, [5.0e-4 1.0e-3])), ...
+    'Only the baseline 1 ms or bounded 0.5 ms local diagnostic step is supported.');
 verify(c2_inputs, c2_inputs_sha256);
 verify(candidate_library, candidate_library_sha256);
 b = read_json(c2_inputs);
@@ -59,6 +64,7 @@ result.adapter_targets_json = adapter_targets_json;
 result.include_private_endpoint_targets = include_private_endpoint_targets;
 result.private_endpoint_temperature_mode = private_endpoint_temperature_mode;
 result.private_endpoint_inventory_json = private_endpoint_inventory_json;
+result.local_solver_sample_time_override = local_solver_sample_time_override;
 
 old = pwd; oldpath = path;
 cleanup_path = onCleanup(@() restore(old, oldpath)); %#ok<NASGU>
@@ -206,6 +212,19 @@ try
         'SimscapeUseOperatingPoints', 'on', 'SimscapeOperatingPoint', 'cold_public_targets', ...
         'SimscapeLogType', 'all', 'SimscapeLogName', 'simlog', ...
         'SimscapeLogLimitData', 'off', 'SimscapeLogToSDI', 'off');
+    if ~isempty(local_solver_sample_time_override)
+        solver_blocks = find_system(model, 'LookUnderMasks', 'all', ...
+            'FollowLinks', 'on', 'MaskType', 'Solver Configuration');
+        if isempty(solver_blocks)
+            solver_blocks = find_system(model, 'LookUnderMasks', 'all', ...
+                'FollowLinks', 'on', 'Name', 'Solver Configuration');
+        end
+        assert(~isempty(solver_blocks), 'No Solver Configuration block for local-step diagnostic.');
+        for solver_idx = 1:numel(solver_blocks)
+            set_param(solver_blocks{solver_idx}, 'LocalSolverSampleTime', ...
+                num2str(local_solver_sample_time_override, '%.17g'));
+        end
+    end
     controller_commands_after = Read_HeatDriveECC_SMARoutedCommands(model, ...
         ref.two_cycle_program.existing_input_horizons_s);
     result.original_controller_unchanged = ...
