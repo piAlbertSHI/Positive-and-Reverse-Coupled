@@ -460,6 +460,8 @@ function scale = power_scale(unit)
 unit = char(unit);
 if strcmp(unit, 'W') || strcmp(unit, 'J/s')
     scale = 1;
+elseif strcmp(unit, 'kW')
+    scale = 1e3;
 elseif strcmp(unit, 'mW')
     scale = 1e-3;
 else
