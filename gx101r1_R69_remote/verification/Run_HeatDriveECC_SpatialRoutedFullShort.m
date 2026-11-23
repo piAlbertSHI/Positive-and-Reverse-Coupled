@@ -1,5 +1,5 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode, private_endpoint_inventory_json, stop_time_s, local_solver_sample_time_override)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode, private_endpoint_inventory_json, stop_time_s, local_solver_sample_time_override, template_override_path, template_override_sha256, cooldown_topology_source_path, cooldown_topology_source_sha256)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
@@ -14,8 +14,16 @@ if nargin < 15, private_endpoint_temperature_mode = 'c2_inputs'; end
 if nargin < 16, private_endpoint_inventory_json = ''; end
 if nargin < 17, stop_time_s = 0.2; end
 if nargin < 18, local_solver_sample_time_override = []; end
+if nargin < 19, template_override_path = ''; end
+if nargin < 20, template_override_sha256 = ''; end
+if nargin < 21, cooldown_topology_source_path = ''; end
+if nargin < 22, cooldown_topology_source_sha256 = ''; end
 repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
 candidate_library = char(candidate_library);
+template_override_path = char(string(template_override_path));
+template_override_sha256 = upper(char(string(template_override_sha256)));
+cooldown_topology_source_path = char(string(cooldown_topology_source_path));
+cooldown_topology_source_sha256 = upper(char(string(cooldown_topology_source_sha256)));
 assert(~isfolder(output_root), 'Output root must be fresh.');
 assert(islogical(include_private_endpoint_targets) && isscalar(include_private_endpoint_targets), ...
     'Private endpoint target inclusion must be an explicit logical scalar.');
@@ -36,7 +44,13 @@ verify(candidate_library, candidate_library_sha256);
 b = read_json(c2_inputs);
 template = b.staged_model;
 selected_template = 'staged_model';
-if nargin >= 7 && strcmpi(char(template_selector), 'source_model')
+if ~isempty(template_override_path)
+    assert(~isempty(template_override_sha256), ...
+        'Template override requires an explicit SHA-256.');
+    template = struct('path', template_override_path, ...
+        'sha256', template_override_sha256);
+    selected_template = 'template_override';
+elseif nargin >= 7 && strcmpi(char(template_selector), 'source_model')
     template = b.source_model;
     selected_template = 'source_model';
 end
@@ -64,6 +78,10 @@ result.adapter_targets_json = adapter_targets_json;
 result.include_private_endpoint_targets = include_private_endpoint_targets;
 result.private_endpoint_temperature_mode = private_endpoint_temperature_mode;
 result.private_endpoint_inventory_json = private_endpoint_inventory_json;
+result.template_override = struct('enabled', ~isempty(template_override_path), ...
+    'path', template_override_path, 'sha256', template_override_sha256);
+result.cooldown_topology_source = struct('enabled', ~isempty(cooldown_topology_source_path), ...
+    'path', cooldown_topology_source_path, 'sha256', cooldown_topology_source_sha256);
 result.local_solver_sample_time_override = local_solver_sample_time_override;
 
 old = pwd; oldpath = path;
@@ -103,6 +121,17 @@ try
         char(java.io.File(target).getCanonicalPath())));
     result.model_path = target;
     result.model_sha256_before_binding = file_hash(target);
+    if ~isempty(cooldown_topology_source_path)
+        assert(~isempty(cooldown_topology_source_sha256), ...
+            'Cooldown topology source requires an explicit SHA-256.');
+        result.sma_topology_merge = merge_sma_topology( ...
+            model, cooldown_topology_source_path, ...
+            cooldown_topology_source_sha256, output_root);
+    else
+        result.sma_topology_merge = struct('enabled', false, 'complete', false);
+    end
+    result.solid_energy_observability = ...
+        ensure_solid_energy_observability(model);
     pump_path = [model '/SMA Pressure Source (TL)'];
     controller_power_spec_before = get_param(pump_path, 'power_spec');
     controller_commands_before = Read_HeatDriveECC_SMARoutedCommands(model, ...
@@ -352,6 +381,236 @@ for k = 1:numel(old_names)
         missing{end+1} = name; %#ok<AGROW>
     end
 end
+end
+
+function result = merge_sma_topology(model, source_path, source_sha256, output_root)
+% Keep the selected controller model and replace only its SMA physical
+% subsystem with an independently hashed full hold/cooldown topology.
+% This is a diagnostic structural merge; no operating point or state is
+% transferred between the two model versions.
+verify(source_path, source_sha256);
+source_copy = fullfile(output_root, 'cooldown_topology_template.slx');
+copyfile(source_path, source_copy, 'f');
+assert(strcmp(file_hash(source_copy), source_sha256), ...
+    'Copied cooldown topology source changed during staging.');
+[~, source_model] = fileparts(source_copy);
+load_system(source_copy);
+cleanup_source = onCleanup(@() close_system(source_model, 0)); %#ok<NASGU>
+source_sma = [source_model '/SMA'];
+target_sma = [model '/SMA'];
+assert(block_exists(source_sma) && block_exists(target_sma), ...
+    'Both source and target SMA subsystems are required for the merge.');
+before_gates = find_system(target_sma, 'SearchDepth', 1, ...
+    'RegExp', 'on', 'Name', '^CooldownThermalGate_[0-9]{3}$');
+before_pipes = find_system(target_sma, 'SearchDepth', 1, ...
+    'RegExp', 'on', 'Name', '^CooldownPipe_[0-9]{3}$');
+source_gates = find_system(source_sma, 'SearchDepth', 1, ...
+    'RegExp', 'on', 'Name', '^CooldownThermalGate_[0-9]{3}$');
+source_pipes = find_system(source_sma, 'SearchDepth', 1, ...
+    'RegExp', 'on', 'Name', '^CooldownPipe_[0-9]{3}$');
+assert(numel(source_gates) == 21 && numel(source_pipes) == 21, ...
+    'Cooldown topology source must expose exactly 21 gates and 21 pipes.');
+replace_block(model, 'Name', 'SMA', source_sma, 'noprompt');
+after_gates = find_system(target_sma, 'SearchDepth', 1, ...
+    'RegExp', 'on', 'Name', '^CooldownThermalGate_[0-9]{3}$');
+after_pipes = find_system(target_sma, 'SearchDepth', 1, ...
+    'RegExp', 'on', 'Name', '^CooldownPipe_[0-9]{3}$');
+result = struct('enabled', true, 'complete', numel(after_gates) == 21 && ...
+    numel(after_pipes) == 21, 'source_path', source_path, ...
+    'source_sha256', source_sha256, 'staged_source_path', source_copy, ...
+    'staged_source_sha256', file_hash(source_copy), ...
+    'target_sma_path', target_sma, ...
+    'target_cooldown_gates_before', numel(before_gates), ...
+    'target_cooldown_pipes_before', numel(before_pipes), ...
+    'source_cooldown_gates', numel(source_gates), ...
+    'source_cooldown_pipes', numel(source_pipes), ...
+    'target_cooldown_gates_after', numel(after_gates), ...
+    'target_cooldown_pipes_after', numel(after_pipes), ...
+    'state_imported', false, 'operating_point_imported', false);
+assert(result.complete, 'SMA cooldown topology merge did not produce 21/21 blocks.');
+end
+
+function result = ensure_solid_energy_observability(model)
+% Add only diagnostic heat-flow readback to the in-memory model.
+% The conserving network is left unchanged; missing probes remain a gate
+% failure rather than being replaced by inferred or reconstructed signals.
+entries = {};
+for component = {'SMA', 'SE'}
+    component_name = component{1};
+    groups = {'Hold'};
+    if strcmp(component_name, 'SMA')
+        groups = {'Hold', 'Cooldown'};
+    end
+    for group = groups
+        group_name = group{1};
+        for node_index = 1:21
+            entries{end + 1} = ensure_heat_flow_probe( ...
+                model, component_name, group_name, node_index); %#ok<AGROW>
+        end
+    end
+end
+available = cellfun(@(x) logical(x.available), entries);
+result = struct('schema', 'ecc_sma_solid_energy_observability_v1', ...
+    'required_count', numel(entries), 'available_count', nnz(available), ...
+    'complete', all(available), 'records', {entries});
+end
+
+function record = ensure_heat_flow_probe(model, component_name, group_name, node_index)
+parent = [model '/' component_name];
+gate_name = sprintf('%sThermalGate_%03d', group_name, node_index);
+probe_base = sprintf('%s%sNode%02dHeatFlow', ...
+    component_name, group_name, node_index);
+variable_name = sprintf('%s_%s_node%02d_heatflow_W', ...
+    lower(component_name), lower(group_name), node_index);
+gate_path = [parent '/' gate_name];
+sensor_path = [parent '/' probe_base 'Sensor'];
+ps_path = [parent '/' probe_base 'PS'];
+sink_path = [parent '/ToWorkspace_' variable_name];
+record = struct('component', component_name, 'group', group_name, ...
+    'node', node_index, 'gate_path', gate_path, 'sensor_path', sensor_path, ...
+    'ps_path', ps_path, 'workspace_path', sink_path, 'available', false, ...
+    'created_sensor', false, 'created_ps', false, 'created_workspace', false, ...
+    'reason', '');
+if ~block_exists(gate_path)
+    record.reason = 'missing_thermal_gate';
+    return;
+end
+
+gate_port = block_port(gate_path, 'RConn', 1);
+downstream_port = find_heat_flow_downstream(sensor_path, gate_port);
+if downstream_port == -1
+    record.reason = 'missing_downstream_conserving_port';
+    return;
+end
+
+% Rebuild only the local ideal-sensor branch when the source copy has an
+% incomplete or stale probe. This does not alter the gate's thermal path.
+delete_block_with_lines(sink_path);
+delete_block_with_lines(ps_path);
+delete_block_with_lines(sensor_path);
+delete_line_at_port_local(gate_port);
+delete_line_at_port_local(downstream_port);
+
+position = [960 + 520 * strcmp(group_name, 'Cooldown'), ...
+    1100 + 36 * (node_index - 1)];
+add_block(sprintf('fl_lib/Thermal/Thermal Sensors/Heat Flow Rate\nSensor'), ...
+    sensor_path, 'Position', [position position + [50 28]]);
+record.created_sensor = true;
+add_block('nesl_utility/PS-Simulink Converter', ps_path, ...
+    'Position', [position(1) + 85 position(2) + 3 ...
+                 position(1) + 115 position(2) + 25], ...
+    'VectorFormat', '1-D array', 'Unit', 'W');
+record.created_ps = true;
+add_block('simulink/Sinks/To Workspace', sink_path, ...
+    'VariableName', variable_name, ...
+    'SaveFormat', 'Structure With Time', ...
+    'Position', [position(1) + 140 position(2) ...
+                 position(1) + 455 position(2) + 25]);
+record.created_workspace = true;
+
+add_line_if_open(parent, gate_port, block_port(sensor_path, 'LConn', 1));
+sensor_ports = get_param(sensor_path, 'PortHandles');
+add_line_if_open(parent, sensor_ports.RConn(2), downstream_port);
+add_line_if_open(parent, sensor_ports.RConn(1), block_port(ps_path, 'LConn', 1));
+add_line_if_open(parent, block_port(ps_path, 'Outport', 1), ...
+    block_port(sink_path, 'Inport', 1));
+record.available = true;
+end
+
+function tf = block_exists(path_name)
+handle = getSimulinkBlockHandle(path_name);
+tf = isnumeric(handle) && isscalar(handle) && handle ~= -1;
+end
+
+function handle = block_port(path_name, kind, index)
+ports = get_param(path_name, 'PortHandles');
+handles = ports.(kind);
+assert(numel(handles) >= index, 'Missing %s port %d: %s', kind, index, path_name);
+handle = handles(index);
+end
+
+function delete_block_with_lines(path_name)
+if ~block_exists(path_name), return; end
+try
+    ports = get_param(path_name, 'PortHandles');
+    kinds = {'Inport', 'Outport', 'LConn', 'RConn'};
+    for kind = kinds
+        handles = ports.(kind{1});
+        for index = 1:numel(handles)
+            delete_line_at_port_local(handles(index));
+        end
+    end
+catch
+end
+delete_block(path_name);
+end
+
+function delete_line_at_port_local(port_handle)
+try
+    line_handle = get_param(port_handle, 'Line');
+    if isnumeric(line_handle) && isscalar(line_handle) && line_handle ~= -1
+        delete_line(line_handle);
+    end
+catch
+end
+end
+
+function add_line_if_open(parent, source_port, destination_port)
+try
+    add_line(parent, source_port, destination_port, 'autorouting', 'on');
+catch exception
+    % A pre-existing identical line is harmless; any other failure is not.
+    source_line = get_param(source_port, 'Line');
+    destination_line = get_param(destination_port, 'Line');
+    if ~(isnumeric(source_line) && isscalar(source_line) && ...
+            source_line ~= -1 && isequal(source_line, destination_line))
+        rethrow(exception);
+    end
+end
+end
+
+function downstream_port = find_heat_flow_downstream(sensor_path, gate_port)
+downstream_port = -1;
+if block_exists(sensor_path)
+    try
+        ports = get_param(sensor_path, 'PortHandles');
+        for index = 1:numel(ports.RConn)
+            candidate = opposite_line_port(ports.RConn(index));
+            if candidate ~= -1
+                parent_name = getfullname(get_param(candidate, 'Parent'));
+                if ~strcmp(parent_name, sensor_path) && ...
+                        ~contains(parent_name, 'HeatFlowPS') && ...
+                        ~endsWith(parent_name, 'PS')
+                    downstream_port = candidate;
+                    return;
+                end
+            end
+        end
+    catch
+    end
+end
+
+% If no sensor exists, recover the other endpoint of the gate's conserving
+% line before the new sensor is inserted.
+try
+    candidate = opposite_line_port(gate_port);
+    if candidate ~= -1
+        downstream_port = candidate;
+    end
+catch
+end
+end
+
+function candidate = opposite_line_port(port_handle)
+candidate = -1;
+line_handle = get_param(port_handle, 'Line');
+if ~(isnumeric(line_handle) && isscalar(line_handle) && line_handle ~= -1)
+    return;
+end
+ports = [get_param(line_handle, 'SrcPortHandle'); ...
+         get_param(line_handle, 'DstPortHandle')];
+ports = ports(ports ~= -1 & ports ~= port_handle);
+if ~isempty(ports), candidate = ports(1); end
 end
 
 function record = apply_cell_initial_parameters(new_block, old_map)
