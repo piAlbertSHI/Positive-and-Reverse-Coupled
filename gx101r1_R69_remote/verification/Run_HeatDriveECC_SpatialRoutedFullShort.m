@@ -220,6 +220,8 @@ try
                 'FollowLinks', 'on', 'Name', 'Solver Configuration');
         end
         assert(~isempty(solver_blocks), 'No Solver Configuration block for local-step diagnostic.');
+        set_param(model, 'FixedStep', ...
+            num2str(local_solver_sample_time_override, '%.17g'));
         for solver_idx = 1:numel(solver_blocks)
             set_param(solver_blocks{solver_idx}, 'LocalSolverSampleTime', ...
                 num2str(local_solver_sample_time_override, '%.17g'));
