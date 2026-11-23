@@ -352,9 +352,12 @@ function physical = collect_fluid_inventory_energy( ...
             source_file=get_param(path,'SourceFile');
         catch
         end
+        % FluidBuffer is a naming convention, not a component type. The
+        % production model uses standard Tank (TL) blocks at these paths;
+        % classify from the actual mask/source contract so Tank logs use
+        % mass/u_I and only the custom buffer uses stored_mass/energy.
         conservative_buffer = strcmp(mask_type,'Conservative Buffer (TL)') || ...
-            contains(lower(char(source_file)),'conservative_buffer') || ...
-            contains(path,'FluidBuffer');
+            contains(lower(char(source_file)),'conservative_buffer');
         if conservative_buffer
             mass_kg = read_simscape_on_grid( ...
                 sim_out, model_name, relative, 'stored_mass', time_s, 'kg');
