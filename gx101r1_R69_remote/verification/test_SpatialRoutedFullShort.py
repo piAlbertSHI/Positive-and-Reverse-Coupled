@@ -35,6 +35,7 @@ class SpatialRoutedFullShortTests(unittest.TestCase):
         self.assertIn("raw_cell_energy_balance_with_H_residual_J", text)
         self.assertIn("auxiliary_energy_change_included", text)
         self.assertIn("energy_quadrature_half_range_J", text)
+        self.assertIn("mass_quadrature_half_range_kg", text)
         self.assertIn("energy_gate_basis", text)
         self.assertIn("hydraulic_power_diagnostic", text)
         self.assertIn("exact_ledger_gate", text)
