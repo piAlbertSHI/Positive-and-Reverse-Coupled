@@ -1,0 +1,37 @@
+"""Static regression checks for the MATLAB hydraulic split-port builder."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BUILDER = ROOT / "gx101r1_R69_remote" / "verification" / "Build_HeatDriveECC_SMAHydraulicSplitPort.m"
+MAPPER = ROOT / "gx101r1_R69_remote" / "verification" / "Map_HeatDriveECC_PhysicalPortHandles.m"
+MANIFEST = ROOT / "gx101r1_R69_remote" / "outputs_storage_audit" / "SMA_hydraulic_split_port_build_inputs_20261125.json"
+
+
+class HydraulicSplitPortBuilderContractTests(unittest.TestCase):
+    def test_mapper_contract_is_cell_array(self) -> None:
+        source = MAPPER.read_text(encoding="utf-8")
+        self.assertIn("rows = {};", source)
+        self.assertIn("rows{end + 1} = struct", source)
+
+    def test_builder_uses_cell_indexing_for_mapped_ports(self) -> None:
+        source = BUILDER.read_text(encoding="utf-8")
+        self.assertIn("fit_ports{1}.name", source)
+        self.assertIn("fit_ports{2}.name", source)
+        self.assertNotRegex(source, r"fit_ports\(\d+\)\.name")
+
+    def test_manifest_binds_current_builder_hash(self) -> None:
+        digest = hashlib.sha256(BUILDER.read_bytes()).hexdigest().upper()
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["builder"]["sha256"], digest)
+
+
+if __name__ == "__main__":
+    unittest.main()
