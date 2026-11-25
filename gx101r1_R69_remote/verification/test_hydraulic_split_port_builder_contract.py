@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BUILDER = ROOT / "gx101r1_R69_remote" / "verification" / "Build_HeatDriveECC_SMAHydraulicSplitPort.m"
 MAPPER = ROOT / "gx101r1_R69_remote" / "verification" / "Map_HeatDriveECC_PhysicalPortHandles.m"
+WRAPPER = ROOT / "gx101r1_R69_remote" / "verification" / "Run_HeatDriveECC_SMAHydraulicSplitPortBuild.m"
 MANIFEST = ROOT / "gx101r1_R69_remote" / "outputs_storage_audit" / "SMA_hydraulic_split_port_build_inputs_20261125.json"
 
 
@@ -31,6 +32,12 @@ class HydraulicSplitPortBuilderContractTests(unittest.TestCase):
         digest = hashlib.sha256(BUILDER.read_bytes()).hexdigest().upper()
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
         self.assertEqual(manifest["builder"]["sha256"], digest)
+
+    def test_manifest_binds_one_shot_wrapper_hash(self) -> None:
+        digest = hashlib.sha256(WRAPPER.read_bytes()).hexdigest().upper()
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["builder"]["wrapper"]["sha256"], digest)
+        self.assertIn("Build_HeatDriveECC_SMAHydraulicSplitPort", WRAPPER.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
