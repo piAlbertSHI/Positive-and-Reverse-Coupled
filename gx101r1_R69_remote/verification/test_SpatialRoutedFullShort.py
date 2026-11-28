@@ -36,6 +36,8 @@ class SpatialRoutedFullShortTests(unittest.TestCase):
         self.assertIn("endpoint_target_source_model_sha256", text)
         self.assertIn("endpoint_target_selected_template_sha256", text)
         self.assertIn("endpoint_source_model_sha256 = b.source_model.sha256", text)
+        self.assertIn("private_endpoint_coordinate_targets", text)
+        self.assertIn("include_private_endpoint_targets && private_endpoint_coordinate_targets", text)
         self.assertIn("ecc_sma_private_connector_MU_cold_targets_v1", text)
         self.assertIn("Only 0.2 s structural and 10 s seed-gate windows are supported", text)
         self.assertIn("local_solver_sample_time_override", text)

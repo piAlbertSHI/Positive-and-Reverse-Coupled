@@ -1,5 +1,5 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode, private_endpoint_inventory_json, stop_time_s, local_solver_sample_time_override, template_override_path, template_override_sha256, cooldown_topology_source_path, cooldown_topology_source_sha256)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode, private_endpoint_inventory_json, stop_time_s, local_solver_sample_time_override, template_override_path, template_override_sha256, cooldown_topology_source_path, cooldown_topology_source_sha256, private_endpoint_coordinate_targets)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
@@ -18,6 +18,7 @@ if nargin < 19, template_override_path = ''; end
 if nargin < 20, template_override_sha256 = ''; end
 if nargin < 21, cooldown_topology_source_path = ''; end
 if nargin < 22, cooldown_topology_source_sha256 = ''; end
+if nargin < 23, private_endpoint_coordinate_targets = true; end
 repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
 candidate_library = char(candidate_library);
 template_override_path = char(string(template_override_path));
@@ -27,6 +28,8 @@ cooldown_topology_source_sha256 = upper(char(string(cooldown_topology_source_sha
 assert(~isfolder(output_root), 'Output root must be fresh.');
 assert(islogical(include_private_endpoint_targets) && isscalar(include_private_endpoint_targets), ...
     'Private endpoint target inclusion must be an explicit logical scalar.');
+assert(islogical(private_endpoint_coordinate_targets) && isscalar(private_endpoint_coordinate_targets), ...
+    'Private endpoint coordinate-target inclusion must be an explicit logical scalar.');
 private_endpoint_temperature_mode = char(string(private_endpoint_temperature_mode));
 assert(ismember(private_endpoint_temperature_mode, {'c2_inputs', 'route_cold_temperature'}), ...
     'Unsupported private endpoint temperature mode.');
@@ -113,6 +116,7 @@ result.adapter_targets_json = adapter_targets_json;
 result.include_private_endpoint_targets = include_private_endpoint_targets;
 result.private_endpoint_temperature_mode = private_endpoint_temperature_mode;
 result.private_endpoint_inventory_json = private_endpoint_inventory_json;
+result.private_endpoint_coordinate_targets = private_endpoint_coordinate_targets;
 result.template_override = struct('enabled', ~isempty(template_override_path), ...
     'path', template_override_path, 'sha256', template_override_sha256);
 result.cooldown_topology_source = struct('enabled', ~isempty(cooldown_topology_source_path), ...
@@ -270,7 +274,8 @@ try
     result.endpoint_target_selected_template_sha256 = template.sha256;
     private_endpoint_targets = build_private_endpoint_targets(b, model, ...
         endpoint_source_model_sha256, ...
-        include_private_endpoint_targets, private_endpoint_temperature_mode);
+        include_private_endpoint_targets && private_endpoint_coordinate_targets, ...
+        private_endpoint_temperature_mode);
     for q = private_endpoint_targets(:).'
         point = set(point, q.path, simscape.op.Target(q.value, q.unit, q.priority));
     end
