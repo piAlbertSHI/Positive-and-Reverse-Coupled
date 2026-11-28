@@ -159,8 +159,8 @@ edges = normalize_cells(topology.edges);
 private_path = [model '/' private_name];
 valve_path = [model '/' valve_name];
 private_index = find(cellfun(@(v) strcmp(v.block_path, private_path), vertices), 1);
-valve_index = find(cellfun(@(v) strcmp(v.block_path, valve_path), vertices), 1);
-assert(~isempty(private_index) && ~isempty(valve_index), ...
+valve_indices = find(cellfun(@(v) strcmp(v.block_path, valve_path), vertices));
+assert(~isempty(private_index) && ~isempty(valve_indices), ...
     'Could not find both hydraulic endpoints for %s/%s.', private_name, valve_name);
 adjacency = cell(1, numel(vertices));
 for k = 1:numel(edges)
@@ -178,7 +178,8 @@ while head <= numel(queue)
         if ~seen(neighbor),seen(neighbor) = true;queue(end+1) = neighbor;end %#ok<AGROW>
     end
 end
-assert(seen(valve_index), 'The private chamber and valve are not on one hydraulic net.');
+assert(any(seen(valve_indices)), ...
+    'The private chamber and valve are not on one hydraulic net.');
 component = find(seen);
 assert(nnz(cellfun(@(v) strcmp(v.block_path, private_path), vertices(component))) == 1, ...
     'Private chamber must contribute one port to the target net.');

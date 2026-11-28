@@ -36,6 +36,8 @@ class HydraulicSplitPortBuilderContractTests(unittest.TestCase):
         self.assertIn("new_system(scratch)", source)
         self.assertIn("Map_HeatDriveECC_PhysicalPortHandles(fit_path, scratch", source)
         self.assertIn("'hierarchy_connector'", source)
+        self.assertIn("valve_indices = find", source)
+        self.assertIn("any(seen(valve_indices))", source)
         self.assertIn("fit_ports{1}.name", source)
         self.assertIn("fit_ports{2}.name", source)
         self.assertNotRegex(source, r"fit_ports\(\d+\)\.name")
