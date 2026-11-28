@@ -31,7 +31,7 @@ function record = Run_HeatDriveECC_SMAHydraulicSplitPortBuild()
     record = Build_HeatDriveECC_SMAHydraulicSplitPort( ...
         target_model, manifest.target_model.sha256, ...
         selector_inputs, manifest.selector_fixture.sha256, output_root);
-    record.wrapper_path = mfilename('fullpath');
+    record.wrapper_path = [mfilename('fullpath') '.m'];
     record.wrapper_sha256 = file_sha256(record.wrapper_path);
     record.manifest_path = manifest_path;
     record.manifest_sha256 = file_sha256(manifest_path);
