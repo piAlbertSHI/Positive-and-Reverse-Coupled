@@ -25,6 +25,8 @@ class HydraulicSplitPortBuilderContractTests(unittest.TestCase):
     def test_builder_uses_cell_indexing_for_mapped_ports(self) -> None:
         source = BUILDER.read_text(encoding="utf-8")
         self.assertIn("assert(nargin == 5", source)
+        self.assertIn("Local Resistance (TL)", source)
+        self.assertIn("getSimulinkBlockHandle(library)", source)
         self.assertIn("fit_ports{1}.name", source)
         self.assertIn("fit_ports{2}.name", source)
         self.assertNotRegex(source, r"fit_ports\(\d+\)\.name")
