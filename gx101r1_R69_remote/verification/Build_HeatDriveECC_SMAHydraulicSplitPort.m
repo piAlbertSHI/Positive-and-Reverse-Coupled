@@ -5,7 +5,7 @@ function record = Build_HeatDriveECC_SMAHydraulicSplitPort( ...
 % This function edits only the copied model. It does not simulate, import an
 % operating point, or authorize a seed, continuation, or recovery chain.
 
-assert(nargin == 6, 'Six explicit port-build arguments are required.');
+assert(nargin == 5, 'Five explicit port-build arguments are required.');
 target_model_path = char(string(target_model_path));
 target_model_sha256 = upper(char(string(target_model_sha256)));
 selector_inputs_path = char(string(selector_inputs_path));
