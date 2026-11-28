@@ -52,12 +52,31 @@ class LongTaskControlPolicyTests(unittest.TestCase):
             "last_accepted_result_and_checkpoint_same_chain",
         )
 
+    def test_independent_diagnostics_use_a_coarse_review_window(self) -> None:
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        review = policy["diagnostic_campaign_review"]
+        self.assertEqual(review["review_at_completed_attempts"], 5)
+        self.assertEqual(review["review_after_hours"], 24)
+        self.assertTrue(review["count_preflight_and_rejected_attempts"])
+        self.assertFalse(review["human_facing_review_per_attempt"])
+        self.assertFalse(review["identical_execution_contract_retry_allowed"])
+        self.assertTrue(review["repeat_failure_requires_causal_contract_change"])
+        self.assertFalse(review["classify_preflight_as_physical_failure"])
+        self.assertFalse(review["scientific_gates_mutable"])
+        self.assertIn("input_contract_sha256", review["required_attempt_fields"])
+        self.assertIn("failure_signature", review["required_attempt_fields"])
+
     def test_document_names_the_same_contract(self) -> None:
         document = DOCUMENT.read_text(encoding="utf-8")
         self.assertIn("five accepted segments", document)
         self.assertIn("24 hours", document)
         self.assertIn("user-facing message solely because time passed", document)
         self.assertIn("failed segment", document)
+        self.assertIn("five completed probes", document)
+        self.assertIn("identical", document)
+        self.assertIn("execution contract is never rerun", document)
+        self.assertIn("Review_HeatDriveECC_DiagnosticCampaign.py", document)
+        self.assertIn("checks that ledger before compile/simulation", document)
 
     def test_review_is_integrated_at_segment_and_terminal_boundaries(self) -> None:
         runner = (POLICY.parent / "Run_HeatDriveECC_LongSteadyContinuation.m").read_text(encoding="utf-8")
