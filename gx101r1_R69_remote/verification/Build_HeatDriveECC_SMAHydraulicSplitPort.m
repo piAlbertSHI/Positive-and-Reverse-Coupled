@@ -193,10 +193,20 @@ function lines = component_lines(topology, component)
 vertices = normalize_cells(topology.vertices);lines = [];
 for k = component
     line = get_param(vertices{k}.handle, 'Line');
-    if isnumeric(line) && isscalar(line) && line > 0, lines(end+1) = line;end %#ok<AGROW>
+    if isnumeric(line) && isscalar(line) && line > 0
+        lines(end+1) = root_line(line); %#ok<AGROW>
+    end
 end
 lines = unique(lines);
 assert(~isempty(lines), 'No physical line was found for the hydraulic component.');
+end
+
+function line = root_line(line)
+    parent = get_param(line, 'LineParent');
+    while parent > 0
+        line = parent;
+        parent = get_param(line, 'LineParent');
+    end
 end
 
 function reconnect_net(rows)
