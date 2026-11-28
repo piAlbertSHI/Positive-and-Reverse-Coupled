@@ -33,6 +33,8 @@ class HydraulicSplitPortBuilderContractTests(unittest.TestCase):
         self.assertIn("live(1)", source)
         self.assertIn("cached line handles stale", source)
         self.assertIn("get_param(line, 'LineParent')", source)
+        self.assertIn("new_system(scratch)", source)
+        self.assertIn("Map_HeatDriveECC_PhysicalPortHandles(fit_path, scratch", source)
         self.assertIn("fit_ports{1}.name", source)
         self.assertIn("fit_ports{2}.name", source)
         self.assertNotRegex(source, r"fit_ports\(\d+\)\.name")

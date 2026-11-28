@@ -48,6 +48,10 @@ specs = { ...
 
 topology = Export_HeatDriveECC_TLConnectivity(model_name);
 verify_endpoint_inventory(model_name, selector.split.volume_per_side_m3);
+scratch = 'ecc_hydraulic_split_port_map';
+assert(~bdIsLoaded(scratch), 'Hydraulic split-port scratch model is already in use.');
+new_system(scratch);
+scratch_cleanup = onCleanup(@() close_system(scratch, 0)); %#ok<NASGU>
 fittings = cell(1, numel(specs));
 for k = 1:numel(specs)
     spec = specs{k};
@@ -70,8 +74,7 @@ for k = 1:numel(specs)
         'loss_coeff_BA', scalar(selector.split.K_total/2), ...
         'flow_area', scalar(selector.split.area_m2), ...
         'flow_area_unit', 'm^2', 'Re_c', '150');
-    fit_ports = Map_HeatDriveECC_PhysicalPortHandles(fit_path, ...
-        'ecc_hydraulic_split_port_map', ...
+    fit_ports = Map_HeatDriveECC_PhysicalPortHandles(fit_path, scratch, ...
         'foundation.thermal_liquid.thermal_liquid');
     assert(numel(fit_ports) == 2, 'Local Resistance must expose exactly two ports.');
     reconnect_net(others);
@@ -92,6 +95,7 @@ for k = 1:numel(specs)
 end
 
 verify_fittings(model_name, fittings, selector.split.area_m2);
+clear scratch_cleanup
 save_system(model_name, target_copy);
 record = struct( ...
     'schema', 'ecc_sma_hydraulic_split_port_build_v1', ...
