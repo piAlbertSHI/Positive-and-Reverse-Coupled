@@ -21,8 +21,8 @@ function record = Run_HeatDriveECC_SMAHydraulicSplitPortBuild()
     assert(strcmp(file_sha256(selector_inputs), upper(manifest.selector_fixture.sha256)), ...
         'HeatDriveECC:HydraulicPortSelectorChanged', ...
         'The selector fixture does not match the manifest.');
-    library_cleanup = load_bound_library_prerequisites( ...
-        manifest.library_prerequisites); %#ok<NASGU>
+    % Let MATLAB batch teardown release the bound libraries.
+    load_bound_library_prerequisites(manifest.library_prerequisites);
     assert(~isfolder(output_root) && ~isfile(output_root), ...
         'HeatDriveECC:HydraulicPortOutputNotFresh', ...
         'The output root must be absent before the one-shot build.');
@@ -39,7 +39,7 @@ function record = Run_HeatDriveECC_SMAHydraulicSplitPortBuild()
         'The structural build must remain MATLAB-free and state-free.');
 end
 
-function cleanup = load_bound_library_prerequisites(prerequisites)
+function load_bound_library_prerequisites(prerequisites)
     assert(~isempty(prerequisites), ...
         'HeatDriveECC:HydraulicPortMissingLibraries', ...
         'The manifest must bind the custom Simscape library prerequisites.');
@@ -64,15 +64,6 @@ function cleanup = load_bound_library_prerequisites(prerequisites)
             load_system(path_name);
         end
         addpath(fileparts(path_name), '-begin');
-    end
-    cleanup = onCleanup(@() close_bound_libraries(names));
-end
-
-function close_bound_libraries(names)
-    for idx = 1:numel(names)
-        if bdIsLoaded(names{idx})
-            close_system(names{idx}, 0);
-        end
     end
 end
 

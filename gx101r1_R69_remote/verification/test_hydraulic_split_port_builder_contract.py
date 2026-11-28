@@ -69,6 +69,7 @@ class HydraulicSplitPortBuilderContractTests(unittest.TestCase):
         self.assertIn("HeatDriveECC:HydraulicPortLibraryChanged", wrapper)
         self.assertIn("Build_HeatDriveECC_SMAHydraulicSplitPort", WRAPPER.read_text(encoding="utf-8"))
         self.assertIn("record.wrapper_path = [mfilename('fullpath') '.m']", wrapper)
+        self.assertNotIn("close_bound_libraries", wrapper)
 
 
 if __name__ == "__main__":
