@@ -27,6 +27,8 @@ class HydraulicSplitPortBuilderContractTests(unittest.TestCase):
         self.assertIn("assert(nargin == 5", source)
         self.assertIn("Local Resistance (TL)", source)
         self.assertIn("getSimulinkBlockHandle(library)", source)
+        self.assertIn("other_indices = setdiff(component, connector.index)", source)
+        self.assertNotIn("component(setdiff(component, connector.index))", source)
         self.assertIn("fit_ports{1}.name", source)
         self.assertIn("fit_ports{2}.name", source)
         self.assertNotRegex(source, r"fit_ports\(\d+\)\.name")

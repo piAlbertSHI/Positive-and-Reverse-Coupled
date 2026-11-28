@@ -61,7 +61,7 @@ for k = 1:numel(specs)
     component = component_for_pair(topology, model_name, spec.private, spec.valve);
     connector = component_vertex(topology, component, [model_name '/' spec.private]);
     vertex_rows = normalize_cells(topology.vertices);
-    other_indices = component(setdiff(component, connector.index));
+    other_indices = setdiff(component, connector.index);
     others = vertex_rows(other_indices);
     assert(~isempty(others), 'A private connector has no remaining hydraulic net.');
     line_handles = component_lines(topology, component);
