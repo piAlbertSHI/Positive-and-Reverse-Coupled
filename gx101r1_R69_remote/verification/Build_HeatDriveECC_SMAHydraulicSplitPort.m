@@ -64,10 +64,7 @@ for k = 1:numel(specs)
     other_indices = setdiff(component, connector.index);
     others = vertex_rows(other_indices);
     assert(~isempty(others), 'A private connector has no remaining hydraulic net.');
-    line_handles = component_lines(topology, component);
-    for j = 1:numel(line_handles)
-        delete_line(line_handles(j));
-    end
+    detach_component(vertex_rows, component);
     add_block(library, fit_path, 'Position', [120*k 80 120*k+80 140], ...
         'loss_coeff_AB', scalar(selector.split.K_total/2), ...
         'loss_coeff_BA', scalar(selector.split.K_total/2), ...
@@ -189,16 +186,22 @@ assert(isscalar(indices), 'Expected one physical port for %s.', block_path);
 row = vertices{indices};row.index = indices;
 end
 
-function lines = component_lines(topology, component)
-vertices = normalize_cells(topology.vertices);lines = [];
-for k = component
-    line = get_param(vertices{k}.handle, 'Line');
-    if isnumeric(line) && isscalar(line) && line > 0
-        lines(end+1) = root_line(line); %#ok<AGROW>
+function detach_component(vertices, component)
+% Re-read surviving port lines after each deletion; cached line handles stale.
+while true
+    live = [];
+    for k = component
+        line = get_param(vertices{k}.handle, 'Line');
+        if isnumeric(line) && isscalar(line) && line > 0
+            live(end+1) = root_line(line); %#ok<AGROW>
+        end
     end
+    live = unique(live);
+    if isempty(live), break; end
+    delete_line(live(1));
 end
-lines = unique(lines);
-assert(~isempty(lines), 'No physical line was found for the hydraulic component.');
+assert(all(cellfun(@(v) get_param(v.handle, 'Line') < 0, ...
+    vertices(component))), 'Hydraulic component did not detach completely.');
 end
 
 function line = root_line(line)
