@@ -62,9 +62,11 @@ for k = 1:numel(specs)
         'Missing valve: %s', spec.valve);
     assert(getSimulinkBlockHandle(fit_path) == -1, ...
         'Hydraulic fitting already exists: %s', spec.name);
-    component = component_for_pair(topology, model_name, spec.private, spec.valve);
-    connector = component_vertex(topology, component, [model_name '/' spec.private]);
+    [component, connector_index] = component_for_pair( ...
+        topology, model_name, spec.private, spec.valve);
     vertex_rows = normalize_cells(topology.vertices);
+    connector = vertex_rows{connector_index};
+    connector.index = connector_index;
     other_indices = setdiff(component, connector.index);
     others = vertex_rows(other_indices);
     assert(~isempty(others), 'A private connector has no remaining hydraulic net.');
@@ -153,14 +155,15 @@ for k = 1:numel(specs)
 end
 end
 
-function component = component_for_pair(topology, model, private_name, valve_name)
+function [component, connector_index] = component_for_pair( ...
+    topology, model, private_name, valve_name)
 vertices = normalize_cells(topology.vertices);
 edges = normalize_cells(topology.edges);
 private_path = [model '/' private_name];
 valve_path = [model '/' valve_name];
-private_index = find(cellfun(@(v) strcmp(v.block_path, private_path), vertices), 1);
+private_indices = find(cellfun(@(v) strcmp(v.block_path, private_path), vertices));
 valve_indices = find(cellfun(@(v) strcmp(v.block_path, valve_path), vertices));
-assert(~isempty(private_index) && ~isempty(valve_indices), ...
+assert(~isempty(private_indices) && ~isempty(valve_indices), ...
     'Could not find both hydraulic endpoints for %s/%s.', private_name, valve_name);
 adjacency = cell(1, numel(vertices));
 for k = 1:numel(edges)
@@ -170,34 +173,35 @@ for k = 1:numel(edges)
         adjacency{edges{k}.b}(end+1) = edges{k}.a; %#ok<AGROW>
     end
 end
-seen = false(1, numel(vertices));
-queue = private_index;seen(private_index) = true;head = 1;
-while head <= numel(queue)
-    q = queue(head);head = head + 1;
-    for neighbor = adjacency{q}
-        if ~seen(neighbor),seen(neighbor) = true;queue(end+1) = neighbor;end %#ok<AGROW>
+matched_private_indices = [];
+matched_seen = false(1, numel(vertices));
+for candidate = private_indices
+    seen = false(1, numel(vertices));
+    queue = candidate;seen(candidate) = true;head = 1;
+    while head <= numel(queue)
+        q = queue(head);head = head + 1;
+        for neighbor = adjacency{q}
+            if ~seen(neighbor),seen(neighbor) = true;queue(end+1) = neighbor;end %#ok<AGROW>
+        end
+    end
+    if any(seen(valve_indices))
+        matched_private_indices(end+1) = candidate; %#ok<AGROW>
+        matched_seen = seen;
     end
 end
-if ~any(seen(valve_indices))
-    private_vertex = vertices{private_index};
-    valve_ports = cellfun(@(v) v.name, vertices(valve_indices), ...
-        'UniformOutput', false);
-    error('HeatDriveECC:HydraulicPortPairDisconnected', ...
-        ['The private chamber and valve are not on one hydraulic net: ', ...
-        'private=%s/%s valve=%s valve_ports=%s private_vertex=%d.'], ...
-        private_name, private_vertex.name, valve_name, ...
-        strjoin(valve_ports, ','), private_index);
-end
-component = find(seen);
+private_ports = cellfun(@(v) v.name, vertices(private_indices), ...
+    'UniformOutput', false);
+valve_ports = cellfun(@(v) v.name, vertices(valve_indices), ...
+    'UniformOutput', false);
+assert(numel(matched_private_indices) == 1, ...
+    ['Expected exactly one private chamber port on the valve network: ', ...
+    'private=%s ports=%s valve=%s valve_ports=%s matches=%d.'], ...
+    private_name, strjoin(private_ports, ','), valve_name, ...
+    strjoin(valve_ports, ','), numel(matched_private_indices));
+connector_index = matched_private_indices(1);
+component = find(matched_seen);
 assert(nnz(cellfun(@(v) strcmp(v.block_path, private_path), vertices(component))) == 1, ...
-    'Private chamber must contribute one port to the target net.');
-end
-
-function row = component_vertex(topology, component, block_path)
-vertices = normalize_cells(topology.vertices);
-indices = component(cellfun(@(i) strcmp(vertices{i}.block_path, block_path), num2cell(component)));
-assert(isscalar(indices), 'Expected one physical port for %s.', block_path);
-row = vertices{indices};row.index = indices;
+    'Private chamber must contribute one port to the target net: %s.', private_name);
 end
 
 function detach_component(vertices, component)
