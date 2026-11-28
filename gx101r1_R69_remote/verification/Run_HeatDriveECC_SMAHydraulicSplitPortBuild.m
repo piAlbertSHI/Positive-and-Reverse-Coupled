@@ -21,6 +21,8 @@ function record = Run_HeatDriveECC_SMAHydraulicSplitPortBuild()
     assert(strcmp(file_sha256(selector_inputs), upper(manifest.selector_fixture.sha256)), ...
         'HeatDriveECC:HydraulicPortSelectorChanged', ...
         'The selector fixture does not match the manifest.');
+    library_cleanup = load_bound_library_prerequisites( ...
+        manifest.library_prerequisites); %#ok<NASGU>
     assert(~isfolder(output_root) && ~isfile(output_root), ...
         'HeatDriveECC:HydraulicPortOutputNotFresh', ...
         'The output root must be absent before the one-shot build.');
@@ -35,6 +37,43 @@ function record = Run_HeatDriveECC_SMAHydraulicSplitPortBuild()
     record.manifest_sha256 = file_sha256(manifest_path);
     assert(record.simulation_calls == 0 && ~record.operating_point_imported, ...
         'The structural build must remain MATLAB-free and state-free.');
+end
+
+function cleanup = load_bound_library_prerequisites(prerequisites)
+    assert(~isempty(prerequisites), ...
+        'HeatDriveECC:HydraulicPortMissingLibraries', ...
+        'The manifest must bind the custom Simscape library prerequisites.');
+    names = cell(1, numel(prerequisites));
+    for idx = 1:numel(prerequisites)
+        path_name = char(string(prerequisites(idx).path));
+        expected = upper(char(string(prerequisites(idx).sha256)));
+        assert(isfile(path_name), ...
+            'HeatDriveECC:HydraulicPortMissingLibrary', ...
+            'Missing bound library: %s', path_name);
+        assert(strcmp(file_sha256(path_name), expected), ...
+            'HeatDriveECC:HydraulicPortLibraryChanged', ...
+            'Bound library hash changed: %s', path_name);
+        [~, names{idx}] = fileparts(path_name);
+        if bdIsLoaded(names{idx})
+            loaded_path = get_param(names{idx}, 'FileName');
+            assert(strcmpi(char(java.io.File(loaded_path).getCanonicalPath()), ...
+                char(java.io.File(path_name).getCanonicalPath())), ...
+                'HeatDriveECC:HydraulicPortLibraryNameCollision', ...
+                'A different library already owns the bound name: %s', names{idx});
+        else
+            load_system(path_name);
+        end
+        addpath(fileparts(path_name), '-begin');
+    end
+    cleanup = onCleanup(@() close_bound_libraries(names));
+end
+
+function close_bound_libraries(names)
+    for idx = 1:numel(names)
+        if bdIsLoaded(names{idx})
+            close_system(names{idx}, 0);
+        end
+    end
 end
 
 function digest = file_sha256(path_name)

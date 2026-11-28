@@ -40,6 +40,20 @@ class HydraulicSplitPortBuilderContractTests(unittest.TestCase):
         digest = hashlib.sha256(WRAPPER.read_bytes()).hexdigest().upper()
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
         self.assertEqual(manifest["builder"]["wrapper"]["sha256"], digest)
+        prerequisites = manifest["library_prerequisites"]
+        self.assertEqual(len(prerequisites), 4)
+        self.assertEqual(
+            {item["library_name"] for item in prerequisites},
+            {
+                "ecc_inventory_endpoint_lib",
+                "ecc_se_compliance_lib",
+                "ecc_se_rate_lib",
+                "ecc_sma_routed_cell_lib",
+            },
+        )
+        wrapper = WRAPPER.read_text(encoding="utf-8")
+        self.assertIn("load_bound_library_prerequisites", wrapper)
+        self.assertIn("HeatDriveECC:HydraulicPortLibraryChanged", wrapper)
         self.assertIn("Build_HeatDriveECC_SMAHydraulicSplitPort", WRAPPER.read_text(encoding="utf-8"))
 
 
