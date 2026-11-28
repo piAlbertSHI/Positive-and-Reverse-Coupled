@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 
 from gx101r1_R69_remote.verification.Audit_HeatDriveECC_SMAHydraulicControllerShadow import (
     compare_contracts,
     is_controller_block,
     selected_contract,
+)
+from gx101r1_R69_remote.verification.Prepare_HeatDriveECC_SMAHydraulicRuntimeRebind import (
+    rebind_single_source_hash,
 )
 
 
@@ -64,6 +68,22 @@ class SMAHydraulicControllerShadowTests(unittest.TestCase):
         for name in expected:
             self.assertTrue(is_controller_block("model/" + name, {"name": name}))
         self.assertFalse(is_controller_block("model/CooldownPipe_001", {"name": "CooldownPipe_001"}))
+
+    def test_runtime_rebind_changes_only_the_reviewed_source_row(self) -> None:
+        plan = {"original_sources": [
+            {"path": "C:/repo/Build.m", "sha256": "OLD"},
+            {"path": "C:/repo/Other.m", "sha256": "UNCHANGED"},
+        ]}
+        rebind_single_source_hash(plan, Path("C:/repo/Build.m"), "OLD", "NEW")
+        self.assertEqual(plan["original_sources"][0]["sha256"], "NEW")
+        self.assertEqual(plan["original_sources"][1]["sha256"], "UNCHANGED")
+        with self.assertRaises(ValueError):
+            rebind_single_source_hash(plan, Path("C:/repo/Other.m"), "OLD", "NEW")
+
+    def test_runtime_rebind_refuses_a_wrong_old_hash(self) -> None:
+        plan = {"original_sources": [{"path": "C:/repo/Build.m", "sha256": "OLD"}]}
+        with self.assertRaises(ValueError):
+            rebind_single_source_hash(plan, Path("C:/repo/Build.m"), "OTHER", "NEW")
 
 
 if __name__ == "__main__":

@@ -28,10 +28,17 @@ class LongTaskControlPolicyTests(unittest.TestCase):
         review = policy["self_review"]
         self.assertEqual(review["review_at_accepted_segments"], 5)
         self.assertEqual(review["review_after_hours"], 24)
+        self.assertTrue(review["review_on_terminal_status"])
         self.assertTrue(review["evaluate_time_due_only_at_segment_boundary"])
         self.assertFalse(review["human_facing_review_per_segment"])
+        self.assertTrue(review["write_machine_review_artifact"])
+        self.assertIn("window.accepted_cycles_per_wall_hour", review["required_efficiency_fields"])
+        self.assertIn("window.failure_signatures", review["required_efficiency_fields"])
         self.assertIn("endpoint_drift_K", review["required_fields"])
         self.assertIn("process_exit_state", review["required_fields"])
+        self.assertIn("runner_source_sha256", review["required_fields"])
+        self.assertIn("scientific_gates_changed", review["required_fields"])
+        self.assertIn("accepted_result_path", review["required_fields"])
 
     def test_failed_segments_cannot_promote_or_relax_the_chain(self) -> None:
         policy = json.loads(POLICY.read_text(encoding="utf-8"))
@@ -49,8 +56,20 @@ class LongTaskControlPolicyTests(unittest.TestCase):
         document = DOCUMENT.read_text(encoding="utf-8")
         self.assertIn("five accepted segments", document)
         self.assertIn("24 hours", document)
-        self.assertIn("no status message", document)
+        self.assertIn("user-facing message solely because time passed", document)
         self.assertIn("failed segment", document)
+
+    def test_review_is_integrated_at_segment_and_terminal_boundaries(self) -> None:
+        runner = (POLICY.parent / "Run_HeatDriveECC_LongSteadyContinuation.m").read_text(encoding="utf-8")
+        self.assertIn("load_efficiency_review_policy", runner)
+        helper = (POLICY.parent / "Write_HeatDriveECC_LongTaskEfficiencyReview.m").read_text(encoding="utf-8")
+        self.assertIn("Write_HeatDriveECC_LongTaskEfficiencyReview", runner)
+        self.assertIn("Write_HeatDriveECC_LongTaskEfficiencyReview", helper)
+        self.assertIn("failed_gate_names", runner)
+        self.assertIn("accepted_cycles_per_wall_hour", helper)
+        self.assertIn("accepted_result_path", runner)
+        self.assertIn("failure_signatures", helper)
+        self.assertIn("terminal_execution_error", runner)
 
 
 if __name__ == "__main__":
