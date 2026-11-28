@@ -164,7 +164,8 @@ assert(~isempty(private_index) && ~isempty(valve_index), ...
     'Could not find both hydraulic endpoints for %s/%s.', private_name, valve_name);
 adjacency = cell(1, numel(vertices));
 for k = 1:numel(edges)
-    if isfield(edges{k}, 'kind') && strcmp(edges{k}.kind, 'physical_wire_net')
+    if isfield(edges{k}, 'kind') && ismember(edges{k}.kind, ...
+            {'physical_wire_net', 'hierarchy_connector'})
         adjacency{edges{k}.a}(end+1) = edges{k}.b; %#ok<AGROW>
         adjacency{edges{k}.b}(end+1) = edges{k}.a; %#ok<AGROW>
     end
