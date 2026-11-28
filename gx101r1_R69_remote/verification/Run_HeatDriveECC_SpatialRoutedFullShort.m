@@ -265,13 +265,17 @@ try
         end
     end
     assignin('base', 'cold_public_targets', point);
-    private_endpoint_targets = build_private_endpoint_targets(b, model, template.sha256, ...
+    endpoint_source_model_sha256 = b.source_model.sha256;
+    result.endpoint_target_source_model_sha256 = endpoint_source_model_sha256;
+    result.endpoint_target_selected_template_sha256 = template.sha256;
+    private_endpoint_targets = build_private_endpoint_targets(b, model, ...
+        endpoint_source_model_sha256, ...
         include_private_endpoint_targets, private_endpoint_temperature_mode);
     for q = private_endpoint_targets(:).'
         point = set(point, q.path, simscape.op.Target(q.value, q.unit, q.priority));
     end
     private_endpoint_inventory_targets = build_private_endpoint_inventory_targets( ...
-        private_endpoint_inventory_json, model, template.sha256);
+        private_endpoint_inventory_json, model, endpoint_source_model_sha256);
     for q = private_endpoint_inventory_targets(:).'
         point = set(point, q.path, simscape.op.Target(q.value, q.unit, q.priority));
     end
