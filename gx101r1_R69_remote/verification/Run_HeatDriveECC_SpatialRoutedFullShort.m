@@ -3,6 +3,9 @@ function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
+assert(usejava('jvm'), 'HeatDriveECC:JavaRuntimeRequired', ...
+    ['This runner uses Java SHA-256 verification. Start MATLAB with its ', ...
+     'JVM enabled; -nojvm is not an admissible diagnostic environment.']);
 if nargin < 8, interface_th_cond_override = []; end
 if nargin < 9, align_thermal_targets = false; end
 if nargin < 10, selected_override = {}; end
