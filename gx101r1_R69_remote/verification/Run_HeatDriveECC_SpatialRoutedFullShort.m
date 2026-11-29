@@ -477,10 +477,61 @@ catch err
     try, bdclose('all'); catch, end
 end
 
-write_json(fullfile(output_root, 'execution.json'), result);
+% Keep the JSON receipt as a compact audit index. The full signal vectors are
+% already bound by seed_gate_signals.mat; duplicating them in JSON increased
+% teardown memory pressure without adding gate evidence.
+clear out
+write_json(fullfile(output_root, 'execution.json'), ...
+    compact_execution_receipt(result));
 fprintf('FINAL_JSON=%s\n', jsonencode(struct('path', fullfile(output_root, 'execution.json'), ...
     'sha256', file_hash(fullfile(output_root, 'execution.json')), ...
     'completed', result.physics_completed, 'failure', result.failure)));
+end
+
+function receipt = compact_execution_receipt(result)
+receipt = compact_receipt_value(result);
+receipt.execution_receipt_compaction = struct( ...
+    'schema', 'ecc_sma_compact_execution_receipt_v1', ...
+    'large_numeric_vectors_removed', true, ...
+    'full_signal_authority', 'seed_gate_signals.mat', ...
+    'full_signal_sha256', get_seed_mat_sha(result));
+end
+
+function value = compact_receipt_value(value)
+if isstruct(value)
+    for idx = 1:numel(value)
+        names = fieldnames(value(idx));
+        for name_idx = 1:numel(names)
+            name = names{name_idx};
+            value(idx).(name) = compact_receipt_value(value(idx).(name));
+        end
+    end
+elseif isnumeric(value) || islogical(value)
+    if numel(value) > 64
+        finite_values = value(isfinite(value));
+        if isempty(finite_values)
+            min_value = NaN; max_value = NaN;
+        else
+            min_value = min(finite_values); max_value = max(finite_values);
+        end
+        value = struct('schema', 'omitted_numeric_series_v1', ...
+            'class', class(value), 'size', size(value), ...
+            'sample_count', numel(value), 'min', min_value, ...
+            'max', max_value);
+    end
+elseif iscell(value)
+    for idx = 1:numel(value)
+        value{idx} = compact_receipt_value(value{idx});
+    end
+end
+end
+
+function value = get_seed_mat_sha(result)
+value = '';
+if isfield(result, 'seed_gate') && isstruct(result.seed_gate) && ...
+        isfield(result.seed_gate, 'mat_sha256')
+    value = result.seed_gate.mat_sha256;
+end
 end
 
 function [copied, missing] = copy_common_mask_values(old_names, old_values, new_block)
