@@ -29,6 +29,7 @@ class SpatialRoutedFullShortTests(unittest.TestCase):
         self.assertLess(text.index("assert_new_campaign_execution"), text.index("out = sim(input)"))
         self.assertIn("JavaRuntimeRequired", text)
         self.assertIn("usejava('jvm')", text)
+        self.assertIn("same_path", text)
         self.assertIn("compare_command_hashes", text)
         self.assertIn("source_execution.commands", text)
         self.assertIn("Reconstructed workspace commands differ from the frozen C2 command hashes", text)
