@@ -88,6 +88,8 @@ class DiagnosticCampaignReviewTests(unittest.TestCase):
             self.assertIsNotNone(result["review"])
             self.assertEqual(result["review"]["trigger"], "completed_attempt_threshold")
             self.assertEqual(result["review"]["physical_attempts"], 5)
+            saved = json.loads(ledger.read_text(encoding="utf-8"))
+            self.assertEqual(Path(saved["last_review_path"]).name, "campaign_review_001.json")
 
     def test_terminal_failure_reviews_before_another_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -310,6 +310,7 @@ def register(ledger_path: Path, execution_path: Path, attempt_id: str,
         ledger["review_count"] = review_id
         ledger["last_review_at"] = review["created_at"]
         ledger["last_review_attempt_count"] = len(ledger["attempts"])
+        ledger["last_review_path"] = str(review_path.resolve())
     _atomic_json(ledger_path, ledger)
     return {"attempt": row, "review": review, "ledger_path": str(ledger_path)}
 
