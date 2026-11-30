@@ -21,6 +21,16 @@ class SpatialRoutedModelContractTests(unittest.TestCase):
         self.assertNotIn("HotFluidBuffer", names)
         self.assertNotIn("SMAHotFluidBuffer", names)
 
+    def test_continuation_contract_keeps_c200_and_escalation_boundaries_closed(self) -> None:
+        contract = Path(__file__).with_name("spatial_routed_continuation_contract.json")
+        import json
+        value = json.loads(contract.read_text(encoding="utf-8"))
+        self.assertFalse(value["initial_state_contract"]["c200_state_import_allowed"])
+        self.assertFalse(value["controller_contract"]["controller_retuning_allowed"])
+        self.assertFalse(value["authorization"]["outer_solve_allowed_before_periodic"])
+        self.assertFalse(value["authorization"]["failed_segment_may_resume"])
+        self.assertEqual(value["solver_contract"]["segment_cycles"], 20)
+
 
 if __name__ == "__main__":
     unittest.main()
