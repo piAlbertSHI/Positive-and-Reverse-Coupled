@@ -19,6 +19,7 @@ class SpatialRoutedContinuationSeedContractTests(unittest.TestCase):
                 self.assertFalse(value["authorization"]["outer_solve_allowed"])
                 self.assertTrue(value["private_endpoint_targets"])
                 self.assertTrue(value["private_endpoint_inventory_targets"])
+                self.assertEqual(len(value["private_endpoint_inventory_json"]["sha256"]), 64)
                 self.assertEqual(json.loads(output.read_text())["schema"], value["schema"])
 
 

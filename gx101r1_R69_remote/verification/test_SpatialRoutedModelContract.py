@@ -30,6 +30,7 @@ class SpatialRoutedModelContractTests(unittest.TestCase):
         self.assertFalse(value["authorization"]["outer_solve_allowed_before_periodic"])
         self.assertFalse(value["authorization"]["failed_segment_may_resume"])
         self.assertEqual(value["solver_contract"]["segment_cycles"], 20)
+        self.assertEqual(len(value["prepared_model_sha256"]), 64)
 
 
 if __name__ == "__main__":

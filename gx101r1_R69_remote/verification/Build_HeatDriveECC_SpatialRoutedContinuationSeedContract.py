@@ -46,6 +46,10 @@ def build(execution_path: Path, output_path: Path) -> dict[str, Any]:
     assert execution.get("restart_eligible") is False
     assert execution.get("table4_eligible") is False
 
+    inventory_path = Path(str(execution.get("private_endpoint_inventory_json", "")))
+    inventory_record = {"path": str(inventory_path)}
+    if inventory_path.is_file():
+        inventory_record["sha256"] = sha256(inventory_path)
     output = {
         "schema": SCHEMA,
         "created_from_execution_path": str(execution_path),
@@ -59,7 +63,7 @@ def build(execution_path: Path, output_path: Path) -> dict[str, Any]:
         "candidate_library": execution.get("candidate_library"),
         "runtime_context_rebind": execution.get("runtime_context_rebind"),
         "adapter_target_package": execution.get("adapter_target_package"),
-        "private_endpoint_inventory_json": execution.get("private_endpoint_inventory_json"),
+        "private_endpoint_inventory_json": inventory_record,
         "public_target_contract": {
             "c2_inputs_path": execution.get("c2_inputs", {}).get("path"),
             "c2_inputs_sha256": execution.get("c2_inputs", {}).get("sha256"),
