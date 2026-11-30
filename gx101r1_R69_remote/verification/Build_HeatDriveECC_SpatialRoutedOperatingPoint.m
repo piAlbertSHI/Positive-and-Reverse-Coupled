@@ -49,6 +49,12 @@ function [model_name, point, context] = Build_HeatDriveECC_SpatialRoutedOperatin
     addpath(fileparts(candidate.path), '-begin');
 
     [~, model_name] = fileparts(prepared_target);
+    runtime_program = read_json(c2.program.path);
+    verify_file(c2.program.path, c2.program.sha256);
+    runtime_reference = read_json(c2.reference.path);
+    verify_file(c2.reference.path, c2.reference.sha256);
+    Load_HeatDriveECC_SMARoutedRuntime(fullfile(root_dir, 'verification'), ...
+        runtime_program, runtime_reference, prepared_target, output_root);
     load_system(prepared_target);
     assert(strcmpi(get_param(model_name, 'FileName'), ...
         char(java.io.File(prepared_target).getCanonicalPath())));
