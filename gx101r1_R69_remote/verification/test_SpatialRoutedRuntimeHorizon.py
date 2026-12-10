@@ -29,6 +29,8 @@ class SpatialRoutedRuntimeHorizonTests(unittest.TestCase):
             self.assertIn(name, text)
         self.assertIn("se_no_reversal", text)
         self.assertIn("result.pressure_gate.pass =", text)
+        self.assertIn("dual_flow_observation_contract_v1", text)
+        self.assertIn("horizon_extension_source_sha256", text)
 
 
 if __name__ == "__main__":
