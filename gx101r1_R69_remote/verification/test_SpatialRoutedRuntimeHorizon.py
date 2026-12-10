@@ -31,6 +31,8 @@ class SpatialRoutedRuntimeHorizonTests(unittest.TestCase):
         self.assertIn("result.pressure_gate.pass =", text)
         self.assertIn("dual_flow_observation_contract_v1", text)
         self.assertIn("horizon_extension_source_sha256", text)
+        self.assertIn("'selected_override', {selected_override}", text)
+        self.assertIn("0x0 struct", text)
 
 
 if __name__ == "__main__":
