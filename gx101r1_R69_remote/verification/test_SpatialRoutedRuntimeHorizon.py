@@ -33,6 +33,8 @@ class SpatialRoutedRuntimeHorizonTests(unittest.TestCase):
         self.assertIn("horizon_extension_source_sha256", text)
         self.assertIn("'selected_override', {selected_override}", text)
         self.assertIn("0x0 struct", text)
+        self.assertIn("simulation_mode_override", text)
+        self.assertIn("accelerator", text)
 
 
 if __name__ == "__main__":
