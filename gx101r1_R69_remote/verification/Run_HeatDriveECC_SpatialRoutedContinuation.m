@@ -30,6 +30,11 @@ function state = Run_HeatDriveECC_SpatialRoutedContinuation(settings)
         'The authority seed is not a fresh cold diagnostic.');
 
     if ~exist(settings.output_root, 'dir'), mkdir(settings.output_root); end
+    filegen = Simulink.fileGenControl('getConfig'); %#ok<NASGU>
+    filegen_cleanup = onCleanup(@() Simulink.fileGenControl('setConfig', ...
+        'config', filegen)); %#ok<NASGU>
+    Simulink.fileGenControl('set', 'CacheFolder', fullfile(settings.output_root, 'cache'), ...
+        'CodeGenFolder', fullfile(settings.output_root, 'codegen'), 'createDir', true);
     progress_path = fullfile(settings.output_root, 'steady_continuation_progress.csv');
     state_path = fullfile(settings.output_root, 'steady_continuation_state.mat');
     if settings.resume_existing_state && isfile(state_path)
@@ -145,6 +150,9 @@ function segment = run_segment(model, cold_targets, runtime_receipt, execution, 
         checkpoint = load(state.checkpoint_path, 'operating_point', 'checkpoint_meta');
         assert(checkpoint.checkpoint_meta.cycle_count == state.current_cycles, ...
             'Checkpoint cycle count does not match accepted state.');
+        assert(strcmp(checkpoint.checkpoint_meta.authority_sha256, authority_sha256) && ...
+            strcmp(checkpoint.checkpoint_meta.prior_result_path, state.prior_result_path), ...
+            'Checkpoint is not bound to the accepted prior result and authority.');
         sim_in = sim_in.setInitialState(checkpoint.operating_point);
     end
     sim_calls = 1;
@@ -158,19 +166,19 @@ function segment = run_segment(model, cold_targets, runtime_receipt, execution, 
     signals = capture_signals(out);
     options = evalin('base', 'EIGHTH_ROUND_OPTIONS');
     gates = evaluate_segment(signals, out.simlog, model, options, target_cycles, settings);
+    result_path = fullfile(segment_root, 'compact_execution_receipt.json');
     checkpoint_path = fullfile(segment_root, 'final_operating_point.mat');
     operating_point = out.xFinal; %#ok<NASGU>
     checkpoint_meta = struct('schema', 'ecc_sma_spatial_routed_checkpoint_v1', ...
         'cycle_count', target_cycles, 'time_s', target_cycles * 10, ...
         'authority_sha256', authority_sha256, ...
         'model_sha256', execution.target_model.sha256, ...
-        'prior_result_path', fullfile(segment_root, 'physical_signal_packet.mat')); %#ok<NASGU>
+        'prior_result_path', result_path); %#ok<NASGU>
     save(checkpoint_path, 'operating_point', 'checkpoint_meta', '-v7.3');
     packet = compact_packet(signals, gates); %#ok<NASGU>
     save(fullfile(segment_root, 'physical_signal_packet.mat'), 'packet', 'gates', '-v7.3');
     write_json(fullfile(segment_root, 'checkpoint_meta.json'), checkpoint_meta);
     write_json(fullfile(segment_root, 'segment_gate_summary.json'), gates);
-    result_path = fullfile(segment_root, 'compact_execution_receipt.json');
     receipt = struct('schema', 'ecc_sma_spatial_routed_segment_receipt_v1', ...
         'target_cycles', target_cycles, 'simulation_calls', sim_calls, ...
         'physical_time_advanced', true, 'mechanism_pass', gates.mechanism_pass, ...
