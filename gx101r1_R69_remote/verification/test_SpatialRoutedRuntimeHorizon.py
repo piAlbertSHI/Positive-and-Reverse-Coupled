@@ -35,6 +35,7 @@ class SpatialRoutedRuntimeHorizonTests(unittest.TestCase):
         self.assertIn("0x0 struct", text)
         self.assertIn("simulation_mode_override", text)
         self.assertIn("accelerator", text)
+        self.assertIn("UseLocalSolver", text)
 
 
 if __name__ == "__main__":
