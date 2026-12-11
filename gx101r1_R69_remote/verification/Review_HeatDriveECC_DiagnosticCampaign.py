@@ -161,8 +161,18 @@ def attempt_record(execution_path: Path, attempt_id: str, hypothesis: str,
     physical_time = 0.0
     for ledger in execution.get("routed_ledgers", {}).values():
         times = ledger.get("time_s", [])
-        if times:
+        if isinstance(times, list) and times:
             physical_time = max(physical_time, float(times[-1]) - float(times[0]))
+        elif isinstance(times, dict):
+            # MATLAB compact receipts replace long vectors with scalar bounds.
+            # The bounds still support a useful physical-time metric; they do
+            # not pretend to preserve the omitted samples.
+            if times.get("min") is not None and times.get("max") is not None:
+                physical_time = max(physical_time, float(times["max"]) - float(times["min"]))
+            elif (times.get("time_start_s") is not None and
+                  times.get("time_end_s") is not None):
+                physical_time = max(physical_time, float(times["time_end_s"]) -
+                                    float(times["time_start_s"]))
     if physical_time == 0 and execution.get("physics_completed") is True:
         physical_time = float(execution.get("stop_time_s") or 0.0)
     contract_key = digest({key: fingerprints[key] for key in (

@@ -33,6 +33,28 @@ class DiagnosticCampaignReviewTests(unittest.TestCase):
         }
         self.assertEqual(classify(value), "bounded_physical_diagnostic_completed")
 
+    def test_compact_time_summary_is_supported(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ledger = root / "campaign" / "ledger.json"
+            execution = root / "execution.json"
+            execution.write_text(json.dumps({
+                "model_sha256_before_binding": "A" * 64,
+                "input_contract_sha256": "B" * 64,
+                "initial_state_contract_sha256": "C" * 64,
+                "solver_contract_sha256": "D" * 64,
+                "simulation_calls": 1,
+                "compile_completed": True,
+                "physics_completed": True,
+                "physical_time_advanced": True,
+                "stop_time_s": 10.0,
+                "routed_ledgers": {
+                    "route": {"time_s": {"min": 0.0, "max": 10.0}}
+                },
+            }), encoding="utf-8")
+            result = register(ledger, execution, "compact", "test", "time", "stop", 20.0)
+            self.assertEqual(result["attempt"]["useful_physical_time_s"], 10.0)
+
     def test_duplicate_execution_contract_is_rejected_but_longer_window_is_distinct(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
