@@ -113,9 +113,11 @@ result = struct('schema', 'ecc_sma_spatial_routed_full_short_v1', ...
     'original_flow_gate_evaluated', false, ...
     'original_flow_gate_pass', false, ...
     'original_flow_gate_reason', 'The seed flow window has not been evaluated.');
-[git_status, execution_commit] = system(sprintf('git -C "%s" rev-parse HEAD', repo));
-assert(git_status == 0, 'Cannot bind the initialization run to a Git commit.');
-result.execution_commit = strtrim(execution_commit);
+[execution_commit, execution_commit_source, package_manifest_sha256] = ...
+    bind_execution_commit(repo, [mfilename('fullpath') '.m']);
+result.execution_commit = execution_commit;
+result.execution_commit_source = execution_commit_source;
+result.package_manifest_sha256 = package_manifest_sha256;
 result.runtime_context_rebind = runtime_context_rebind;
 result.interface_th_cond_override_W_per_mK = interface_th_cond_override;
 result.align_thermal_targets = align_thermal_targets;
@@ -1431,6 +1433,50 @@ end
 function r = read_json(path), r = jsondecode(fileread(path)); end
 function load_library(ref), verify(ref.path, ref.sha256); addpath(fileparts(ref.path), '-begin'); load_system(ref.path); end
 function verify(path, digest), assert(strcmp(file_hash(path), upper(char(digest))), 'Changed input: %s', path); end
+function [commit, source, manifest_sha256] = bind_execution_commit(repo, runner_path)
+[git_status, git_output] = system(sprintf('git -C "%s" rev-parse HEAD', repo));
+commit = strtrim(git_output);
+source = 'git';
+manifest_sha256 = '';
+manifest_path = fullfile(fileparts(fileparts(repo)), 'manifest.json');
+
+if ~isfile(manifest_path)
+    assert(git_status == 0 && ...
+        ~isempty(regexp(commit, '^[0-9a-fA-F]{40}$', 'once')), ...
+        'Cannot bind the initialization run to a Git commit. Git returned status %d: %s', ...
+        git_status, strtrim(git_output));
+    return;
+end
+
+manifest = read_json(manifest_path);
+assert(isfield(manifest, 'schema') && ...
+    strcmp(char(manifest.schema), 'ecc_sma_split38_remote_package_manifest_v1') && ...
+    isfield(manifest, 'package_git_commit') && ...
+    isfield(manifest, 'source_mapping'), ...
+    'Package manifest cannot establish the initialization commit.');
+manifest_commit = char(manifest.package_git_commit);
+assert(~isempty(regexp(manifest_commit, '^[0-9a-fA-F]{40}$', 'once')), ...
+    'Package manifest contains an invalid Git commit.');
+
+runner_package_path = 'code/repo/verification/Run_HeatDriveECC_SpatialRoutedFullShort.m';
+mapping = manifest.source_mapping;
+assert(~isempty(mapping) && isfield(mapping, 'package_path') && ...
+    isfield(mapping, 'sha256'), ...
+    'Package manifest lacks the runner source mapping.');
+mapping_index = find(strcmp({mapping.package_path}, runner_package_path));
+assert(numel(mapping_index) == 1 && ...
+    strcmpi(char(mapping(mapping_index).sha256), file_hash(runner_path)), ...
+    'Package manifest runner hash does not match the executing source.');
+manifest_sha256 = file_hash(manifest_path);
+
+if git_status == 0
+    assert(strcmpi(commit, manifest_commit), ...
+        'Git HEAD does not match the packaged source commit.');
+else
+    commit = manifest_commit;
+    source = 'package_manifest';
+end
+end
 function h = file_hash(path)
 f = fopen(path, 'rb'); assert(f >= 0, 'Cannot open %s', path); cleanup = onCleanup(@() fclose(f));
 d = java.security.MessageDigest.getInstance('SHA-256');
