@@ -7,6 +7,12 @@ if nargin>=6,segmented=varargin{1};end
     for r=plan.original_sources(:).',verify(r.path,r.sha256);end
     for r=plan.component_dependencies(:).'
         verify(r.path,r.sha256);
+        add_ssc_source_path(r.path);
+        expected_library_name=component_library_name(r.path);
+        [~,actual_library_name]=fileparts(r.library_path);
+        assert(strcmp(actual_library_name,expected_library_name), ...
+            'Component dependency library name does not match its Simscape package: %s', ...
+            r.library_path);
         if ~isempty(segmented) && isfield(segmented,'original_path') && ...
                 strcmp(r.library_path,segmented.original_path)
             continue
@@ -20,9 +26,12 @@ if nargin>=6,segmented=varargin{1};end
     pkg=fullfile(v,'simscape_SE_compliant_piston','+ecc_se_compliance');
     verify(fullfile(pkg,'interlocked_drive.ssc'),prior.valve_interlock_sha256);
     verify(fullfile(pkg,'compliant_piston.ssc'),prior.piston_sha256);
+    addpath(fileparts(pkg),'-begin');
     library(prior.component_library_path,prior.component_library_sha256);
     lib=ref.rate_limited.library_path;
-    verify(fullfile(fileparts(lib),'+ecc_se_rate','damped_piston.ssc'),ref.rate_limited.source_sha256);
+    rate_source=fullfile(fileparts(lib),'+ecc_se_rate','damped_piston.ssc');
+    verify(rate_source,ref.rate_limited.source_sha256);
+    add_ssc_source_path(rate_source);
     library(lib,ref.rate_limited.library_sha256);
     verify(plan.workspace_path,plan.workspace_sha256);raw=load(plan.workspace_path);
     for name=fieldnames(raw).'
@@ -49,7 +58,32 @@ if nargin>=6,segmented=varargin{1};end
     for k=1:numel(names),assignin('base',names{k},timeseries([u(:,k);u(2:end,k)],(0:20000)'*.001));end
 end
 
-function library(p,d),verify(p,d);addpath(fileparts(p));load_system(p);end
+function add_ssc_source_path(source_path)
+    package_dir=fileparts(source_path);
+    [~,package_name]=fileparts(package_dir);
+    assert(startsWith(package_name,'+'),'Expected a Simscape package source: %s',source_path);
+    addpath(fileparts(package_dir),'-begin');
+end
+
+function name=component_library_name(source_path)
+    [~,package_name]=fileparts(fileparts(source_path));
+    assert(startsWith(package_name,'+'),'Expected a Simscape package source: %s',source_path);
+    name=[package_name(2:end) '_lib'];
+end
+
+function library(p,d)
+    verify(p,d);
+    addpath(fileparts(p),'-begin');
+    [~,name]=fileparts(p);
+    if bdIsLoaded(name)
+        loaded_path=get_param(name,'FileName');
+        assert(strcmpi(char(java.io.File(loaded_path).getCanonicalPath()), ...
+            char(java.io.File(p).getCanonicalPath())), ...
+            'A different library already owns the bound name: %s',name);
+    else
+        load_system(p);
+    end
+end
 function r=read_verified(p,d),verify(p,d);r=jsondecode(fileread(p));end
 function verify(p,d)
     f=fopen(p,'rb');assert(f>=0,'Cannot open: %s',p);cl=onCleanup(@() fclose(f));

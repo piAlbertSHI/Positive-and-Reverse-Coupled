@@ -166,13 +166,14 @@ try
     ref = read_json(b.reference.path);
     load_library(b.routed_library);
     load_library(b.staged_library);
-    addpath(fileparts(candidate_library), '-begin');
-    load_system(candidate_library);
     [~, candidate_lib] = fileparts(candidate_library);
     candidate_source = 'ecc_sma_routed_spatial.spatial_routed_inventory';
     if strcmp(candidate_lib, 'ecc_sma_routed_cell_lib')
         candidate_source = 'ecc_sma_routed_cell.spatial_routed_inventory';
     end
+    add_ssc_namespace_path(repo, extractBefore(candidate_source, '.'));
+    addpath(fileparts(candidate_library), '-begin');
+    load_system(candidate_library);
     candidate = find_system(candidate_lib, 'SearchDepth', 1, ...
         'BlockType', 'SimscapeBlock', ...
         'SourceFile', candidate_source);
@@ -1431,7 +1432,33 @@ assert(numel(records) == 8, 'Expected eight private connector M/U targets.');
 end
 
 function r = read_json(path), r = jsondecode(fileread(path)); end
-function load_library(ref), verify(ref.path, ref.sha256); addpath(fileparts(ref.path), '-begin'); load_system(ref.path); end
+function load_library(ref)
+verify(ref.path, ref.sha256);
+addpath(fileparts(ref.path), '-begin');
+[~, name] = fileparts(ref.path);
+if bdIsLoaded(name)
+    loaded_path = get_param(name, 'FileName');
+    assert(strcmpi(char(java.io.File(loaded_path).getCanonicalPath()), ...
+        char(java.io.File(ref.path).getCanonicalPath())), ...
+        'A different library already owns the bound name: %s', name);
+else
+    load_system(ref.path);
+end
+end
+
+function add_ssc_namespace_path(repo, namespace)
+roots = dir(fullfile(repo, 'verification', 'simscape_*'));
+matches = {};
+for idx = 1:numel(roots)
+    if roots(idx).isdir && isfolder(fullfile(roots(idx).folder, roots(idx).name, ['+' namespace]))
+        matches{end + 1} = fullfile(roots(idx).folder, roots(idx).name); %#ok<AGROW>
+    end
+end
+assert(numel(matches) == 1, ...
+    'Expected exactly one Simscape source package for namespace %s.', namespace);
+addpath(matches{1}, '-begin');
+end
+
 function verify(path, digest), assert(strcmp(file_hash(path), upper(char(digest))), 'Changed input: %s', path); end
 function [commit, source, manifest_sha256] = bind_execution_commit(repo, runner_path)
 [git_status, git_output] = system(sprintf('git -C "%s" rev-parse HEAD', repo));
