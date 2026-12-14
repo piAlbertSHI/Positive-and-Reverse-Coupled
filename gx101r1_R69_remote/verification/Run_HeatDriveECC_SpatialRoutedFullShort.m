@@ -112,7 +112,10 @@ result = struct('schema', 'ecc_sma_spatial_routed_full_short_v1', ...
     'table4_eligible', false, 'failure', '', ...
     'original_flow_gate_evaluated', false, ...
     'original_flow_gate_pass', false, ...
-    'original_flow_gate_reason', 'The seed flow window has not been evaluated.');
+    'original_flow_gate_reason', 'The seed flow window has not been evaluated.', ...
+    'initial_condition_residuals', struct('available', false, ...
+        'evaluated', false, 'scientific_gate', false, ...
+        'reason', 'No post-initialization target residual receipt has been captured.'));
 [execution_commit, execution_commit_source, package_manifest_sha256] = ...
     bind_execution_commit(repo, [mfilename('fullpath') '.m']);
 result.execution_commit = execution_commit;
@@ -135,7 +138,8 @@ result.cooldown_topology_source = struct('enabled', ~isempty(cooldown_topology_s
     'path', cooldown_topology_source_path, 'sha256', cooldown_topology_source_sha256);
     result.simulation_mode_override = simulation_mode_override;
     result.observation_contract = struct( ...
-        'schema', 'ecc_sma_spatial_routed_dual_flow_observation_contract_v1', ...
+        'schema', 'ecc_sma_spatial_routed_dual_flow_observation_contract_v2', ...
+        'initial_condition_residual_capture', true, ...
         'sma_flow_windows_s', [1 3.35; 6 8.35], ...
         'se_flow_windows_s', [3.8 4.7; 8.8 9.7], ...
         'se_settled_max_relative_error', 0.15, ...
@@ -418,6 +422,11 @@ try
     result.solver_event = out.SimulationMetadata.ExecutionInfo.StopEvent;
     result.sim_error = out.ErrorMessage;
     result.physics_completed = strcmp(result.solver_event, 'ReachedStopTime') && isempty(result.sim_error);
+    if result.physics_completed
+        result.initial_condition_residuals = capture_initial_condition_residuals( ...
+            out.simlog, model, target_contract, private_endpoint_targets, ...
+            private_endpoint_inventory_targets, selected, coordinate_targets);
+    end
 
     result.routed_ledgers = struct();
     result.internal_flow_probes = struct();
@@ -938,6 +947,101 @@ assert(~isempty(t) && ~isempty(v), 'Empty log leaf: %s', key);
 result = struct('unit', u, 'time_s', t(:), 'values', v(:), ...
     'initial', v(1), 'final', v(end), 'min', min(v), 'max', max(v), ...
     'sample_count', numel(v));
+end
+
+function receipt = capture_initial_condition_residuals(simlog, model, ...
+    target_contract, private_targets, inventory_targets, selected, coordinate_targets)
+% Capture the actual first logged values after Simscape initialization.
+% This is diagnostic evidence only; it does not add or change a scientific gate.
+records = struct('path', {}, 'state_name', {}, 'priority', {}, ...
+    'expected', {}, 'expected_unit', {}, 'actual', {}, 'actual_unit', {}, ...
+    'residual', {}, 'relative_abs_residual', {}, 'status', {}, 'error', {});
+missing = {};
+selected_paths = cellfun(@(name) [model '/' name], selected, 'UniformOutput', false);
+for k = 1:numel(target_contract)
+    q = target_contract(k);
+    if any(strcmp(char(q.block_path), selected_paths)), continue; end
+    records(end + 1) = inspect_initial_target(simlog, model, ...
+        char(q.path), char(q.state_name), q.value, char(q.unit), char(q.priority)); %#ok<AGROW>
+end
+for k = 1:numel(private_targets)
+    q = private_targets(k);
+    records(end + 1) = inspect_initial_target(simlog, model, ...
+        char(q.path), char(q.state_name), q.value, char(q.unit), char(q.priority)); %#ok<AGROW>
+end
+for k = 1:numel(inventory_targets)
+    q = inventory_targets(k);
+    records(end + 1) = inspect_initial_target(simlog, model, ...
+        char(q.path), char(q.state_name), q.value, char(q.unit), char(q.priority)); %#ok<AGROW>
+end
+if coordinate_targets
+    for k = 1:numel(selected)
+        block = selected{k};
+        p_reference = numeric_mask([model '/' block], 'p_reference', 850911);
+        cold_temperature = numeric_mask([model '/' block], 'cold_temperature', 300);
+        for cell_index = 1:4
+            records(end + 1) = inspect_initial_target(simlog, model, ... %#ok<AGROW>
+                sprintf('%s/cell_%d/p_I', block, cell_index), 'p_I', ...
+                p_reference, 'Pa', 'Low');
+            records(end + 1) = inspect_initial_target(simlog, model, ... %#ok<AGROW>
+                sprintf('%s/cell_%d/T_I', block, cell_index), 'T_I', ...
+                cold_temperature, 'K', 'High');
+        end
+    end
+end
+for k = 1:numel(records)
+    if ~strcmp(records(k).status, 'observed')
+        missing{end + 1} = records(k).path; %#ok<AGROW>
+    end
+end
+relative = [records.relative_abs_residual];
+relative = relative(isfinite(relative));
+receipt = struct('available', true, 'evaluated', true, 'scientific_gate', false, ...
+    'schema', 'ecc_sma_initial_condition_residual_receipt_v1', ...
+    'source', 'first logged Simscape sample after operating-point initialization', ...
+    'target_count', numel(records), 'observed_count', numel(records) - numel(missing), ...
+    'complete', isempty(missing), 'missing_paths', {missing}, 'records', records);
+if isempty(relative)
+    receipt.max_relative_abs_residual = NaN;
+else
+    receipt.max_relative_abs_residual = max(relative);
+end
+end
+
+function record = inspect_initial_target(simlog, model, path_name, state_name, ...
+    expected, expected_unit, priority)
+record = struct('path', path_name, 'state_name', state_name, 'priority', priority, ...
+    'expected', expected, 'expected_unit', expected_unit, 'actual', NaN, ...
+    'actual_unit', '', 'residual', NaN, 'relative_abs_residual', NaN, ...
+    'status', 'missing', 'error', '');
+try
+    slash = find(path_name == '/', 1, 'last');
+    assert(~isempty(slash), 'Target path has no state separator.');
+    block_rel = path_name(1:slash - 1);
+    state = path_name(slash + 1:end);
+    node = simscape.logging.findNode(simlog, [model '/' block_rel]);
+    assert(~isempty(node), 'Missing log node.');
+    series = read_series(node, state);
+    actual = series.initial;
+    actual_unit = char(series.unit);
+    expected_native = convert_initial_target_unit(expected, expected_unit, actual_unit);
+    record.actual = actual;
+    record.actual_unit = actual_unit;
+    record.residual = actual - expected_native;
+    record.relative_abs_residual = abs(record.residual) / max([1, abs(expected_native)]);
+    record.status = 'observed';
+catch err
+    record.error = err.message;
+end
+end
+
+function value = convert_initial_target_unit(value, from_unit, to_unit)
+from = lower(strrep(strtrim(char(from_unit)), ' ', ''));
+to = lower(strrep(strtrim(char(to_unit)), ' ', ''));
+if strcmp(from, to), return; end
+if strcmp(from, 'pa') && strcmp(to, 'mpa'), value = value / 1e6; return; end
+if strcmp(from, 'mpa') && strcmp(to, 'pa'), value = value * 1e6; return; end
+error('Unsupported initial-target unit conversion: %s -> %s.', from_unit, to_unit);
 end
 
 function result = capture_seed_gate_signals(out, output_root, routed_ledgers, model)
