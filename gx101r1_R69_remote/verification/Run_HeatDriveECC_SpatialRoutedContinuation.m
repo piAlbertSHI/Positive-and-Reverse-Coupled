@@ -66,8 +66,7 @@ function state = Run_HeatDriveECC_SpatialRoutedContinuation(settings)
     while state.current_cycles < settings.maximum_cycles && strcmp(state.status, 'running')
         prior_cycles = state.current_cycles;
         target_cycles = min(prior_cycles + settings.segment_cycles, settings.maximum_cycles);
-        segment_root = fullfile(settings.output_root, sprintf('segment_C%03d', target_cycles));
-        assert(~isfolder(segment_root), 'Refusing to overwrite a segment directory: %s', segment_root);
+        segment_root = next_segment_root(settings.output_root, target_cycles);
         mkdir(segment_root);
         fprintf('SPATIAL_ROUTED_SEGMENT_START prior=%d target=%d\n', prior_cycles, target_cycles);
         segment_timer = tic;
@@ -441,6 +440,24 @@ function row = progress_row(segment, prior_cycles, target_cycles, segment_root)
         'same_phase_phase_p99', segment.same_phase_phase_p99, ...
         'output_dir', {segment_root}, 'result_path', {segment.result_path}, ...
         'checkpoint_path', {segment.checkpoint_path}, 'failed_gate_names', {failed_names(segment)});
+end
+
+function segment_root = next_segment_root(output_root, target_cycles)
+    base = fullfile(output_root, sprintf('segment_C%03d', target_cycles));
+    if ~isfolder(base)
+        segment_root = base;
+        return
+    end
+    retry = 1;
+    while true
+        candidate = fullfile(output_root, sprintf( ...
+            'segment_C%03d_retry%02d', target_cycles, retry));
+        if ~isfolder(candidate)
+            segment_root = candidate;
+            return
+        end
+        retry = retry + 1;
+    end
 end
 
 function names = failed_names(segment)

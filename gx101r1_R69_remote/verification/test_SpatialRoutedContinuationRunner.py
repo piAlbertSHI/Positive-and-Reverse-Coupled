@@ -33,6 +33,11 @@ class SpatialRoutedContinuationRunnerTests(unittest.TestCase):
         self.assertIn("segment_end = t(end)", self.text)
         self.assertNotIn("stop_time = target_cycles * 10.0", self.text)
 
+    def test_runner_preserves_abandoned_segment_evidence_on_resume(self) -> None:
+        self.assertIn("segment_root = next_segment_root(settings.output_root, target_cycles)", self.text)
+        self.assertIn("segment_C%03d_retry%02d", self.text)
+        self.assertNotIn("Refusing to overwrite a segment directory", self.text)
+
 
 if __name__ == "__main__":
     unittest.main()
