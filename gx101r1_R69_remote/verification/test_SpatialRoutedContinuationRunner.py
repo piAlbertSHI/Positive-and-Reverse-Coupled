@@ -27,6 +27,12 @@ class SpatialRoutedContinuationRunnerTests(unittest.TestCase):
         self.assertIn("eq10_SCP_W_per_g', []", self.text)
         self.assertIn("human_facing_per_segment_notification', false", self.text)
 
+    def test_runner_uses_local_segment_clock_for_resume_segments(self) -> None:
+        self.assertIn("stop_time = settings.segment_cycles * 10.0", self.text)
+        self.assertIn("periodic = periodic_gate(signals, settings.segment_cycles)", self.text)
+        self.assertIn("segment_end = t(end)", self.text)
+        self.assertNotIn("stop_time = target_cycles * 10.0", self.text)
+
 
 if __name__ == "__main__":
     unittest.main()

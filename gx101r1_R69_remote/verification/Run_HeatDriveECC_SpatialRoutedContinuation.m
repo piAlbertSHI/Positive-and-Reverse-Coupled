@@ -124,7 +124,10 @@ end
 
 function segment = run_segment(model, cold_targets, runtime_receipt, execution, authority, ...
         authority_sha256, settings, state, target_cycles, segment_root)
-    stop_time = target_cycles * 10.0;
+    % Each continuation segment starts from the accepted operating point or
+    % checkpoint, so its simulation clock is local to the segment.  The
+    % checkpoint metadata carries the cumulative cycle count separately.
+    stop_time = settings.segment_cycles * 10.0;
     sim_in = Simulink.SimulationInput(model);
     sim_in = sim_in.setModelParameter( ...
         'StartTime', '0', 'StopTime', num2str(stop_time, '%.17g'), ...
@@ -264,7 +267,7 @@ function gates = evaluate_segment(signals, log, model, options, target_cycles, s
     source_pass = source_port_gate(log, model);
     mechanism_pass = flow.pass && pressure.pass && phase_gate.pass && ...
         energy_gate.pass && ledger_pass && source_pass.pass;
-    periodic = periodic_gate(signals, target_cycles);
+    periodic = periodic_gate(signals, settings.segment_cycles);
     gates = struct('schema', 'ecc_sma_spatial_routed_segment_gate_summary_v1', ...
         'target_cycles', target_cycles, 'flow_gate', flow, ...
         'pressure_gate', pressure, 'phase_gate', phase_gate, ...
@@ -387,8 +390,17 @@ function result = source_port_gate(log, model)
         result.energy_residual_max_abs_W <= 1e-8;
 end
 
-function result = periodic_gate(signals, target_cycles)
-    t = signals.SMA_Tx21_internal.time_s; period = 10; last_start = (target_cycles - 1) * period; prev_start = (target_cycles - 2) * period;
+function result = periodic_gate(signals, segment_cycles)
+    t = signals.SMA_Tx21_internal.time_s;
+    period = 10;
+    segment_end = t(end);
+    assert(segment_end >= 2 * period, ...
+        'Continuation segment must contain at least two complete cycles.');
+    expected_end = segment_cycles * period;
+    assert(abs(segment_end - expected_end) <= max(1e-6, 10 * eps(expected_end)), ...
+        'Continuation signal horizon does not match the local segment length.');
+    last_start = segment_end - period;
+    prev_start = segment_end - 2 * period;
     a = t >= prev_start & t <= prev_start + period; b = t >= last_start & t <= last_start + period;
     n = min(nnz(a), nnz(b));
     ta = signals.SMA_Tx21_internal.values(a, :); tb = signals.SMA_Tx21_internal.values(b, :);
