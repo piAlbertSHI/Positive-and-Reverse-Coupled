@@ -1,5 +1,5 @@
 function result = Run_HeatDriveECC_SpatialRoutedFullShort( ...
-    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode, private_endpoint_inventory_json, stop_time_s, local_solver_sample_time_override, template_override_path, template_override_sha256, cooldown_topology_source_path, cooldown_topology_source_sha256, private_endpoint_coordinate_targets, simulation_mode_override)
+    repo, c2_inputs, c2_inputs_sha256, candidate_library, candidate_library_sha256, output_root, template_selector, interface_th_cond_override, align_thermal_targets, selected_override, coordinate_targets, hydraulic_loss_scale_override, adapter_targets_json, include_private_endpoint_targets, private_endpoint_temperature_mode, private_endpoint_inventory_json, stop_time_s, local_solver_sample_time_override, template_override_path, template_override_sha256, cooldown_topology_source_path, cooldown_topology_source_sha256, private_endpoint_coordinate_targets, simulation_mode_override, initial_state_priority_policy)
 % Run one fresh full-model structural short segment with spatial routed blocks.
 % This is a diagnostic probe: it never imports private state or writes an OP.
 assert(strcmp(version('-release'), '2025b'));
@@ -23,6 +23,7 @@ if nargin < 21, cooldown_topology_source_path = ''; end
 if nargin < 22, cooldown_topology_source_sha256 = ''; end
 if nargin < 23, private_endpoint_coordinate_targets = true; end
     if nargin < 24, simulation_mode_override = ''; end
+    if nargin < 25, initial_state_priority_policy = 'authority'; end
 repo = char(repo); c2_inputs = char(c2_inputs); output_root = char(output_root);
 candidate_library = char(candidate_library);
 template_override_path = char(string(template_override_path));
@@ -30,8 +31,12 @@ template_override_sha256 = upper(char(string(template_override_sha256)));
 cooldown_topology_source_path = char(string(cooldown_topology_source_path));
 cooldown_topology_source_sha256 = upper(char(string(cooldown_topology_source_sha256)));
     simulation_mode_override = char(string(simulation_mode_override));
+    initial_state_priority_policy = char(string(initial_state_priority_policy));
     assert(isempty(simulation_mode_override) || ismember(lower(simulation_mode_override), ...
         {'normal', 'accelerator'}), 'Unsupported simulation mode override.');
+    assert(ismember(initial_state_priority_policy, ...
+        {'authority', 'derived_private_state_low'}), ...
+        'Unsupported initial-state priority policy.');
 assert(~isfolder(output_root), 'Output root must be fresh.');
 assert(islogical(include_private_endpoint_targets) && isscalar(include_private_endpoint_targets), ...
     'Private endpoint target inclusion must be an explicit logical scalar.');
@@ -134,6 +139,7 @@ result.template_override = struct('enabled', ~isempty(template_override_path), .
 result.cooldown_topology_source = struct('enabled', ~isempty(cooldown_topology_source_path), ...
     'path', cooldown_topology_source_path, 'sha256', cooldown_topology_source_sha256);
     result.simulation_mode_override = simulation_mode_override;
+    result.initial_state_priority_policy = initial_state_priority_policy;
     result.observation_contract = struct( ...
         'schema', 'ecc_sma_spatial_routed_dual_flow_observation_contract_v1', ...
         'sma_flow_windows_s', [1 3.35; 6 8.35], ...
@@ -305,12 +311,13 @@ try
     private_endpoint_targets = build_private_endpoint_targets(b, model, ...
         endpoint_source_model_sha256, ...
         include_private_endpoint_targets && private_endpoint_coordinate_targets, ...
-        private_endpoint_temperature_mode);
+        private_endpoint_temperature_mode, initial_state_priority_policy);
     for q = private_endpoint_targets(:).'
         point = set(point, q.path, simscape.op.Target(q.value, q.unit, q.priority));
     end
     private_endpoint_inventory_targets = build_private_endpoint_inventory_targets( ...
-        private_endpoint_inventory_json, model, endpoint_source_model_sha256);
+        private_endpoint_inventory_json, model, endpoint_source_model_sha256, ...
+        initial_state_priority_policy);
     for q = private_endpoint_inventory_targets(:).'
         point = set(point, q.path, simscape.op.Target(q.value, q.unit, q.priority));
     end
@@ -373,7 +380,8 @@ try
         'private_endpoint_inventory_targets', result.private_endpoint_inventory_targets, ...
         'coordinate_targets', coordinate_targets, ...
         'private_endpoint_coordinate_targets', private_endpoint_coordinate_targets, ...
-        'private_endpoint_temperature_mode', private_endpoint_temperature_mode);
+        'private_endpoint_temperature_mode', private_endpoint_temperature_mode, ...
+        'initial_state_priority_policy', initial_state_priority_policy);
     result.initial_state_contract_sha256 = sha256_json(result.initial_state_contract);
     % Wrap an empty cell as a value. Passing {} directly to struct() creates
     % a 0x0 struct and collapses jsonencode() to [], which would make distinct
@@ -395,7 +403,8 @@ try
         'thermal_target_alignment', align_thermal_targets, ...
         'cooldown_topology_source', result.cooldown_topology_source, ...
         'observation_contract', result.observation_contract, ...
-        'simulation_mode_override', simulation_mode_override);
+        'simulation_mode_override', simulation_mode_override, ...
+        'initial_state_priority_policy', initial_state_priority_policy);
     result.input_contract_sha256 = sha256_json(result.input_contract);
     assert_new_campaign_execution(repo, result.c2_inputs.sha256, ...
         result.model_sha256_before_binding, result.input_contract_sha256, ...
@@ -1357,7 +1366,7 @@ function value = value_or(map, name, fallback)
 if isKey(map, name), value = map(name); else, value = fallback; end
 end
 
-function records = build_private_endpoint_targets(bundle, model, source_model_sha256, enabled, temperature_mode)
+function records = build_private_endpoint_targets(bundle, model, source_model_sha256, enabled, temperature_mode, priority_policy)
 records = struct('path', {}, 'block_path', {}, 'state_name', {}, ...
     'unit', {}, 'value', {}, 'priority', {}, 'source', {});
 if ~enabled, return; end
@@ -1400,13 +1409,14 @@ for k = 1:numel(bundle.chambers)
         records(end + 1) = struct('path', [relative '/' state{1}], ... %#ok<AGROW>
             'block_path', [model '/' relative], 'state_name', state{1}, ...
             'unit', char(row.unit), 'value', value, ...
-            'priority', char(row.priority), 'source', source);
+            'priority', private_state_priority(char(row.priority), state{1}, priority_policy), ...
+            'source', source);
     end
 end
 assert(numel(records) == 8, 'Expected four private connectors with p_I/T_I targets.');
 end
 
-function records = build_private_endpoint_inventory_targets(path, model, source_model_sha256)
+function records = build_private_endpoint_inventory_targets(path, model, source_model_sha256, priority_policy)
 records = struct('path', {}, 'block_path', {}, 'state_name', {}, ...
     'unit', {}, 'value', {}, 'priority', {}, 'source', {});
 if isempty(path), return; end
@@ -1426,9 +1436,19 @@ for k = 1:numel(contract.targets)
     records(end + 1) = struct('path', relative, ... %#ok<AGROW>
         'block_path', [model '/' strrep(char(q.block_path), 'heatdrive_ecc_coupled_se21/', '')], ...
         'state_name', char(q.state_name), 'unit', char(q.unit), 'value', q.value, ...
-        'priority', char(q.priority), 'source', char(q.source));
+        'priority', private_state_priority(char(q.priority), char(q.state_name), priority_policy), ...
+        'source', char(q.source));
 end
 assert(numel(records) == 8, 'Expected eight private connector M/U targets.');
+end
+
+function priority = private_state_priority(authority_priority, state_name, policy)
+priority = authority_priority;
+if strcmp(policy, 'derived_private_state_low') && ...
+        (strcmp(state_name, 'T_I') || strcmp(state_name, 'stored_mass') || ...
+        strcmp(state_name, 'stored_energy'))
+    priority = 'Low';
+end
 end
 
 function r = read_json(path), r = jsondecode(fileread(path)); end
